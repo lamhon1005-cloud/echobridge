@@ -1,0 +1,22 @@
+# ---- 运行环境与依赖（可重建，勿入库）----
+.venv/
+models/
+wheels/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ---- 凭证：绝不入库 ----
+secrets/
+config.json
+*.key.json
+
+# ---- 运行时产物 ----
+logs/
+*.log
+backups/
+
+# ---- 大体积素材与本地工具 ----
+test video/
+samples/
+tools/ffmpeg.exe

@@ -1,0 +1,231 @@
+"""配色与样式。面板走浅色（长时间看不累），悬浮字幕走深色半透明（叠在视频上不刺眼）。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QSlider
+
+ACCENT = "#1a6dff"
+ACCENT_DIM = "#5b93ff"
+TEXT = "#141a23"
+TEXT_SUB = "#6b7684"
+LINE = "#e6e9ef"
+BG = "#f6f8fb"
+CARD = "#ffffff"
+
+OVERLAY_BG = "rgba(14,18,26,0.92)"
+# 原文是次要信息，但不能暗到看不清——原来 #8e9aab 在亮画面上几乎糊掉
+OVERLAY_SRC = "#aeb9c9"
+OVERLAY_SRC_DRAFT = "#8b95a5"  # 占位字幕：还没定稿，压暗一档别抢注意力
+OVERLAY_DST = "#ffffff"
+OVERLAY_DRAFT = "#b9d1f5"
+
+PANEL_QSS = f"""
+QWidget#root {{ background: {BG}; }}
+QLabel {{ color: {TEXT}; }}
+QLabel#title {{ font-size: 17px; font-weight: 600; }}
+QLabel#sub {{ color: {TEXT_SUB}; font-size: 12px; }}
+QLabel#cardTitle {{ color: {TEXT_SUB}; font-size: 12px; font-weight: 600; letter-spacing: .5px; }}
+QLabel#metricValue {{ font-size: 20px; font-weight: 600; }}
+QLabel#metricUnit {{ color: {TEXT_SUB}; font-size: 11px; }}
+QFrame#card {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 12px; }}
+QComboBox, QLineEdit {{
+    background: {CARD}; border: 1px solid {LINE}; border-radius: 8px;
+    padding: 6px 10px; min-height: 20px; font-size: 13px; color: {TEXT};
+}}
+QComboBox:focus, QLineEdit:focus {{ border-color: {ACCENT}; }}
+QComboBox::drop-down {{ border: none; width: 22px; }}
+/* 下拉列表必须是不透明实体：半透明弹层叠在窗口上看不清字，
+   长列表里还会糊成一片。底色、边框、行高全部显式给。 */
+QComboBox QAbstractItemView {{
+    background: #ffffff;
+    border: 1px solid #cfd6e2;
+    padding: 4px;
+    outline: none;
+    color: {TEXT};
+    selection-background-color: #e6efff;
+    selection-color: {TEXT};
+}}
+QComboBox QAbstractItemView::item {{
+    min-height: 28px;
+    padding: 3px 8px;
+    color: {TEXT};
+}}
+QComboBox QAbstractItemView::item:hover {{ background: #eef4ff; }}
+QComboBox QAbstractItemView::item:selected {{ background: #e6efff; color: {TEXT}; }}
+QPushButton {{
+    background: {CARD}; border: 1px solid {LINE}; border-radius: 8px;
+    padding: 7px 14px; font-size: 13px; color: {TEXT};
+}}
+QPushButton:hover {{ border-color: {ACCENT_DIM}; color: {ACCENT}; }}
+QPushButton#primary {{
+    background: {ACCENT}; border: none; color: white; font-size: 14px; font-weight: 600;
+    padding: 12px 18px; border-radius: 10px;
+}}
+QPushButton#primary:hover {{ background: #0f5ee6; }}
+QPushButton#danger {{ background: #e5484d; border: none; color: white; font-weight: 600; }}
+QPushButton#ghost {{ background: transparent; border: none; color: {TEXT_SUB}; padding: 4px 6px; }}
+QPushButton#ghost:hover {{ color: {ACCENT}; }}
+/* 字号加减按钮要做成"看得见、点得到"的实体按钮：
+   原来用 ghost 只有一行小字，实测鼠标点不中。 */
+QPushButton#stepper {{
+    background: {CARD};
+    border: 1px solid {LINE};
+    border-radius: 8px;
+    min-width: 44px;
+    min-height: 30px;
+    font-size: 15px;
+    font-weight: 600;
+    color: {TEXT};
+}}
+QPushButton#stepper:hover {{ border-color: {ACCENT}; color: {ACCENT}; background: #f5f9ff; }}
+QPushButton#stepper:pressed {{ background: #e6efff; }}
+/* 滑块必须自己画：默认样式的轨道只有一两个像素，浅色底上基本看不见 */
+QSlider {{ min-height: 22px; }}
+QSlider::groove:horizontal {{
+    height: 6px;
+    background: #e3e7ee;
+    border-radius: 3px;
+}}
+QSlider::sub-page:horizontal {{
+    background: {ACCENT};
+    border-radius: 3px;
+}}
+QSlider::add-page:horizontal {{
+    background: #e3e7ee;
+    border-radius: 3px;
+}}
+QSlider::handle:horizontal {{
+    background: #ffffff;
+    border: 2px solid {ACCENT};
+    width: 14px;
+    margin: -6px 0;
+    border-radius: 9px;
+}}
+QSlider::handle:horizontal:hover {{
+    background: #eaf1ff;
+}}
+QSlider::handle:horizontal:pressed {{
+    background: {ACCENT};
+}}
+QPushButton#seg {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 8px; padding: 8px 14px; color: {TEXT_SUB}; }}
+QPushButton#seg:checked {{ background: #eaf1ff; border-color: {ACCENT}; color: {ACCENT}; font-weight: 600; }}
+QLabel#pill {{ border-radius: 9px; padding: 3px 10px; font-size: 11px; }}
+QLabel#itemSrc {{ color: {TEXT_SUB}; font-size: 13px; }}
+QLabel#itemDst {{ color: {TEXT}; font-size: 17px; }}
+QCheckBox {{ font-size: 13px; color: {TEXT}; spacing: 8px; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #c8cfda; border-radius: 4px; background: white; }}
+QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: none; }}
+QScrollArea {{ border: none; background: transparent; }}
+QWidget#scrollBody {{ background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: #d4dae4; border-radius: 4px; min-height: 24px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+QTextBrowser {{ border: none; background: transparent; font-size: 13px; }}
+QToolTip {{ background: #1f2632; color: #e9eef6; border: none; padding: 6px 8px; }}
+"""
+
+
+# 下拉弹层单独一套：它是独立顶层窗口，祖先级选择器（QComboBox QAbstractItemView）
+# 在部分平台上匹配不到，于是用了系统的半透明浮层——字压在背景上看不清。
+# 直接把样式挂到 view 自身上，并关掉窗口透明，才是不依赖平台的做法。
+COMBO_POPUP_QSS = """
+QAbstractItemView {
+    background-color: #ffffff;
+    color: #141a23;
+    border: 1px solid #cfd6e2;
+    padding: 4px;
+    outline: 0;
+    selection-background-color: #e6efff;
+    selection-color: #141a23;
+}
+QAbstractItemView::item {
+    min-height: 30px;
+    padding: 4px 10px;
+    color: #141a23;
+}
+QAbstractItemView::item:hover { background-color: #f2f6fd; }
+QAbstractItemView::item:selected { background-color: #e6efff; color: #141a23; }
+"""
+
+
+def style_combo(cmb: QComboBox) -> None:
+    """让下拉列表真正不透明。设置/面板里所有 QComboBox 都要过一遍。"""
+    view = cmb.view()
+    if view is None:
+        return
+    view.setAutoFillBackground(True)
+    view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+    view.setStyleSheet(COMBO_POPUP_QSS)
+    # popup 是个独立的顶层容器（QComboBoxPrivateContainer），
+    # 它自己的底色如果是透明的，上面那层白也盖不住 —— 一起刷成实色。
+    win = view.window()
+    if win is not None and win is not cmb.window():
+        win.setAutoFillBackground(True)
+        win.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        pal = win.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor("#ffffff"))
+        pal.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
+        pal.setColor(QPalette.ColorRole.Text, QColor("#141a23"))
+        win.setPalette(pal)
+        win.setWindowOpacity(1.0)
+
+
+def style_all_combos(widget) -> None:
+    for cmb in widget.findChildren(QComboBox):
+        style_combo(cmb)
+
+
+class _WheelGuard(QObject):
+    """滚轮一律不许改值——不管有没有焦点。
+
+    上一版写的是"有焦点才允许滚轮微调"，等于没改：点过下拉之后焦点就留在上面，
+    再滚页面照样换引擎。用户的感觉就是"这个改动根本没生效"。
+    QSlider 也一样，滚页面路过滑块会把数值拖走。
+
+    要调值请点控件本身（下拉点开选、滑块拖动、数字框用键盘）。
+    """
+
+    BLOCKED = (QComboBox, QAbstractSpinBox, QSlider)
+
+    def eventFilter(self, obj, ev) -> bool:
+        if ev.type() == QEvent.Type.Wheel and isinstance(obj, self.BLOCKED):
+            ev.ignore()
+            return True
+        return False
+
+
+def install_wheel_guard(app) -> None:
+    guard = _WheelGuard(app)
+    app.installEventFilter(guard)
+    # 挂到 app 上，别让 Python 把它回收了（否则过滤器静默失效）
+    app._wheel_guard = guard
+
+
+def overlay_qss(font_px: int, opacity_bg: str) -> str:
+    src = max(12, int(font_px * 0.52))
+    return f"""
+QWidget#overlay {{
+    background: {opacity_bg};
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 14px;
+}}
+/* 字号由 SubtitleRow.setFont 显式设定，不写在 QSS 里：
+   QSS 的 font-size 不会反映到 QFont 上，QLabel.heightForWidth() 会按默认
+   12px 去算行数，字幕窗高度因此少算一半，后半句直接被裁掉。 */
+QLabel#src {{ color: {OVERLAY_SRC}; }}
+QLabel#srcDraft {{ color: {OVERLAY_SRC_DRAFT}; }}
+QLabel#dst {{ color: {OVERLAY_DST}; font-weight: 600; }}
+QLabel#dstDraft {{ color: {OVERLAY_DRAFT}; font-weight: 600; }}
+QLabel#badge {{ color: rgba(255,255,255,0.42); font-size: 11px; }}
+QPushButton#ovBtn {{
+    background: rgba(255,255,255,0.14);
+    color: #eaf1ff;
+    border: none;
+    border-radius: 11px;
+    padding: 4px 10px;
+    font-size: 12px;
+}}
+QPushButton#ovBtn:hover {{ background: rgba(255,255,255,0.30); }}
+"""

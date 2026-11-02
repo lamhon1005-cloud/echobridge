@@ -1,0 +1,10 @@
+numpy>=1.26
+soundcard>=0.4.3
+sherpa-onnx>=1.10
+httpx>=0.27
+soundfile>=0.12
+PySide6-Essentials>=6.7
+websocket-client>=1.8
+azure-cognitiveservices-speech>=1.53
+google-auth>=2.30
+google-cloud-speech>=2.30

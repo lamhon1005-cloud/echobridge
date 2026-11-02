@@ -1,0 +1,129 @@
+{
+  "mode": "interp",
+  "audio": {
+    "source": "loopback",
+    "device": null,
+    "samplerate": 16000,
+    "block_ms": 20
+  },
+  "vad": {
+    "margin_db": 9.0,
+    "floor_db": -55.0,
+    "min_speech_ms": 180,
+    "min_silence_ms": 280,
+    "min_silence_ms_en": 1050,
+    "preroll_ms": 300,
+    "max_segment_s": 12.0,
+    "cloud_silence_ms": 400
+  },
+  "asr": {
+    "provider": "aliyun",
+    "model_dir": "models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
+    "num_threads": 2,
+    "decoding_method": "greedy_search",
+    "language": "auto",
+    "dev_pid": 15372,
+    "lm_id": 0,
+    "members": []
+  },
+  "baidu": {
+    "app_id": "",
+    "api_key": "",
+    "secret_key": ""
+  },
+  "azure": {
+    "endpoint": "https://eastasia.api.cognitive.microsoft.com",
+    "api_key": "",
+    "region": "eastasia",
+    "deployment": "",
+    "language": "zh",
+    "phrases": []
+  },
+  "aliyun": {
+    "access_key_id": "",
+    "access_key_secret": "",
+    "app_key": "XirgGpkadPlgO6rx",
+    "app_key_en": "jLj2hviCQxgs8K4Q",
+    "language": "zh",
+    "area": "cn-shanghai",
+    "token": "",
+    "vocabulary_id": "",
+    "customization_id": "",
+    "phrases": [],
+    "max_sentence_silence": 0
+  },
+  "volc": {
+    "api_key": "",
+    "app_id": "",
+    "access_token": "",
+    "resource_id": "volc.seedasr.sauc.duration",
+    "model": "bigmodel",
+    "language": "zh-CN",
+    "url": "",
+    "boosting_table_name": "",
+    "correct_table_name": ""
+  },
+  "google": {
+    "service_account_file": "",
+    "access_token": "",
+    "language": "zh",
+    "model": "long",
+    "area": "global",
+    "project": "",
+    "url": "",
+    "phrases": []
+  },
+  "dashscope": {
+    "api_key": "",
+    "workspace_id": "",
+    "region": "beijing",
+    "model": "qwen3.8-livetranslate-flash-realtime",
+    "url": "",
+    "turn_mode": "server",
+    "voice": "Tina",
+    "turn_detection": "server_vad",
+    "silence_ms": 500,
+    "phrases": {}
+  },
+  "tencent": {
+    "api_key": "",
+    "base_url": "https://tokenhub.tencentmaas.com/v1",
+    "model": "hy-mt2-pro"
+  },
+  "fanyi": {
+    "app_id": "",
+    "secret_key": "",
+    "mode": "auto",
+    "model": "nmt"
+  },
+  "mt": {
+    "provider": "baidu",
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key": "",
+    "model": "deepseek-chat",
+    "source_lang": "zh",
+    "target_lang": "en",
+    "context_turns": 2,
+    "timeout_s": 12.0
+  },
+  "interim": {
+    "enabled": true,
+    "after_s": 0.6,
+    "interval_s": 0.45,
+    "min_chars": 4,
+    "grow_chars": 3,
+    "stale_s": 6.0
+  },
+  "ui": {
+    "overlay_font_px": 31,
+    "overlay_src_px": 32,
+    "overlay_opacity": 0.8,
+    "overlay_width": 1536,
+    "overlay_height": 267,
+    "overlay_bottom_margin": 130,
+    "show_source": true,
+    "history_lines": 1,
+    "stream_font_px": 18,
+    "stream_block_lines": 2
+  }
+}
