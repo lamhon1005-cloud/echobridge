@@ -3,6 +3,10 @@
 Windows 桌面实时同传。采系统声音或麦克风 → 流式识别 → 翻译 → 悬浮字幕。  
 自用工具，无账号、无计费、无联网协作。
 
+> **接手改代码？先看 [`AGENTS.md`](AGENTS.md)**——架构地图、不变量、各引擎脾气、改码流程。
+> 想知道某个阈值/写法为什么是这样、哪些方案试过不行，看 [`docs/DEVLOG.md`](docs/DEVLOG.md)。
+> 本 README 面向使用者，讲的是「怎么用」。
+
 ![主控面板](docs/shot_panel.png)
 
 ![悬浮字幕](docs/shot_overlay.png)
@@ -156,11 +160,13 @@ def build(cfg, on_error=None):
 > `maximum()` 还是旧值，设过去等于没设；而下一次判断会认为"用户不在底部"，
 > 从此再也不跟随。正确做法是等 `rangeChanged` 信号（Qt 算完范围才发）。
 
-**悬浮字幕条是"一段一块"**，而不是按行再切：一段原文从头到尾显示在同一块里，
-只在折行（`wrap_lines`）时换行；原文说完、下一段开始，才换到下一块。
-理由是观众主要看原文，把一段话切到两个块里读起来像断了半截。
-译文接在原文下方，它只是参考，长一点没关系——所以字幕条不吃「每段 N 行」这个设置，
-只有主界面字幕流吃。
+**悬浮字幕条是"一句一块"**（与主面板共用 `textflow.BLOCK_SENTENCES=1`）：
+一句话显示在同一块里，只在折行（`wrap_lines`）时换行；这句话说完、下一句开始，才换到下一块。
+理由是观众主要看内容，把一句话切到两个块里读起来像断了半截；而一句话里再按行切，
+中间结果不断刷新时上半屏会跟着抖。
+
+> 更早的版本这里按"一段一块"（VAD 切出来的一段）分，段里常有两三句，读起来像一坨。
+> 改成按句分的代价是必须先把「段」拆成「句」——这就是 `subtitle.RowAssembler` 存在的原因。
 
 设置页的「保留句数」（`ui.history_lines`）决定字幕条上最多留几段；
 窗口高度不够时先淘汰最旧的一段，不切半段。
@@ -178,11 +184,12 @@ def build(cfg, on_error=None):
 | `aliyun` | NLS WebSocket（JSON 帧） | 中 / 英 | AccessKeyId + Secret + AppKey | 语种绑项目，中英各一个 AppKey |
 | `volc` | 火山 v3 双向流式（二进制帧） | 中 / 英 | API Key 或 AppID+Token | 豆包 2.0；25 语种属另一个端点 |
 | `google` | **v2** gRPC StreamingRecognize | 中英日韩粤法德西俄（9） | 服务账号 JSON 或 token | chirp_3 中文准但首条约 4s；国内需代理 |
+| `qwen_translate` | Qwen3.8 Realtime（WebSocket） | 中英日韩法德西俄（8） | DashScope Key | 识别+翻译一体；**源语言由服务端自动检测**；整句下发，靠 `reveal_cps` 逐字上屏 |
 | `sherpa_online` | 本机 sherpa-onnx | 中 / 英 | 无（模型文件） | 不联网、零费用 |
 | `azure_mai` | MAI Streaming WebSocket | 同 azure_speech | 端点 + Key + 部署名 | 预览版，**界面已收起** |
 | `ensemble` | 多引擎并行 | 取成员交集 | — | draft 出草稿，final 出定稿（**界面已收起**） |
 
-设置页的下拉只列**开箱能用**的 7 家。`azure_mai` / `ensemble` / `null` 仍可从
+设置页的下拉只列**开箱能用**的 8 家。`azure_mai` / `ensemble` / `null` 仍可从
 config.json 或命令行切，但不摆在界面上——它们要么需要额外部署，要么只是调试开关。
 
 **每家要什么、去哪拿，见 [docs/凭证清单.md](docs/凭证清单.md)。**
@@ -272,12 +279,15 @@ run.bat probe-speech                      :: 只识别，能看到中间结果�
 ## 目录
 
 ```
-src/echobridge/capabilities.py  引擎能力表（能听哪些语言 / 是否自带译文）——界面唯一事实源
+AGENTS.md                    工程手册（给改代码的人/agent：架构、不变量、引擎脾气）
+docs/DEVLOG.md               开发史（每日变动、失败方案、阈值来历）
+src/echobridge/capabilities.py  引擎能力表（能听哪些语言 / 是否自带译文 / 字幕策略）——界面唯一事实源
 src/echobridge/engine.py     管线编排（断句、提交、翻译调度）
+src/echobridge/subtitle.py   句界与装行（唯一事实源）
 src/echobridge/audio/        采集、设备、VAD
-src/echobridge/asr/          识别（sherpa-onnx 本地 / 百度实时 / 工厂）
-src/echobridge/mt/           翻译（LLM / 百度 / 直通）
-src/echobridge/ui/           面板、悬浮字幕、设置
+src/echobridge/asr/          识别适配器 + 建连治理（link.py）
+src/echobridge/mt/           翻译（LLM / 百度 / 腾讯混元 / 直通）
+src/echobridge/ui/           面板、悬浮字幕、设置、分块
 logs/latency_*.csv           每句话的延迟实测
 docs/工程方案.md              设计决策、法务边界、路线图
 ```
