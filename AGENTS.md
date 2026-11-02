@@ -42,7 +42,7 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 
 ---
 
-## 3. 架构：三线程 + 八事件
+## 3. 架构：三条工作线程 + 八事件
 
 ```
 [采集线程]  soundcard/WASAPI loopback → Frame(seq, t, pcm) → queue
@@ -71,7 +71,7 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 | `capabilities.py` | **唯一事实源**：引擎能听哪些语言、是否自带译文、每家字幕策略 `SubtitlePolicy` | 加引擎时才动 |
 | `engine.py` (1487) | 管线编排：断句、落句、装行、翻译调度、收尾 | 最常改，也最容易改坏 |
 | `subtitle.py` (796) | **句界唯一事实源**：`SENT_END`、`punct_end_index`、`strip_head`、`extends`、`sentence_state`、`RowAssembler` | 改文本判据只改这里 |
-| `asr/*.py` | 8 个识别适配器，每个只负责协议与"本段全文" | 按引擎隔离 |
+| `asr/*.py` | 9 个识别适配器，每个只负责协议与"本段全文" | 按引擎隔离 |
 | `asr/link.py` | 建连治理：`warmup()` 后台建连、`PendingAudio` 有界缓存、`owner_of()` 按音频偏移归属 | 很少动 |
 | `asr/punct_rule.py` | `RulePunctuatedAsr`：给无标点引擎补句号/大写（partial **绝不补**） | 很少动 |
 | `mt/*.py` | 翻译：`llm`（OpenAI 兼容）/ `baidu` / `tencent`（混元）/ `passthrough` | 少动 |
