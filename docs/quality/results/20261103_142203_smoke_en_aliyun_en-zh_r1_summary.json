@@ -1,0 +1,87 @@
+{
+  "rows": 1,
+  "rows_measurable": 1,
+  "rows_born_by_final": 0,
+  "placeholder_only": 0,
+  "clock_ok": true,
+  "clock_reason": "",
+  "clock_slope": 1.0,
+  "clock_samples": 1625,
+  "dropped_frames": 0,
+  "lag_max_ms": 18.6,
+  "errors": [],
+  "metrics": {
+    "L1_first_char_ms": {
+      "n": 1,
+      "p50": 640.5,
+      "p90": 640.5,
+      "p95": 640.5,
+      "max": 640.5,
+      "mean": 640.5
+    },
+    "L2_stable_ms": {
+      "n": 1,
+      "p50": 1120.6,
+      "p90": 1120.6,
+      "p95": 1120.6,
+      "max": 1120.6,
+      "mean": 1120.6
+    },
+    "L3_final_ms": {
+      "n": 1,
+      "p50": 1903.5,
+      "p90": 1903.5,
+      "p95": 1903.5,
+      "max": 1903.5,
+      "mean": 1903.5
+    },
+    "L5_mt_final_ms": {
+      "n": 1,
+      "p50": 2438.9,
+      "p90": 2438.9,
+      "p95": 2438.9,
+      "max": 2438.9,
+      "mean": 2438.9
+    },
+    "L3_minus_engine_ms": {
+      "n": 1,
+      "p50": 20.2,
+      "p90": 20.2,
+      "p95": 20.2,
+      "max": 20.2,
+      "mean": 20.2
+    },
+    "R1_prefix_stable": {
+      "n": 1,
+      "p50": 0.9,
+      "p90": 0.9,
+      "p95": 0.9,
+      "max": 0.9,
+      "mean": 0.9
+    },
+    "R2_final_rewrites": {
+      "n": 1,
+      "p50": 5.0,
+      "p90": 5.0,
+      "p95": 5.0,
+      "max": 5,
+      "mean": 5.0
+    }
+  },
+  "mt": {
+    "jobs": 52,
+    "drafts": 23,
+    "errors": 0,
+    "wait_p50": 128.5,
+    "wait_p95": 728.7,
+    "call_p50": 466.5,
+    "call_p95": 1214.9
+  },
+  "provider": "aliyun",
+  "mt_provider": "baidu",
+  "src": "en",
+  "dst": "zh",
+  "clip": "eng-ch test.wav",
+  "pacing": "realtime",
+  "round": 1
+}

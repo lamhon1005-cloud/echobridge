@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import bench
 from . import capabilities as caps
 from .asr.factory import build_asr
 from .audio.capture import AudioCapture
@@ -1103,6 +1104,12 @@ class Engine:
         }
         if placeholder:
             meta["placeholder"] = True
+        # 帧时钟时间戳走旁路：基准脚本用「音频位置 0 的单调时间」把它换成音频位置，
+        # 从而得到本行的开口/句尾。**不用 `dur_s`/`finalize_ms` 反推**——那两个字段
+        # 一个取整、一个本身就在混算时钟，拿来当基准等于循环论证。
+        # 键必须是 `row_id`（行号），不是 `seg_id`：一行可能由多段拼成，
+        # 事件流里的 `seg_id` 字段装的也是行号，两边要对得上。
+        bench.note("seg_clock", row=row_id, t_onset=seg.t_onset, t_end=end_t)
         self._emit(Event("final", row_id, text, meta=meta))
         # 一段一译：每行自己的译文贴自己的块。自带译文的引擎
         # （Azure/Qwen 一体）不走翻译线程，否则同一句会译两遍。
@@ -1444,14 +1451,20 @@ class Engine:
             # 排队太久才轮到的草稿已经跟不上原文，丢掉比显示更诚实
             if provisional and time.perf_counter() - t_enq > self.cfg.interim.stale_s:
                 continue
+            # 旁路记"排队多久 / 调用多久"：**只写观测日志，不碰 Event.meta**。
+            # 外部只能看到 final → translation 的混合值，拆不开就只能猜瓶颈。
+            t_deq = time.perf_counter()
             try:
                 out = self._mt.translate(text, list(self._context))
             except TranslationError as e:
+                self._note_mt(row_id, seg_id, rev, provisional, t_enq, t_deq, False)
                 self._emit(Event("error", seg_id, str(e), meta={"scope": "mt"}))
                 continue
             except Exception as e:
+                self._note_mt(row_id, seg_id, rev, provisional, t_enq, t_deq, False)
                 self._emit(Event("error", seg_id, f"{type(e).__name__}: {e}", meta={"scope": "mt"}))
                 continue
+            self._note_mt(row_id, seg_id, rev, provisional, t_enq, t_deq, bool(out), len(out or ""))
             if not out:
                 continue
 
@@ -1466,6 +1479,34 @@ class Engine:
 
             self._context.append((text, out))
             self._settle(seg_id, out)
+
+    def _note_mt(
+        self,
+        row_id: int,
+        seg_id: int,
+        rev: int,
+        draft: bool,
+        t_enq: float,
+        t_deq: float,
+        ok: bool,
+        out_len: int = 0,
+    ) -> None:
+        """旁路记录一条翻译作业：排队多久、调用多久、成没成。
+
+        **不改进程内事件契约**——`translation` 事件的 `meta` 一个键都不加，
+        UI 与现有测试看到的仍是原来那一份。`bench` 关闭时这里是一次 `if` 返回。
+        """
+        bench.note(
+            "mt",
+            row=row_id,
+            seg=seg_id,
+            rev=rev,
+            draft=bool(draft),
+            wait_ms=round((t_deq - t_enq) * 1000, 1),
+            call_ms=round((time.perf_counter() - t_deq) * 1000, 1),
+            ok=bool(ok),
+            out_len=out_len,
+        )
 
     def _has_final_job(self, row_id: int) -> bool:
         with self._mtq.mutex:

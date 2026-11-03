@@ -1,0 +1,26 @@
+{
+  "platform": "win32",
+  "qt": "offscreen",
+  "injected_events": true,
+  "partial": {
+    "n": 6,
+    "p50": 75.0,
+    "p95": 86.5,
+    "max": 88.4,
+    "mean": 76.4
+  },
+  "final": {
+    "n": 6,
+    "p50": 1.4,
+    "p95": 3.2,
+    "max": 3.6,
+    "mean": 1.7
+  },
+  "translation": {
+    "n": 6,
+    "p50": 2.4,
+    "p95": 4.5,
+    "max": 4.9,
+    "mean": 2.7
+  }
+}

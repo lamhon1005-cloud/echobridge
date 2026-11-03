@@ -1,0 +1,47 @@
+{
+  "source": "20261103_142420_zh_smoke_aliyun_zh-en_r1.jsonl",
+  "rows": 4,
+  "rows_with_final_mt_shown": 4,
+  "rows_mt_unpaired": 0,
+  "rows_with_draft_shown": 1,
+  "l4_not_applicable": {
+    "born_by_final": 2,
+    "no_onset": 0
+  },
+  "l4_failed": {
+    "no_translation": 0,
+    "no_readable": 0
+  },
+  "L4": {
+    "n": 2,
+    "eligible": 2,
+    "failed": 0,
+    "p50": 3779.4,
+    "p95": 6119.4,
+    "max": 6379.4
+  },
+  "L5": {
+    "n": 4,
+    "p50": 910.9,
+    "p95": 2778.4,
+    "max": 3102.4
+  },
+  "R1": {
+    "rewritten": 3,
+    "compared": 18,
+    "rows_with_two_partials": 4
+  },
+  "map_mode": "identity",
+  "map_divergence_ms": {
+    "n": 4,
+    "max_abs": 11.96,
+    "mean": -11.96,
+    "sign_note": "mean 是 a_on 的差（音频位置），符号与延迟差相反；延迟差请看报告",
+    "affects": [
+      "L4",
+      "L5"
+    ],
+    "note": "identity：旧产物缺 clock_map，用 a0+音频位置近似。L4/L5 的基准都会受影响，幅度随位置变化，且只对应本批这几行"
+  },
+  "note": "L1/L2/L3/R1/R2 沿用旧表：文本未落盘，无法离线重算。"
+}

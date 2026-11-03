@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import bench
 from .. import capabilities as caps
 from ..config import AppConfig
 from ..events import Event
@@ -66,6 +67,18 @@ class SegmentItem(QWidget):
         line.setStyleSheet("background:#f1f3f7;")
         lay.addWidget(line)
         self.apply_font(self.font_px)
+        # 基准探针：只在显式打开时安装（关掉连过滤器都不装，零开销）。
+        # 量的是**绘制事件开始**的时刻，不等于屏幕光子——报告里两者分开写。
+        if bench.ENABLED:
+            self.src.installEventFilter(self)
+            self.dst.installEventFilter(self)
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802 (Qt 命名)
+        if ev.type() == QEvent.Type.Paint:
+            which = "src" if obj is self.src else ("dst" if obj is self.dst else "")
+            if which:
+                bench.note("paint", row=self.seg_id, which=which)
+        return super().eventFilter(obj, ev)
 
     def apply_font(self, px: int) -> None:
         self.font_px = max(11, min(40, int(px)))

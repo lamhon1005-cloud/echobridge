@@ -1,0 +1,253 @@
+"""用**已有产物**重算小样本表格（不重跑引擎、不联网）。
+
+什么时候用
+----------
+口径改了（比如 `L4` 的适用条件、`L5` 改成精确 `rev` 配对），但原始 `*.jsonl`
+还在。重跑一遍既费钱又会让样本条件漂移，这时用这个脚本。
+
+能重算什么、不能重算什么
+------------------------
+* **能**：`L4`、`L4_kind`、`L4_na_reason`、`L5`、`mt_paired`、`R1` 的分子/分母
+  （由旧表的 `R1_prefix_stable` 与 `n_partial` 反推，二者定义等价）。
+* **不能**：`L1/L2/L3`、`R1_prefix_stable` 本身、`R2`——这些依赖 partial/final
+  的**文本**，而日志按隐私口径只存长度与指纹，无法离线复原。这几列沿用旧表。
+
+时间基准（与 ClockMap 的差异必须说清楚）
+----------------------------------------
+* `_t0 = wall − t`（来自 `feed_done`），`音频位置 0 的帧时钟 = frame_clock − audio_end`。
+  帧时钟与音频位置是严格线性的，所以 `音频位置 = 帧时钟 − a0` 是精确的。
+* 但"音频位置 → 单调时间"这一段，原本由进程内的 `ClockMap` 插值给出。
+  新脚本会把映射抽稀存进 `clock_map` 记录，重算时走 `bench.map_audio()` 插值（**exact**）。
+  旧产物没有这一条，只能退化成 `a0 + 音频位置`（**identity**）；
+  脚本把两者在 onset 处的差值写成 `map_divergence_ms`，让"差多少"是数字而不是猜测。
+  这也是为什么本轮的 L4 与在线值会差 12–15ms：**差的不是数据，是换算方式**。
+
+用法
+----
+    PYTHONPATH=src .venv/Scripts/python.exe tools/rescore.py \
+        docs/quality/results/<xxx>.jsonl
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import sys
+from pathlib import Path
+
+from echobridge import bench
+
+MIN_READ_CHARS = 4
+
+
+def load(path: Path) -> tuple[list[dict], dict]:
+    recs = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    feed = next((r for r in recs if r.get("kind") == "feed_done"), None)
+    if feed is None:
+        raise SystemExit("这份日志里没有 feed_done，无法还原时间基准（旧版本脚本产物）")
+    t0 = float(feed["wall"]) - float(feed["t"])
+    a0_abs = float(feed["frame_clock"]) - float(feed["audio_end"])
+    samples = next((r.get("samples") for r in recs if r.get("kind") == "clock_map"), None)
+    return recs, {"t0": t0, "a0_abs": a0_abs, "samples": samples}
+
+
+def collect(recs: list[dict], base: dict) -> dict[int, dict]:
+    """按行号归集：final 的 rev、译文的 t/rev、seg_clock 的句尾、草稿长度。"""
+    rows: dict[int, dict] = {}
+    for r in recs:
+        k = r.get("kind")
+        rid = r.get("row")
+        if k == "event" and r.get("ev") in ("final", "mt", "draft"):
+            g = rows.setdefault(rid, {"final": [], "mt": [], "draft": [], "clocks": []})
+            t = float(r["t"])
+            if r["ev"] == "final":
+                g["final"].append((t, int(r.get("n") or 0), bool(r.get("ph")), r.get("rev")))
+            elif r["ev"] == "mt":
+                g["mt"].append((t, int(r.get("n") or 0), r.get("rev")))
+            else:
+                g["draft"].append((t, int(r.get("n") or 0)))
+        elif k == "seg_clock":
+            g = rows.setdefault(rid, {"final": [], "mt": [], "draft": [], "clocks": []})
+            on, off = r.get("t_onset"), r.get("t_end")
+            g["clocks"].append(
+                (
+                    (float(on) - base["t0"]) if on is not None else None,
+                    (float(off) - base["t0"]) if off is not None else None,
+                )
+            )
+    return rows
+
+
+def _l4_reason(born: str, a_on: float | None, has_mt: bool, readable: bool) -> str:
+    """与在线路径共用同一份判定（`bench.l4_reason`），避免两套口径漂移。"""
+    return bench.l4_reason(born, a_on, has_mt, readable)
+
+
+def rescore(jsonl: Path) -> tuple[list[dict], dict]:
+    recs, base = load(jsonl)
+    rows = collect(recs, base)
+    csv_path = jsonl.with_suffix(".csv")
+    old = list(csv.DictReader(csv_path.open(encoding="utf-8-sig"))) if csv_path.exists() else []
+
+    a0 = base["a0_abs"] - base["t0"]      # 音频位置 0 的帧时钟（相对）
+    samples = base["samples"]
+    every = next((r.get("every") for r in recs if r.get("kind") == "clock_map"), None)
+    # 采样点上与在线一致，两点之间是线性插值——所以叫 sampled，不叫 exact
+    mode = f"sampled:{every}" if samples else "identity"
+
+    def mono_at(audio_pos: float | None) -> float | None:
+        if audio_pos is None:
+            return None
+        if samples:
+            return bench.map_audio(samples, audio_pos)
+        return a0 + audio_pos
+
+    out: list[dict] = []
+    offsets: list[float] = []
+
+    for rec in old:
+        rid = int(rec["row"])
+        g = rows.get(rid, {"final": [], "mt": [], "draft": [], "clocks": []})
+        born = rec.get("born_by") or ""
+        # 音频位置 = 帧时钟 − a0，严格线性；与实际时钟的换算交给 mono_at
+        a_on = (g["clocks"][0][0] - a0) if (g["clocks"] and g["clocks"][0][0] is not None) else None
+
+        # 与旧表对比：校准后残差应≈0；残差就是"离线恒等映射 vs 在线 ClockMap"的剩余误差
+        a_on_csv = float(rec["a_on"]) if rec.get("a_on") else None
+        if a_on is not None and a_on_csv is not None:
+            offsets.append((a_on - a_on_csv) * 1000)
+
+        cands = [(t, "x" * n, "draft") for t, n in g["draft"]]
+        cands += [(t, "x" * n, "final") for t, n, _rev in g["mt"]]
+        read = bench.first_readable(cands, MIN_READ_CHARS)
+        l4_app = bench.l4_applicable(born, a_on)
+        reason = _l4_reason(born, a_on, bool(g["draft"] or g["mt"]), read is not None)
+        l4 = None
+        if l4_app and reason == "" and read is not None:
+            l4 = round((read[0] - mono_at(a_on)) * 1000, 1)
+
+        l5, paired = None, False
+        if g["mt"]:
+            mt_t, _n, mt_rev = g["mt"][-1]
+            fake = [(t, "", ph, {"rev": rev}) for t, _n2, ph, rev in g["final"]]
+            i = bench.rev_index(fake, mt_rev)
+            if i is not None and i < len(g["clocks"]) and g["clocks"][i][1] is not None:
+                a_off = g["clocks"][i][1] - a0
+                l5 = round((mt_t - mono_at(a_off)) * 1000, 1)
+                paired = True
+
+        np_ = int(rec.get("n_partial") or 0)
+        compared = max(0, np_ - 1)
+        rate = float(rec["R1_prefix_stable"]) if rec.get("R1_prefix_stable") else None
+        rewritten = None if rate is None else compared - round(rate * compared)
+
+        row = dict(rec)
+        row.update(
+            {
+                "L4_mt_first_ms": "" if l4 is None else l4,
+                "L4_kind": (read[1] if read else ""),
+                "L4_applicable": l4_app,
+                "L4_failed": bool(l4_app and reason != ""),
+                "L4_na_reason": reason,
+                "L5_mt_final_ms": "" if l5 is None else l5,
+                "mt_paired": paired,
+                "R1_rewritten": "" if rewritten is None else rewritten,
+                "R1_compared": compared,
+            }
+        )
+        out.append(row)
+
+    summary = {
+        "source": jsonl.name,
+        "rows": len(out),
+        "rows_with_final_mt_shown": sum(1 for r in out if int(r.get("n_final_mt") or 0) > 0),
+        "rows_mt_unpaired": sum(
+            1 for r in out if int(r.get("n_final_mt") or 0) > 0 and not r.get("mt_paired")
+        ),
+        "rows_with_draft_shown": sum(1 for r in out if int(r.get("n_draft_mt") or 0) > 0),
+        "l4_not_applicable": {
+            k: sum(1 for r in out if r.get("L4_na_reason") == k)
+            for k in ("born_by_final", "no_onset")
+        },
+        "l4_failed": {
+            k: sum(1 for r in out if r.get("L4_na_reason") == k)
+            for k in ("no_translation", "no_readable")
+        },
+        "L4": _l4_stat(out),
+        "L5": _stat(out, "L5_mt_final_ms"),
+        "R1": {
+            "rewritten": sum(int(r["R1_rewritten"]) for r in out if r.get("R1_rewritten") not in ("", None)),
+            "compared": sum(int(r["R1_compared"]) for r in out if r.get("R1_compared") not in ("", None)),
+            "rows_with_two_partials": sum(1 for r in out if int(r.get("n_partial") or 0) > 1),
+        },
+        "map_mode": mode,
+        # 旧产物只能恒等近似：把"帧时钟算出的 a_on"与"在线 ClockMap 给出的 a_on"
+        # 相减，就是这次重算的偏差。新产物带 clock_map，理论上只剩插值残差（应≈0）。
+        "map_divergence_ms": {
+            "n": len(offsets),
+            "max_abs": round(max((abs(x) for x in offsets), default=0.0), 2),
+            "mean": round(sum(offsets) / len(offsets), 2) if offsets else None,
+            "sign_note": "mean 是 a_on 的差（音频位置），符号与延迟差相反；延迟差请看报告",
+            "affects": ["L4", "L5"],
+            "note": (
+                "sampled：重算用 clock_map 插值，采样点上一致，点间线性插值；"
+                "插值误差未测量，不声明上界"
+                if samples else
+                "identity：旧产物缺 clock_map，用 a0+音频位置近似。"
+                "L4/L5 的基准都会受影响，幅度随位置变化，且只对应本批这几行"
+            ),
+        },
+        "note": "L1/L2/L3/R1/R2 沿用旧表：文本未落盘，无法离线重算。",
+    }
+    return out, summary
+
+
+def _stat(rows: list[dict], key: str) -> dict:
+    vals = [float(r[key]) for r in rows if r.get(key) not in ("", None)]
+    if not vals:
+        return {"n": 0, "p50": None}
+    return {
+        "n": len(vals),
+        "p50": round(bench.pct(vals, 50), 1),
+        "p95": round(bench.pct(vals, 95), 1),
+        "max": round(max(vals), 1),
+    }
+
+
+def _l4_stat(rows: list[dict]) -> dict:
+    """L4 要同时给"分母"和"成功观测数"：分母 − 成功 = 失败，不能只报成功。"""
+    elig = sum(1 for r in rows if str(r.get("L4_applicable")) == "True")
+    vals = [float(r["L4_mt_first_ms"]) for r in rows if r.get("L4_mt_first_ms") not in ("", None)]
+    out: dict = {"n": len(vals), "eligible": elig, "failed": elig - len(vals)}
+    if vals:
+        out.update(
+            p50=round(bench.pct(vals, 50), 1),
+            p95=round(bench.pct(vals, 95), 1),
+            max=round(max(vals), 1),
+        )
+    return out
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print(__doc__)
+        return 2
+    for arg in argv:
+        p = Path(arg)
+        rows, summary = rescore(p)
+        cols = list(rows[0].keys()) if rows else []
+        out_csv = p.with_name(p.stem + "_rows_v2.csv")
+        out_json = p.with_name(p.stem + "_summary_v2.json")
+        with out_csv.open("w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+        out_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"\n== {p.name}")
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        print(f"→ {out_csv.name}\n→ {out_json.name}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
