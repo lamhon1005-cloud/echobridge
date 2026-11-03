@@ -39,6 +39,21 @@ def main() -> int:
 
     cfg = AppConfig.load()
     cfg.asr.provider = provider
+    # 阶段 2 只读探测：--shadow-dedupe=<jsonl> 记录「换用锚点水位本会剥到哪」。
+    # 只开旁路，不改任何返回值；关掉等于不存在。
+    # 阶段 2 受控剥离：--strip-dedupe 打开（仅 aliyun 生效，见 Engine.__init__）。
+    if "--strip-dedupe" in sys.argv:
+        from echobridge import dedupe as _dd
+
+        _dd.STRIP = True
+        print("受控剥离：开（仅 aliyun）")
+    shadow = _opt("shadow-dedupe")
+    if shadow:
+        from echobridge import bench, dedupe
+
+        bench.ALLOW_TEXT = True
+        bench.bind(shadow, tool="run_provider", provider=provider, probe="dedupe_shadow")
+        dedupe.SHADOW = True
     # 语言默认跟着配置走；测中英方向要显式给 `--lang=zh`，
     # 因为 `_resolve_silence()` 按语种取断句阈值（中文 500 / 英文 280）。
     lang = _opt("lang")
@@ -122,6 +137,11 @@ def main() -> int:
             print(f"      S| {it.src[:56]!r}")
             print(f"      T| {it.dst[:44]!r}")
         print(f"  共 {len(items)} 个服务端句")
+    if shadow:
+        from echobridge import bench
+
+        bench.close()
+        print(f"\n旁路已写：{shadow}")
     return 0
 
 

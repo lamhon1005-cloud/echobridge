@@ -17,6 +17,8 @@ from __future__ import annotations
 import queue
 import types
 
+import pytest
+
 from echobridge.config import AppConfig, InterimConfig
 from echobridge.engine import Engine
 
@@ -382,3 +384,53 @@ def test_cumulative_asr_does_not_split_a_sentence_into_many_rows():
     assert finals
     assert len({e.seg_id for e in finals}) == 1, [e.text for e in finals]
     assert finals[-1].text == pieces[-1]
+
+
+# ------------------------------------------------ 阶段 2：云端改写已交付前缀
+#
+# 2026-11-03 实测（aliyun + zh-fin-120s.wav）：落句 21 条、占 20 行，其中 4 行
+# 把前 4 行原样重发了一遍。根因是 `_diff_text` 的水位是**字面/骨架前缀**比对：
+# 云端把已交付的「监察机会」改成「建仓的机会」，一个字之差就让
+# `_shared_prefix` 返回 0，整段 157 字被当成新内容重新落句（应剥 112 字）。
+#
+# 这两条是**红测试**：现在失败，修好之后要去掉 xfail 标记。
+# 任务卡：docs/quality/STAGE2_ISSUE_01_落句重复.md
+
+_ZH_DELIVERED = (
+    "啊，我们都知道就是说A股它有每年都有很多交易的机会。"
+    "啊，所以呢我们说呃这个呃A股3800左右呢，我们会呃看到一个比较好的监察机会。"
+    "那这个这个主要还是讲的是交易交易型的机会吧。"
+    "呃呃主要这个时候就说这个整个情绪非常低迷，对吧？"
+)
+_ZH_REVISED = _ZH_DELIVERED.replace("比较好的监察机会", "比较好的建仓的机会")
+_ZH_TAIL = "那我们之前有了一波从4300到3800的这么一个回调，大概500点左右。对，500点左右。"
+
+
+@pytest.mark.xfail(strict=True, reason="阶段 2 待批：改写过的前缀会让水位失效（见任务卡 01）")
+def test_diff_text_tolerates_one_char_revision():
+    """云端改一个字，增量就该是「新增那截」，不是整段。"""
+    eng = _engine()
+    eng._delivered = _ZH_DELIVERED
+    assert eng._diff_text(_ZH_REVISED + _ZH_TAIL) == _ZH_TAIL
+
+
+@pytest.mark.xfail(strict=True, reason="阶段 2 待批：改写过的前缀会让水位失效（见任务卡 01）")
+def test_revised_prefix_is_not_republished_as_new_rows():
+    """用户可见的那一面：同一批句子不该在下一批里再出现一次。"""
+    cfg = AppConfig()
+    cfg.mt.source_lang = "zh"
+    cfg.mt.provider = "passthrough"
+    seen: list = []
+    eng = Engine(cfg, seen.append)
+    eng._rows = eng._new_rows()
+    assert eng._rows.cjk
+    seg = types.SimpleNamespace(id=1, t_onset=0.0, t_last_audio=0.0, text="")
+
+    eng._publish_final_phrases(seg, _ZH_DELIVERED, 1.0, 1.0, False)
+    assert len([e for e in seen if e.kind == "final"]) == 4
+    seen.clear()
+
+    eng._publish_final_phrases(seg, _ZH_REVISED + _ZH_TAIL, 2.0, 2.0, False)
+    texts = [e.text for e in seen if e.kind == "final"]
+    assert len(texts) == 2, texts
+    assert texts[0] == "那我们之前有了一波从4300到3800的这么一个回调，大概500点左右。"

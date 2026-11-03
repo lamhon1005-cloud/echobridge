@@ -141,6 +141,21 @@ class Engine:
         #: 累积型识别器（火山/阿里）的 `take_final` 返回跨句全文，
         #: 不剥增量就把已交付的句子又切了一遍。
         self._delivered = ""
+        #: 已交付的**短语列表**（按标点切行后逐条落句的那些）。只给阶段 2 的
+        #: 只读水位探针用：整段文本做水位会被云端的一次改写整条打掉，
+        #: 而"最后一段说的话结束在哪"这个边界不受前面改写影响。
+        #: 默认空，`_diff_text` 的输出与它无关。
+        self._delivered_phrases: list[str] = []
+        # 阶段 2 只读探针（仅阿里、且仅在显式打开旁路时创建）。None 时零开销。
+        self._dedupe_shadow = None
+        # 阶段 2 受控剥离（仅阿里、且仅在显式打开时）。默认 False = 走旧水位。
+        self._dedupe_strip = False
+        if cfg.asr.provider == "aliyun":
+            from . import dedupe as _dd
+
+            if _dd.SHADOW:
+                self._dedupe_shadow = _dd.Shadow(cfg.asr.provider)
+            self._dedupe_strip = bool(_dd.STRIP)
         # 上一段交付的文本。**每次落句都要记**，不只强制切段：静音落句同样会
         # reset 适配器，而云端那个 utterance 可能还没结束，下一个 partial 会
         # 从这句话的开头重新给一遍。只在 _roll 里记，就是 seg 18/21/23/24
@@ -293,6 +308,7 @@ class Engine:
         # 不重置会把这一场的第一句接到上一场那行后面。
         self._rows = self._new_rows()
         self._delivered = ""
+        self._delivered_phrases = []
         self._pol = caps.subtitle_policy(self.cfg.asr.provider)
         self._drain_deadline = 0.0
         self.dropped_frames = 0
@@ -1024,6 +1040,24 @@ class Engine:
         return self._seg_id
 
     def _diff_text(self, text: str) -> str:
+        """`_diff_text_now` 的入口，顺带喂一次只读探针。
+
+        **受控剥离打开时**（`dedupe.STRIP` + 仅阿里），用锚点判据的切点顶替旧水位；
+        判据抛异常就退回旧逻辑——剥离绝不能因为自己出错而吞掉一整个识别结果。
+        """
+        base = self._diff_text_now(text)
+        self._shadow_diff(text, base)          # 探针只记录"旧判据会怎么做"
+        if not self._dedupe_strip:
+            return base
+        try:
+            from . import dedupe as _dd
+
+            p = _dd.plan(self._delivered_phrases, text)
+        except Exception:
+            return base
+        return text[p.cut :] if p.cut is not None else base
+
+    def _diff_text_now(self, text: str) -> str:
         """剥出这一版新交付的增量。**硬剥**，不吃标点。
 
         累积型识别器（火山/阿里）的 `take_final` 返回跨句全文，
@@ -1036,6 +1070,20 @@ class Engine:
         if text.startswith(self._delivered):
             return text[len(self._delivered) :]
         return strip_head(self._delivered, text) or text
+
+    def _shadow_diff(self, text: str, out: str) -> None:
+        """阶段 2 只读探针：记录「如果换用锚点水位，本会剥到哪」。
+
+        **不参与任何返回值**，并且**任何异常都在这里吃掉**——探针自己出错
+        绝不能冒到管线线程上（第一次采集就是因为字段名撞了 `bench.note(kind=)`
+        抛 TypeError，把整条落句线程打死，120 秒一条 final 都没有）。
+        """
+        if self._dedupe_shadow is None:
+            return
+        try:
+            self._dedupe_shadow.observe(self._delivered_phrases, text, out)
+        except Exception:
+            self._dedupe_shadow = None      # 出错就自弃，别每句都抛一次
 
     def _publish_final_phrases(
         self, seg: _Segment, text: str, end_t: float | None, now: float, cut: bool
@@ -1061,6 +1109,11 @@ class Engine:
             )
             if got:
                 pub = got
+                if p.strip():
+                    self._delivered_phrases.append(p.strip())
+        # 只留最近几条：水位锚点永远只用最后一条，留多了纯占内存
+        if len(self._delivered_phrases) > 40:
+            del self._delivered_phrases[:-40]
         self._delivered = text
         return pub
 
