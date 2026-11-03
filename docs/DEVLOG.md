@@ -74,6 +74,26 @@ L4 因此从 3767.4/4880.0 变成 3779.4/4895.0——本批口径下差的是换
 **v1.0 冻结（20:22）**：报告与产物在 `docs/quality/`，`MANIFEST.md` 列清单、
 `MANIFEST.sha256` 可逐文件校验。已入库（`85b43e4`），标签 `stage1-baseline-v1.0`。
 
+**范围变更（负责人 20:55）**：`S5`（口音/噪声）、`S6`（数字/否定）、**人工逐字稿全部不再要求**，
+现有四条素材（`zh-fin` / `en-med` / `en-pharma` / `en-fin`）即全部测试样本。
+后果写进 `docs/quality/SAMPLES.md` §7：**CER/WER、术语命中率、翻译质量比率本阶段一律不报**，
+只保留延迟与稳定性；四条素材的口音/噪声/数字属性未标注，不作结论。
+`tools/score_text.py` 因此不再是前置任务（没有参考文本 = 没有分母）。
+
+**核对哈希时发现两件事（都是真问题，已记进 SAMPLES.md §8/§9）**：
+
+1. **`config.json` 在冻结后被外部改过**（mtime `20:30:35`）：`asr.provider` `aliyun → volc`、
+   `vad.min_silence_ms` `280 → 900`。所以 `sha256sum -c` 现在 **18/19**，
+   `config.json` 一行 FAILED——这不是产物损坏，正是清单该起的作用。其余 18 项全 OK。
+   要紧的是：云引擎的 `SubtitlePolicy` 里 `min_silence_ms` / `min_silence_ms_cjk` 都是 0，
+   `_resolve_silence()` 不覆盖，**中文阈值直接取 `vad.min_silence_ms`**。
+   280→900 会让句长、段数、`L3` 全变，与 v1.0 不可比。跑矩阵前必须固定并写进报告。
+2. **v1.0 §2 的 VAD 行写错了**：报告写"中文 500 ms"，但原始 JSONL 的 session 记录是
+   `"vad_silence_ms": 280`。错因是按 `LOCAL_SENTENCE.min_silence_ms_cjk=500`（百度专用）推断，
+   而阿里/火山的 policy 该字段为 0。**数值是实测、没问题；错的是测试条件描述**，会让人复现不出来。
+   另有一层：280ms 是英文节奏，中文落句可能切在词中，所以 `L3 260.6ms` 不能当"句界正常"的证据。
+   修正只能升 **v1.1**（改 §2 一行 + §10 补一句），不原地改冻结版。
+
 ---
 
 ## 2026-10-28 · 基线与选型
