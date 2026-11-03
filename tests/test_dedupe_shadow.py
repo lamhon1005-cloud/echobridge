@@ -64,9 +64,9 @@ def test_real_repetition_with_long_history_never_loses_content():
 
 
 # ------------------------------------------------------------------ 模糊候选
-def test_fuzzy_unique_tolerates_one_char_revision():
-    """云端把已交付的最后一句改了一个字——精确找不到，但候选唯一，可以切。"""
-    revised = P3.replace("机会吧", "机会呀")
+def test_fuzzy_unique_tolerates_middle_revision():
+    """云端在句子**中间**少了一个字：末字没动，结束位置唯一，可以切。"""
+    revised = P3.replace("主要还是", "主要是")
     text = P1 + P2 + revised + "尾巴。"
     p = dedupe.plan([P1, P2, P3], text)
     assert p.kind == "fuzzy_ok"
@@ -74,10 +74,25 @@ def test_fuzzy_unique_tolerates_one_char_revision():
     assert p.candidates and p.candidates[0].dist >= 1
 
 
+def test_last_char_revision_is_end_ambiguous():
+    """末字被换掉：删除旧末字 与 用它替换新字 同为一编辑 → 不切。
+
+    **与新保全规则的冲突（须知）**：旧实现按"同分多吞"会把新字一起吃掉，
+    看起来更"干净"（末尾语气词不留），但代价是可能吞掉真内容。
+    R1 之后一律判不确定，引擎退回原路径，重复留着。
+    """
+    revised = P3.replace("机会吧", "机会呀")
+    text = P1 + P2 + revised + "尾巴。"
+    p = dedupe.plan([P1, P2, P3], text)
+    assert p.kind == "fuzzy_end_ambiguous"
+    assert p.cut is None
+
+
 def test_fuzzy_repeat_only_cuts_the_leading_one():
     """两处都只是"像"锚点：只认开头那处，后面那处当新内容留着。"""
-    second = P3.replace("机会吧", "机会吗")
-    text = P3.replace("机会吧", "机会呀") + "。" + second
+    first = P3.replace("主要还是", "主要是")
+    second = P3.replace("交易交易型", "交易型的")
+    text = first + "。" + second
     p = dedupe.plan([P3], text)
     assert p.kind == "fuzzy_ok", p
     assert second in text[p.cut:]
@@ -206,7 +221,7 @@ def _recs():
     t2 = (
         P1
         + P2.replace("监察", "建仓的")
-        + P3.replace("机会吧", "机会呀")
+        + P3.replace("主要还是", "主要是")
         + "那我们之前有了一波回调。"
     )
     t3 = "对，500点左右。那么其实呢技术的空间打开了。"
@@ -260,3 +275,34 @@ def test_exact_scan_is_not_truncated_by_report_cap():
     assert len(p.candidates) == dedupe.MAX_CANDIDATES   # 报告仍然限量
     assert p.unique is False                   # 不是唯一
     assert text[p.cut:].startswith(P3)         # 仍切在第一处之后
+
+
+# ------------------------------------------------ R1：模糊对齐的结束位置歧义
+def test_align_reports_all_tied_end_positions():
+    """`_align` 不再"同分取更长"，而是把同分结束位置全部报出来。"""
+    anchor = "甲乙丙丁戊己庚辛"
+    text = "甲乙丙丁戊己庚不保证收益。"
+    s, _idx = dedupe._skeleton_index(text)
+    got = dedupe._align(dedupe._skeleton(anchor), s, 0, 1)
+    assert got is not None
+    dist, ends = got
+    assert dist == 1
+    assert len(ends) >= 2, ends          # 删末字 / 换末字 同为一次编辑
+
+
+def test_end_tie_with_negation_is_refused():
+    """不得选取会吞掉"不"的切点。"""
+    anchor = "甲乙丙丁戊己庚辛"
+    text = "甲乙丙丁戊己庚不保证收益。"
+    p = dedupe.plan([anchor], text)
+    assert p.kind == "fuzzy_end_ambiguous", p
+    assert p.cut is None
+
+
+def test_end_tie_with_number_is_refused():
+    """数字开头同型反例：吞掉"9"会把 9000 变成 000。"""
+    anchor = "甲乙丙丁戊己庚8"
+    text = "甲乙丙丁戊己庚9000万。"
+    p = dedupe.plan([anchor], text)
+    assert p.kind == "fuzzy_end_ambiguous", p
+    assert p.cut is None

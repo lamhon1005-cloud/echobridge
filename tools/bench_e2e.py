@@ -161,9 +161,14 @@ def _route(rec: dict, col: Collector) -> None:
 
 
 # --------------------------------------------------------------------- 回放
-def feed(eng: Engine, audio: np.ndarray, sr: int, block: int, pacing: str) -> None:
-    """按块喂音频。`realtime` 用绝对时刻排程，避免累积漂移。"""
+def feed(eng: Engine, audio: np.ndarray, sr: int, block: int, pacing: str) -> int:
+    """按块喂音频。`realtime` 用绝对时刻排程，避免累积漂移。
+
+    返回**推进了多少块**——合成钟每块前进一个 `block_ms`，最后一小块也一样，
+    所以"块数 × block_ms"才是合成钟真正走过的时长，不等于音频时长。
+    """
     t0 = time.perf_counter()
+    blocks = 0
     for k in range(0, audio.size, block):
         if pacing == "realtime":
             dt = t0 + (k + block) / sr - time.perf_counter()
@@ -171,6 +176,8 @@ def feed(eng: Engine, audio: np.ndarray, sr: int, block: int, pacing: str) -> No
                 time.sleep(dt)
         bench.clock.add(k / sr)
         eng.push(audio[k : k + block])
+        blocks += 1
+    return blocks
 
 
 def wait_quiet(eng: Engine, col: Collector, quiet_s: float, max_s: float) -> None:
@@ -460,14 +467,25 @@ def run_round(args, audio: np.ndarray, cfg: AppConfig, round_id: int, outdir: Pa
     eng.prepare()
     eng.start(capture=False)
     try:
-        feed(eng, audio, cfg.audio.samplerate, cfg.audio.block_frames, args.pacing)
+        blocks = feed(eng, audio, cfg.audio.samplerate, cfg.audio.block_frames, args.pacing)
         # 诊断：合成钟与墙钟各自走到哪儿了。回放跑偏时，这条记录能立刻看出来，
         # 而不是等到 `fin_ms` 莫名其妙变成 0 才怀疑时钟。
+        #
+        # **合成钟零点**（`frame_zero`）：必须按"推进了多少块 × block_ms"反推，
+        # 不能用 `frame_clock − 音频时长`——最后一块不足时引擎仍推进整块，
+        # 两者差一个尾块（12ms / 15ms 就是这么来的）。这里记的是合成钟自己的原点，
+        # 不是另取一个"差不多同时"的 perf_counter。
+        advance = blocks * cfg.audio.block_ms / 1000.0
         bench.note(
             "feed_done",
             frame_clock=round(eng._push_t, 4),
+            frame_zero=round(eng._push_t - advance, 6),
+            frame_blocks=blocks,
+            block_ms=cfg.audio.block_ms,
+            frame_advance_s=round(advance, 6),
             wall=round(time.perf_counter(), 4),
             audio_end=round(audio.size / cfg.audio.samplerate, 3),
+            tail_block_ms=round((advance - audio.size / cfg.audio.samplerate) * 1000, 3),
             frame_lead_s=round(eng._push_t - time.perf_counter(), 3),
         )
         # 映射存盘：默认一块一点（20ms），超长音频才抽稀到 4000 点以内。
@@ -493,6 +511,11 @@ def run_round(args, audio: np.ndarray, cfg: AppConfig, round_id: int, outdir: Pa
         provider=args.provider, mt_provider=cfg.mt.provider, src=args.lang, dst=args.dst,
         clip=clip.name, pacing=args.pacing, round=round_id,
     )
+    # 旁路日志自己坏了，这一轮的数值就不能当"有效基准"报出去。
+    st = bench.status()
+    summary["evidence_ok"] = st["ok"]
+    if st["error"]:
+        summary["log_error"] = st["error"]
     bench.note("summary", **summary)
     bench.close()
 
@@ -569,6 +592,8 @@ def main(argv: list[str] | None = None) -> int:
         s = res["summary"]
         print(f"\n=== 第 {i} 轮  rows={s['rows']} 可测={s['rows_measurable']} "
               f"clock_ok={s['clock_ok']} {s['clock_reason']}")
+        if not s.get("evidence_ok", True):
+            print(f"  ⚠ 观测失败：{s.get('log_error', '')}｜本轮日志不完整，不作为有效基准")
         for k, m in s["metrics"].items():
             print(f"  {k:<28} n={m['n']:<3} p50={m['p50']:>8}  p95={m['p95']:>8}")
         j = s["mt"]

@@ -105,11 +105,16 @@ def _skeleton_index(text: str) -> tuple[str, list[int]]:
     return "".join(chars), idx
 
 
-def _align(skel: str, s: str, p: int, tol: int) -> tuple[int, int] | None:
-    """把锚点骨架 `skel` 对齐到 `s[p:]`，返回 (编辑距离, 吞掉几个字符)。
+def _align(skel: str, s: str, p: int, tol: int) -> tuple[int, tuple[int, ...]] | None:
+    """把锚点骨架 `skel` 对齐到 `s[p:]`，返回 (编辑距离, **所有**同分结束位置)。
 
     半全局：锚点必须被完整消费，文本侧允许多吞（云端插字/换字）。
     距离超过 `tol` 直接返回 None。
+
+    **不再"同分时多吞"**：多吞一个字与少吞一个字，如果编辑距离相同（例如
+    "删掉旧末字"与"把旧末字换成新输入的第一个字"），两种切点会删掉**不同的
+    正文字符**。这时返回全部同分位置，由调用方判为歧义并放弃切割——
+    宁可留着重复，也不能把"不"这种新内容的开头吃掉。
     """
     m = len(skel)
     n = min(len(s) - p, m + tol)
@@ -122,15 +127,17 @@ def _align(skel: str, s: str, p: int, tol: int) -> tuple[int, int] | None:
             cost = 0 if skel[i - 1] == s[p + j - 1] else 1
             cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
         prev = cur
-    best_j, best_d = 0, 10**9
-    # 从大到小找：同样距离时**多吞**几个字。锚点末尾被换掉一个字时，
-    # 少吞的那一版会把"呀"这种尾巴留在新内容开头。
-    for j in range(n, max(1, m - tol) - 1, -1):
-        if prev[j] < best_d:
-            best_d, best_j = prev[j], j
+    best_d = 10**9
+    ends: list[int] = []
+    for j in range(max(1, m - tol), n + 1):
+        d = prev[j]
+        if d < best_d:
+            best_d, ends = d, [j]
+        elif d == best_d:
+            ends.append(j)
     if best_d > tol:
         return None
-    return best_d, best_j
+    return best_d, tuple(ends)
 
 
 def plan(delivered: list[str], text: str, *, allow_fuzzy: bool = True) -> Plan:
@@ -223,7 +230,7 @@ def plan(delivered: list[str], text: str, *, allow_fuzzy: bool = True) -> Plan:
     if not allow_fuzzy:
         return Plan("none", None, anchor)
     tol = max(1, min(TOL_MAX, int(len(skel) * TOL_RATIO)))
-    raw: list[tuple[int, int, int]] = []      # (骨架起点, 距离, 吞掉几个字)
+    raw: list[tuple[int, int, tuple[int, ...]]] = []   # (骨架起点, 距离, 同分结束位置)
     # **全段扫，不设预算**：以前只扫到 `已交付长度 × 1.5`，第二处近似锚点落在
     # 预算之外就看不见，于是"唯一"是假的。这里的位置本来也不多（一句话的长度），
     # 这点开销远小于"误判唯一→多删一段"的代价。
@@ -235,33 +242,40 @@ def plan(delivered: list[str], text: str, *, allow_fuzzy: bool = True) -> Plan:
     # 相邻的 p 会一起命中同一个锚点（对齐从不同位置都能对齐上）。
     # 按"间隔小于锚点长度的三分之一"聚成一簇，每簇只留最优的那个。
     span = max(2, len(skel) // 3)
-    groups: list[list[tuple[int, int, int]]] = []
+    groups: list[list[tuple[int, int, tuple[int, ...]]]] = []
     for item in raw:
         if groups and item[0] - groups[-1][-1][0] <= span:
             groups[-1].append(item)
         else:
             groups.append([item])
-    found = [Candidate(idx[min(g, key=lambda x: x[1])[0]], min(x[1] for x in g), False) for g in groups]
-    if len(found) == 1:
-        pos = _skel_pos(idx, found[0].start)
-        got = _align(skel, s, pos, tol)
-        used = got[1] if got else len(skel)
-        return Plan("fuzzy_ok", _cut_after(idx, text, pos + used), anchor, found)
-    if len(found) > 1:
-        return Plan("fuzzy_ambiguous", None, anchor, found[:MAX_CANDIDATES], unique=False)
+    # 每簇里挑距离最小的那个；**起点合并成一簇不等于切点唯一**：
+    # 同一个起点仍可能有多个同分结束位置（见 `_align` 的说明）。
+    chosen = [min(g, key=lambda x: x[1]) for g in groups]
+    if any(len(c[2]) > 1 for c in chosen):
+        return Plan(
+            "fuzzy_end_ambiguous",
+            None,
+            anchor,
+            [Candidate(idx[c[0]], c[1], False) for c in chosen[:MAX_CANDIDATES]],
+            unique=False,
+        )
+    if len(chosen) == 1:
+        p0, d0, ends = chosen[0]
+        return Plan(
+            "fuzzy_ok",
+            _cut_after(idx, text, p0 + ends[0]),
+            anchor,
+            [Candidate(idx[p0], d0, False)],
+        )
+    if len(chosen) > 1:
+        return Plan(
+            "fuzzy_ambiguous",
+            None,
+            anchor,
+            [Candidate(idx[c[0]], c[1], False) for c in chosen[:MAX_CANDIDATES]],
+            unique=False,
+        )
     return Plan("none", None, anchor)
-
-
-def _skel_pos(idx: list[int], char_pos: int) -> int:
-    """字符下标 → 骨架下标（二分；idx 单调）。"""
-    lo, hi = 0, len(idx)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if idx[mid] < char_pos:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo
 
 
 def _cut_after(idx: list[int], text: str, skel_end: int) -> int:

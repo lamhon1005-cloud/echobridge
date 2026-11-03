@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from bisect import bisect_left
 from pathlib import Path
@@ -42,51 +43,107 @@ ALLOW_TEXT = False
 _t0 = time.perf_counter()
 _session: "Session | None" = None
 _subscribers: list = []
+#: 最近一次会话的失败原因。会话关掉之后 `_session` 就没了，摘要还得能说清楚
+#: "这一轮的日志为什么不能当证据"。
+_last_error = ""
 
 
 # --------------------------------------------------------------------- 会话
 class Session:
-    """一份 JSONL 观测记录。行级缓冲，关闭时统一刷盘。"""
+    """一份 JSONL 观测记录。行级缓冲，关闭时统一刷盘。
+
+    并发与故障隔离（2026-11-03 R2）
+    ------------------------------
+    * **会话级锁**：`write` / `flush` / `close` 共用一把 `threading.Lock`。
+      识别线程、翻译线程、GUI 都会打点，不串行化就会出现记录交错或丢行。
+    * **订阅者在锁外调用**：订阅者可能回头再打一条（重入），锁内调用会自锁。
+    * **写失败不外抛**：写/刷盘/关闭任一失败 → 记下原因、停用本会话、清空缓冲，
+      调用方（识别、final、MT）完全感知不到。基准摘要据此标"证据不完整"。
+    """
 
     def __init__(self, path: str | Path, meta: dict[str, Any] | None = None) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
         self._fh = self.path.open("w", encoding="utf-8")
         self._buf: list[str] = []
         self._pending = 0
+        self.records = 0          # 累计写入条数（含已刷盘的），`session_end` 用它
+        self.error = ""           # 非空 = 本会话已停用，值就是失败原因
+        self._closed = False
         self.meta = dict(meta or {})
         self.write("session", **self.meta)
 
+    # -- 内部（调用方必须已持锁）--
+    def _fail_locked(self, exc: BaseException) -> None:
+        if not self.error:
+            self.error = f"{type(exc).__name__}: {exc}"
+        self._buf.clear()
+        self._pending = 0
+        try:
+            self._fh.close()
+        except Exception:
+            pass
+
+    def _flush_locked(self) -> None:
+        if not self._buf:
+            return
+        try:
+            self._fh.write("\n".join(self._buf) + "\n")
+            self._fh.flush()
+        except Exception as exc:
+            self._fail_locked(exc)
+            return
+        self._buf.clear()
+        self._pending = 0
+
+    # -- 对外 --
     def write(self, kind: str, **fields: Any) -> None:
         rec: dict[str, Any] = {"kind": kind, "t": round(now(), 3)}
         rec.update(fields)
-        self._buf.append(json.dumps(rec, ensure_ascii=False, default=str))
-        self._pending += 1
-        for fn in _subscribers:
+        try:
+            line = json.dumps(rec, ensure_ascii=False, default=str)
+        except Exception:
+            return                      # 不可序列化的字段直接丢，不惊动调用方
+        with self._lock:
+            if self._closed or self.error:
+                return
+            self._buf.append(line)
+            self._pending += 1
+            self.records += 1
+            if self._pending >= 64:
+                self._flush_locked()
+        # 锁外回调：订阅者可能再打点，锁内调用会死锁
+        for fn in list(_subscribers):
             try:
                 fn(rec)
             except Exception:
                 pass
-        if self._pending >= 64:
-            self.flush()
 
     def flush(self) -> None:
-        if not self._buf:
-            return
-        self._fh.write("\n".join(self._buf) + "\n")
-        self._buf.clear()
-        self._pending = 0
-        self._fh.flush()
+        with self._lock:
+            if self._closed or self.error:
+                return
+            self._flush_locked()
 
     def close(self) -> None:
-        try:
-            self.write("session_end", records=self._pending)
-            self.flush()
-        finally:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if not self.error:
+                end = {"kind": "session_end", "t": round(now(), 3), "records": self.records}
+                try:
+                    self._buf.append(json.dumps(end, ensure_ascii=False))
+                    self._pending += 1
+                    self._flush_locked()
+                except Exception as exc:
+                    self._fail_locked(exc)
             try:
                 self._fh.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                if not self.error:
+                    self.error = f"{type(exc).__name__}: {exc}"
 
 
 def bind(path: str | Path, **meta: Any) -> Session:
@@ -95,8 +152,9 @@ def bind(path: str | Path, **meta: Any) -> Session:
     订阅者在 `bind()` 之后注册（每轮重新注册），这里清空上一轮的订阅，
     防止长进程跑多轮时旧收集器还被回调。
     """
-    global _session, _t0, ENABLED
+    global _session, _t0, ENABLED, _last_error
     _subscribers.clear()
+    _last_error = ""
     ENABLED = True
     _t0 = time.perf_counter()
     _session = Session(path, meta)
@@ -104,11 +162,26 @@ def bind(path: str | Path, **meta: Any) -> Session:
 
 
 def close() -> None:
-    global _session, ENABLED
-    if _session is not None:
-        _session.close()
+    """关闭会话。**不抛异常**：调用方多半在 finally 里，不该被日志问题打断。"""
+    global _session, ENABLED, _last_error
+    s = _session
+    if s is not None:
+        s.close()
+        if s.error:
+            _last_error = s.error
     _session = None
     ENABLED = False
+
+
+def status() -> dict:
+    """观测状态。`error` 非空表示证据不完整，基准摘要必须据此标注。"""
+    s = _session
+    return {
+        "enabled": bool(ENABLED),
+        "ok": not (_last_error or (s.error if s else "")),
+        "error": _last_error or (s.error if s else ""),
+        "records": s.records if s else 0,
+    }
 
 
 def subscribe(fn) -> None:
@@ -127,16 +200,18 @@ def rel(perf_counter_value: float) -> float:
 
 
 def write(kind: str, **fields: Any) -> None:
-    if not ENABLED or _session is None:
+    # 关闭状态先返回：不碰会话、不取锁（硬约束 1）
+    if not ENABLED:
         return
-    _session.write(kind, **fields)
+    s = _session
+    if s is None:
+        return
+    s.write(kind, **fields)
 
 
 def note(kind: str, **fields: Any) -> None:
     """热路径用的别名：语义与 `write` 相同，关闭时立刻返回。"""
-    if not ENABLED or _session is None:
-        return
-    _session.write(kind, **fields)
+    write(kind, **fields)
 
 
 def digest(text: str) -> str:

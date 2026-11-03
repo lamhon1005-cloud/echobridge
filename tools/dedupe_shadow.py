@@ -38,6 +38,7 @@ KIND_ZH = {
     "unsafe_prefix": "前文不像",
     "fuzzy_ok": "模糊唯一",
     "fuzzy_ambiguous": "模糊歧义",
+    "fuzzy_end_ambiguous": "结尾同分歧义",
     "none": "未命中",
 }
 

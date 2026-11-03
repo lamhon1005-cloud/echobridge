@@ -50,10 +50,12 @@ def _finals(seen: list) -> list[str]:
     return [e.text for e in seen if e.kind == "final"]
 
 
+# 改写放在句子**中间**：末字不变 → 结束位置唯一 → 仍可切。
+# 末字被换掉的那类会判"结尾同分歧义"并退回原路径（见 test_dedupe_shadow）。
 REVISED = (
     P1
     + P2.replace("监察", "建仓的")
-    + P3.replace("机会吧", "机会呀")
+    + P3.replace("主要还是", "主要是")
 )
 
 
@@ -119,3 +121,15 @@ def test_repeat_within_new_content_is_kept():
     _say(eng, [P1 + P2 + P3, REVISED + T2 + second])
     texts = _finals(seen)
     assert T2 in texts and second in texts, texts
+
+
+def test_end_ambiguity_falls_back_and_keeps_new_content():
+    """结尾同分歧义 → 候选被拒 → 退回原路径，新内容整段保留（含否定词与数字）。"""
+    anchor = "甲乙丙丁戊己庚辛"
+    for new_text in ("不保证收益。", "9000万。", "不超过3800点。"):
+        eng, seen = _engine(True)
+        _say(eng, [anchor, anchor[:-1] + new_text])
+        texts = _finals(seen)
+        # 退回旧路径：整段（含已交付前缀）重新发出，新内容一个字不少
+        assert texts[-1].endswith(new_text), (new_text, texts)
+        assert new_text in texts[-1]

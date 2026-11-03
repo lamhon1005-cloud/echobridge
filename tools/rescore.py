@@ -14,8 +14,13 @@
 
 时间基准（与 ClockMap 的差异必须说清楚）
 ----------------------------------------
-* `_t0 = wall − t`（来自 `feed_done`），`音频位置 0 的帧时钟 = frame_clock − audio_end`。
+* `_t0 = wall − t`（来自 `feed_done`），`音频位置 0 的帧时钟 = 合成钟原点`。
   帧时钟与音频位置是严格线性的，所以 `音频位置 = 帧时钟 − a0` 是精确的。
+* **零点怎么恢复**（R3）：优先用新日志里明确记录的 `frame_zero`；没有就用
+  `frame_clock − frame_blocks × block_ms`；两者都没有（旧产物）才退回
+  `frame_clock − audio_end`，并标记 `origin=approx`——**这条不精确**，因为
+  最后一小块不足 `block_ms` 时引擎仍推进整块，差值正是尾块（12ms / 15ms）。
+  缺必要信息时只标注、不猜测。
 * 但"音频位置 → 单调时间"这一段，原本由进程内的 `ClockMap` 插值给出。
   新脚本会把映射抽稀存进 `clock_map` 记录，重算时走 `bench.map_audio()` 插值（**exact**）。
   旧产物没有这一条，只能退化成 `a0 + 音频位置`（**identity**）；
@@ -40,15 +45,50 @@ from echobridge import bench
 MIN_READ_CHARS = 4
 
 
+def origin_from_feed(feed: dict) -> tuple[float | None, str, float | None]:
+    """从 `feed_done` 恢复**合成钟原点**。返回 (a0_abs, 模式, 尾块差 ms)。
+
+    模式：
+    * `explicit`  —— 日志直接记了 `frame_zero`（新产物，最可靠）
+    * `blocks`    —— 记了 `frame_blocks` + `block_ms`，按实际推进量反推
+    * `approx`    —— 只有 `audio_end`（旧产物）：**不精确**，差一个尾块
+    * `unknown`   —— 连 frame_clock 都没有，无法恢复
+
+    尾块差只在知道块数时才算得出来；不知道就是 `None`，不猜。
+    """
+    if feed.get("frame_clock") is None:
+        return None, "unknown", None
+    fc = float(feed["frame_clock"])
+    if feed.get("frame_zero") is not None:
+        return float(feed["frame_zero"]), "explicit", feed.get("tail_block_ms")
+    if feed.get("frame_blocks") is not None and feed.get("block_ms") is not None:
+        advance = float(feed["frame_blocks"]) * float(feed["block_ms"]) / 1000.0
+        tail = None
+        if feed.get("audio_end") is not None:
+            tail = round((advance - float(feed["audio_end"])) * 1000, 3)
+        return fc - advance, "blocks", tail
+    if feed.get("audio_end") is not None:
+        return fc - float(feed["audio_end"]), "approx", None
+    return None, "unknown", None
+
+
 def load(path: Path) -> tuple[list[dict], dict]:
     recs = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     feed = next((r for r in recs if r.get("kind") == "feed_done"), None)
     if feed is None:
         raise SystemExit("这份日志里没有 feed_done，无法还原时间基准（旧版本脚本产物）")
     t0 = float(feed["wall"]) - float(feed["t"])
-    a0_abs = float(feed["frame_clock"]) - float(feed["audio_end"])
+    a0_abs, origin_mode, tail_ms = origin_from_feed(feed)
+    if a0_abs is None:
+        raise SystemExit("feed_done 缺 frame_clock，无法恢复合成钟零点")
     samples = next((r.get("samples") for r in recs if r.get("kind") == "clock_map"), None)
-    return recs, {"t0": t0, "a0_abs": a0_abs, "samples": samples}
+    return recs, {
+        "t0": t0,
+        "a0_abs": a0_abs,
+        "samples": samples,
+        "origin_mode": origin_mode,
+        "tail_block_ms": tail_ms,
+    }
 
 
 def collect(recs: list[dict], base: dict) -> dict[int, dict]:
@@ -157,8 +197,10 @@ def rescore(jsonl: Path) -> tuple[list[dict], dict]:
         )
         out.append(row)
 
+    origin_mode = base.get("origin_mode", "unknown")
     summary = {
         "source": jsonl.name,
+        "rescored_version": "v3",
         "rows": len(out),
         "rows_with_final_mt_shown": sum(1 for r in out if int(r.get("n_final_mt") or 0) > 0),
         "rows_mt_unpaired": sum(
@@ -181,6 +223,16 @@ def rescore(jsonl: Path) -> tuple[list[dict], dict]:
             "rows_with_two_partials": sum(1 for r in out if int(r.get("n_partial") or 0) > 1),
         },
         "map_mode": mode,
+        "clock_origin": {
+            "mode": origin_mode,
+            "tail_block_ms": base.get("tail_block_ms"),
+            "note": {
+                "explicit": "日志直接记录了合成钟零点（frame_zero），可直接使用",
+                "blocks": "按 frame_blocks × block_ms 反推合成钟零点，精确",
+                "approx": "旧产物只有 audio_end：零点含尾块误差，**不能精确恢复**",
+                "unknown": "缺 frame_clock，无法恢复零点",
+            }.get(origin_mode, ""),
+        },
         # 旧产物只能恒等近似：把"帧时钟算出的 a_on"与"在线 ClockMap 给出的 a_on"
         # 相减，就是这次重算的偏差。新产物带 clock_map，理论上只剩插值残差（应≈0）。
         "map_divergence_ms": {
@@ -236,8 +288,9 @@ def main(argv: list[str]) -> int:
         p = Path(arg)
         rows, summary = rescore(p)
         cols = list(rows[0].keys()) if rows else []
-        out_csv = p.with_name(p.stem + "_rows_v2.csv")
-        out_json = p.with_name(p.stem + "_summary_v2.json")
+        # v3：零点恢复口径变了（尾块不再混进零点）。旧 v2 产物保留不动。
+        out_csv = p.with_name(p.stem + "_rows_v3.csv")
+        out_json = p.with_name(p.stem + "_summary_v3.json")
         with out_csv.open("w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
             w.writeheader()
