@@ -1,7 +1,7 @@
 # EchoBridge 端到端质量基准（阶段 1）· v1.0
 
 > **冻结版本 v1.0 · 2026-11-03 20:22** · 执行 Agent B
-> 代码基线 `master@56a4b0d` + 本阶段未提交改动（清单与校验见 `MANIFEST.md`）
+> 代码基线 `master@56a4b0d` + 阶段 1 改动（标签 `stage1-baseline-v1.0`；清单与校验见 `MANIFEST.md`）
 > 状态：**小样本基准完成、口径已通过；待项目负责人最终批准。全矩阵未启动。**
 >
 > 交付口径：`results/*_rows_v2.csv` / `*_summary_v2.json`（由 `tools/rescore.py` 从原始 JSONL 重算，未重跑引擎）。
