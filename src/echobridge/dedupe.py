@@ -248,34 +248,49 @@ def plan(delivered: list[str], text: str, *, allow_fuzzy: bool = True) -> Plan:
             groups[-1].append(item)
         else:
             groups.append([item])
-    # 每簇里挑距离最小的那个；**起点合并成一簇不等于切点唯一**：
-    # 同一个起点仍可能有多个同分结束位置（见 `_align` 的说明）。
-    chosen = [min(g, key=lambda x: x[1]) for g in groups]
-    if any(len(c[2]) > 1 for c in chosen):
+    # **起点合并成一簇，不等于切点唯一**。簇内要攒齐：
+    #   ① 全部"最小距离"的起点（不只是 `min()` 挑出来的那一个）；
+    #   ② 每个起点的**全部**同分结束位置（见 `_align`）；
+    # 再统一换成原文绝对切点去重。去重后只剩一个才接受。
+    clusters = [_cluster_cuts(g, idx, text) for g in groups]
+    flat = [c for g in groups for c in g]            # 报告用：簇内全部候选
+    if any(len(cuts) > 1 for cuts in clusters):
         return Plan(
             "fuzzy_end_ambiguous",
             None,
             anchor,
-            [Candidate(idx[c[0]], c[1], False) for c in chosen[:MAX_CANDIDATES]],
+            [Candidate(idx[p], d, False) for p, d, _e in flat][:MAX_CANDIDATES],
             unique=False,
         )
-    if len(chosen) == 1:
-        p0, d0, ends = chosen[0]
-        return Plan(
-            "fuzzy_ok",
-            _cut_after(idx, text, p0 + ends[0]),
-            anchor,
-            [Candidate(idx[p0], d0, False)],
-        )
-    if len(chosen) > 1:
+    if len(clusters) == 1:
+        cut = next(iter(clusters[0]))
+        p0, d0, _ends = min(groups[0], key=lambda x: x[1])
+        return Plan("fuzzy_ok", cut, anchor, [Candidate(idx[p0], d0, False)])
+    if len(clusters) > 1:
         return Plan(
             "fuzzy_ambiguous",
             None,
             anchor,
-            [Candidate(idx[c[0]], c[1], False) for c in chosen[:MAX_CANDIDATES]],
+            [Candidate(idx[p], d, False) for p, d, _e in flat][:MAX_CANDIDATES],
             unique=False,
         )
     return Plan("none", None, anchor)
+
+
+def _cluster_cuts(group: list[tuple[int, int, tuple[int, ...]]], idx: list[int], text: str) -> set[int]:
+    """把一簇里**全部最优候选**的结束位置换成原文绝对切点，去重。
+
+    只取 `min(distance)` 的那一个起点是不够的：同一簇里另一个起点同样达到
+    最小距离、但指向不同切点时，按任何一个切都会删掉不同的正文字符。
+    反过来，两个起点算出来的**绝对切点相同**，那就只是一个切点，可以接受。
+    """
+    best = min(d for _p, d, _e in group)
+    return {
+        _cut_after(idx, text, p + e)
+        for p, d, ends in group
+        if d == best
+        for e in ends
+    }
 
 
 def _cut_after(idx: list[int], text: str, skel_end: int) -> int:

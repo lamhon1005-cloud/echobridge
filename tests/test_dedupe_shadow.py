@@ -306,3 +306,33 @@ def test_end_tie_with_number_is_refused():
     p = dedupe.plan([anchor], text)
     assert p.kind == "fuzzy_end_ambiguous", p
     assert p.cut is None
+
+
+# ------------------------------------------------ R1 补充：同簇不同起点的切点
+_HEAD24 = "头" * 24
+
+
+def test_same_cluster_two_starts_different_cuts_is_refused():
+    """同簇两个同分起点、各自结束位置唯一，但绝对切点不同 → 必须拒绝。
+
+    旧实现只 `min()` 留一个起点（这里是 24），会切在 30；另一处起点 26
+    同样是最小距离、同样只有一个结束位置，切点是 32。两者删掉的正文字符不同。
+    """
+    for anchor, tail in (("AAAAAA", "ABAAAABA"), ("AAAAAB", "ABAAABAB")):
+        text = _HEAD24 + tail
+        p = dedupe.plan([_HEAD24, anchor], text)
+        assert p.kind == "fuzzy_end_ambiguous", (anchor, tail, p)
+        assert p.cut is None
+
+
+def test_cluster_cuts_accepts_same_absolute_cut():
+    """不同起点算出来是同一个绝对切点 → 只是一个切点，可以接受。"""
+    idx = list(range(30))
+    text = "x" * 30
+    assert dedupe._cluster_cuts([(0, 0, (10,)), (2, 0, (8,))], idx, text) == {10}
+
+
+def test_cluster_cuts_rejects_different_absolute_cuts():
+    idx = list(range(30))
+    text = "x" * 30
+    assert dedupe._cluster_cuts([(0, 0, (10,)), (2, 0, (9,))], idx, text) == {10, 11}

@@ -148,6 +148,15 @@
 
 全量 **375 passed / 2 xfailed**；审校包 `docs/quality/STAGE2_REVIEW_02_R1R2R3.md`。
 
+**复核补充（A 提的三个收尾缺口）**：
+① R1 簇内 `min()` 只留一个起点不够——新增 `_cluster_cuts`，把簇内**全部最小距离起点**
+的全部结束位置换成原文绝对切点去重，唯一才接受；
+② R2 `status()` 原来读在 summary 写入与 close 之前，若这两步才失败会误报"有效"——
+抽出 `finish_round()`，关闭之后才取最终状态，JSONL 里那条 summary 标 `summary_scope=pre_close`；
+③ R3 现场 `analyze()` 仍以 `ClockMap(0)` 为原点，与离线的 `frame_zero` 不同源——
+`analyze` 新增 `frame_zero` 参数，对照测试改为真正调用 `analyze()` 与 `rescore()`。
+全量 **382 passed / 2 xfailed**。
+
 全量 **356 passed, 2 xfailed**；界面回归 34 pass / 1 skip。审校材料：
 `docs/quality/STAGE2_REVIEW_01_受控剥离.md`。
 

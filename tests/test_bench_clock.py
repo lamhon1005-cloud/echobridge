@@ -173,3 +173,103 @@ def test_old_formula_would_be_off_by_more_than_20ms(tmp_path):
     # 旧公式零点比真实零点晚 12ms；映射斜率 2 → 时间差 24ms
     assert (a0_old - 1000.0) * 1000 == pytest.approx(12.0, abs=1e-6)
     assert abs((a0_old - 1000.0) * 2 * 1000) > 20
+
+
+# -------------------------------------------------- 3. 现场分析接入同一个零点
+def _seed_clock_map(base: float = 50.0, slope: float = 2.0) -> list[list[float]]:
+    """把非恒等映射 seed 进 `bench.clock`：mono = base + slope × audio。"""
+    from echobridge import bench
+
+    samples = [[round(i * 0.02, 6), round(base + slope * i * 0.02, 6)] for i in range(0, 160)]
+    bench.ENABLED = True
+    bench.clock.clear()
+    for a, m in samples:
+        bench.clock.add(a, m)
+    return samples
+
+
+def _clear_clock_map() -> None:
+    from echobridge import bench
+
+    bench.clock.clear()
+    bench.ENABLED = False
+
+
+def test_analyze_and_rescore_share_the_same_frame_zero(tmp_path):
+    """现场 `analyze()` 与离线 `rescore()` 必须用同一个合成钟零点。
+
+    故意让合成钟原点比 `ClockMap(0)` 晚 10ms，并叠加尾块（12.168s / 609 块）
+    与非恒等映射（斜率 2）：
+    - 用新零点：两条路径都得到 a_on=1.0s、L4=4000ms、L5=2000ms；
+    - 用旧的 `clock.at(0)`：a_on=1.01s → L4=3980ms（差 20ms）。
+    """
+    from echobridge import bench
+
+    import bench_e2e
+
+    t0 = 50.0
+    offset = 0.01                       # 合成钟原点比 ClockMap(0) 晚 10ms
+    fz_rel = t0 + offset                # 相对口径 = 50.01
+    fz_abs = t0 + fz_rel                # 100.01
+
+    samples = _seed_clock_map(base=t0, slope=2.0)
+    try:
+        # ---- 现场路径：直接喂 Collector，调用真实的 analyze() ----
+        col = bench_e2e.Collector()
+        col.rows[1] = {
+            "partial": [(50.0, "x" * 6)],
+            "final": [(55.0, "y" * 12, False, {"rev": 1, "dur_s": 1.0, "finalize_ms": 0.0})],
+            "draft": [],
+            "mt": [(56.0, "z" * 8, 1)],
+            "first": "partial",
+        }
+        col.clocks[1] = [(fz_rel + 1.0, fz_rel + 2.0)]
+        live = bench_e2e.analyze(col, 1, True, frame_zero=fz_rel)[0]
+
+        # 用旧原点（ClockMap(0)）对照：这就是"没有接入 frame_zero"时的结果
+        legacy = bench_e2e.analyze(col, 1, True, frame_zero=None)[0]
+
+        assert live["a_on"] == pytest.approx(1.0, abs=1e-6)
+        assert live["L4_mt_first_ms"] == pytest.approx(4000.0, abs=0.1)
+        assert live["L5_mt_final_ms"] == pytest.approx(2000.0, abs=0.1)
+        # 10ms 零点差 × 斜率 2 → 20ms，正是 20ms 容差会盖住的固定偏移
+        assert legacy["L4_mt_first_ms"] == pytest.approx(3980.0, abs=0.2)
+    finally:
+        _clear_clock_map()
+
+    # ---- 离线路径：同一批数字写进日志再重算 ----
+    blocks = _blocks_for(12.168)
+    advance = blocks * BLOCK_MS / 1000.0
+    recs = [
+        {"kind": "session", "t": 0.0, "clip": "gap"},
+        {
+            "kind": "feed_done", "t": 0.0, "wall": t0,
+            "frame_clock": round(fz_abs + advance, 4),
+            "frame_zero": round(fz_abs, 6),
+            "frame_blocks": blocks, "block_ms": BLOCK_MS,
+            "audio_end": 12.168, "tail_block_ms": 12.0,
+        },
+        {"kind": "clock_map", "every": 1, "samples": samples},
+        {"kind": "event", "ev": "final", "row": 1, "t": 55.0, "n": 12, "ph": False, "rev": 1},
+        {"kind": "event", "ev": "mt", "row": 1, "t": 56.0, "n": 8, "rev": 1},
+        {"kind": "seg_clock", "row": 1, "t_onset": round(fz_abs + 1.0, 6), "t_end": round(fz_abs + 2.0, 6)},
+    ]
+    jsonl = tmp_path / "gap.jsonl"
+    jsonl.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+    with (tmp_path / "gap.csv").open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(
+            f,
+            fieldnames=["row", "born_by", "n_partial", "R1_prefix_stable", "a_on", "n_final_mt", "n_draft_mt"],
+        )
+        w.writeheader()
+        w.writerow(
+            {"row": 1, "born_by": "partial", "n_partial": 2, "R1_prefix_stable": 0.5,
+             "a_on": 1.0, "n_final_mt": 1, "n_draft_mt": 0}
+        )
+
+    _rows, summary = rescore.rescore(jsonl)
+    assert summary["clock_origin"]["mode"] == "explicit"
+    offline = _rows[0]
+    assert float(offline["a_on"]) == pytest.approx(float(live["a_on"]), abs=1e-6)
+    assert float(offline["L4_mt_first_ms"]) == pytest.approx(float(live["L4_mt_first_ms"]), abs=0.05)
+    assert float(offline["L5_mt_final_ms"]) == pytest.approx(float(live["L5_mt_final_ms"]), abs=0.05)

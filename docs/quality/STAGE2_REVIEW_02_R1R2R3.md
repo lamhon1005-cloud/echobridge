@@ -183,3 +183,103 @@ PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q
   需要改成返回 `eng._push_seq` 的增量。
 - **E-02**：`map_divergence_ms` 的符号说明（"与延迟差相反"）只有一处文字解释，
   没有测试钉住。属阶段 1 口径遗留。
+
+---
+
+# 复核补充（A 提出的三个收尾缺口）
+
+> 只补这三个接入缺口，不重做已完成部分；不联网、不改 GUI、不碰 D-01。
+
+## R1 补充 · 簇内全部最优候选的绝对切点
+
+**缺口**：上一版在簇内 `min(g, key=距离)` 只留一个起点，随后只看这个起点的结束位置。
+同一簇里另一个同样达到最小距离的起点，若指向不同切点，就被丢掉了。
+
+**改法**（`src/echobridge/dedupe.py`）：新增 `_cluster_cuts(group, idx, text)`
+——取簇内最小距离 → 保留**该距离下的全部起点** → 把每个起点的**全部**结束位置
+转成原文绝对切点 → 去重。`plan()` 只在"每簇去重后恰好一个切点、且总共只有一簇"时接受。
+
+```python
++    clusters = [_cluster_cuts(g, idx, text) for g in groups]
++    if any(len(cuts) > 1 for cuts in clusters):
++        return Plan("fuzzy_end_ambiguous", ...)
+```
+
+**反例与结果**
+
+| 用例 | 断言 | 旧实现 |
+|---|---|---|
+| `test_same_cluster_two_starts_different_cuts_is_refused` | `头×24` + `AAAAAA` / `ABAAAABA`：起点 24 与 26 都是距离 1、各自唯一结束、切点 30 vs 32 → 拒绝 | **红**（旧实现只留起点 24，切在 30） |
+| 同上第二组 | `头×24` + `AAAAAB` / `ABAAABAB`：切点 30 vs 32 → 拒绝 | **红** |
+| `test_cluster_cuts_accepts_same_absolute_cut` | `(0,0,(10,))` 与 `(2,0,(8,))` → 同为切点 10，**接受** | 绿（新规则的正向面） |
+| `test_cluster_cuts_rejects_different_absolute_cuts` | `(0,0,(10,))` 与 `(2,0,(9,))` → `{10, 11}` | 红（旧实现无此函数） |
+
+已有的否定词、数字保全断言未改动，仍在同一文件里通过。
+
+## R2 补充 · 关闭之后确定最终证据状态
+
+**缺口**：上一版先读 `status()` 再写 summary / close。若刷盘或关文件**在这两步**才失败，
+外部摘要仍会写 `evidence_ok=True`，控制台也不会告警。
+
+**改法**（`tools/bench_e2e.py`）：抽出 `finish_round(summary, note, close, status)`：
+
+```python
++    summary["summary_scope"] = "pre_close"   # JSONL 里那条只是关闭前快照
++    note("summary", **summary)
++    close()
++    st = status()                            # ← 关闭之后才取最终状态
++    summary.pop("summary_scope", None)
++    summary["evidence_ok"] = bool(st.get("ok"))
++    summary["log_records"] = int(st.get("records") or 0)
++    if st.get("error"):
++        summary["log_error"] = st["error"]
+```
+
+外部 `_summary.json`、返回值、控制台告警都用这份**关闭后**的摘要。
+会话锁部分未改。
+
+**测试**（`tests/test_bench_round.py`）
+
+| 用例 | 断言 |
+|---|---|
+| `test_status_is_read_after_close` | 注入替身钉死次序 `note → close → status`；关闭时才设错误 → `evidence_ok=False` 且保留原因 |
+| `test_jsonl_summary_is_marked_as_pre_close_snapshot` | JSONL 那条带 `summary_scope="pre_close"` 且**不含** `evidence_ok` |
+| `test_close_time_failure_still_marks_summary` | 真实会话只在 flush 失败：摘要 `evidence_ok=False`、原因保留、函数正常返回 |
+
+## R3 补充 · 现场分析接入同一个零点
+
+**缺口**：`analyze()` 仍以 `bench.clock.at(0)` 为原点，离线已改用 `frame_zero`；
+首次映射登记与首次 `push()` 之间的间隔会变成坐标差。原对照测试手算两次
+`map_audio()`，没调用 `analyze()`，覆盖不到这个接入点。
+
+**改法**（`tools/bench_e2e.py`）：`analyze(col, round_id, clock_ok, frame_zero=None)`，
+原点取 `frame_zero`（相对口径），没有才退回 `ClockMap`；`run_round` 把本轮算出的
+`frame_zero` 用 `bench.rel()` 传进去。Engine/VAD 计时未动。
+
+**测试**（`tests/test_bench_clock.py::test_analyze_and_rescore_share_the_same_frame_zero`）
+故意让合成钟原点比 `ClockMap(0)` **晚 10ms**，叠加尾块（12.168s / 609 块）与
+斜率 2 的非恒等映射：
+
+| 路径 | a_on | L4 | L5 |
+|---|---:|---:|---:|
+| 现场 `analyze(frame_zero=…)` | 1.000 s | **4000 ms** | **2000 ms** |
+| 离线 `rescore.rescore()` | 1.000 s | **4000 ms** | **2000 ms** |
+| 现场 `analyze(frame_zero=None)`（旧路径） | 1.010 s | 3980 ms | — |
+
+两条真实路径的差 ≤0.05ms；旧路径的 20ms 差（10ms × 斜率 2）被显式断言出来，
+不能用 20ms 容差掩盖。
+
+## 全量与改动
+
+```
+PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q
+382 passed, 2 xfailed in 19.5s
+```
+
+| 文件 | 本轮改动 |
+|---|---|
+| `src/echobridge/dedupe.py` | 新增 `_cluster_cuts`；`plan` 改为簇内全部最优候选 → 绝对切点去重 |
+| `tools/bench_e2e.py` | 新增 `finish_round`（关闭后取状态）；`analyze` 接 `frame_zero`；`run_round` 传相对零点 |
+| `tests/test_dedupe_shadow.py` | R1 补充：3 条（多起点拒绝 / 同切点接受 / 异切点拒绝） |
+| `tests/test_bench_round.py`（新） | R2 补充：3 条 |
+| `tests/test_bench_clock.py` | R3 补充：现场 `analyze` vs 离线 `rescore` 对照 |

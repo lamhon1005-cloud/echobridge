@@ -213,9 +213,17 @@ def _lag(t: float | None, base: float | None) -> float | None:
     return round((t - base) * 1000, 1)
 
 
-def analyze(col: Collector, round_id: int, clock_ok: bool) -> list[dict]:
-    """把事件序列折成"每行一条"的指标。所有延迟都从音频位置换算。"""
-    origin = bench.clock.at(0.0)          # 音频位置 0 对应的单调时间
+def analyze(
+    col: Collector, round_id: int, clock_ok: bool, frame_zero: float | None = None
+) -> list[dict]:
+    """把事件序列折成"每行一条"的指标。所有延迟都从音频位置换算。
+
+    `frame_zero` 是本轮的**合成钟原点**（与日志里 `feed_done.frame_zero` 同一个数，
+    这里是相对口径）。离线重算已经改用它恢复音频坐标，现场必须用同一个来源：
+    `ClockMap.at(0.0)` 是"第一次登记映射"的时刻，与"第一次 push"之间有一段间隔，
+    两者不保证相同。旧产物没有 `frame_zero` 时才退回 `ClockMap`。
+    """
+    origin = frame_zero if frame_zero is not None else bench.clock.at(0.0)
     out: list[dict] = []
 
     for rid, g in sorted(col.rows.items()):
@@ -466,6 +474,7 @@ def run_round(args, audio: np.ndarray, cfg: AppConfig, round_id: int, outdir: Pa
     eng = Engine(cfg, col)
     eng.prepare()
     eng.start(capture=False)
+    frame_zero: float | None = None
     try:
         blocks = feed(eng, audio, cfg.audio.samplerate, cfg.audio.block_frames, args.pacing)
         # 诊断：合成钟与墙钟各自走到哪儿了。回放跑偏时，这条记录能立刻看出来，
@@ -476,10 +485,11 @@ def run_round(args, audio: np.ndarray, cfg: AppConfig, round_id: int, outdir: Pa
         # 两者差一个尾块（12ms / 15ms 就是这么来的）。这里记的是合成钟自己的原点，
         # 不是另取一个"差不多同时"的 perf_counter。
         advance = blocks * cfg.audio.block_ms / 1000.0
+        frame_zero = eng._push_t - advance          # 合成钟原点（绝对）
         bench.note(
             "feed_done",
             frame_clock=round(eng._push_t, 4),
-            frame_zero=round(eng._push_t - advance, 6),
+            frame_zero=round(frame_zero, 6),
             frame_blocks=blocks,
             block_ms=cfg.audio.block_ms,
             frame_advance_s=round(advance, 6),
@@ -505,25 +515,43 @@ def run_round(args, audio: np.ndarray, cfg: AppConfig, round_id: int, outdir: Pa
 
     ok = bench.clock.realtime and (eng.dropped_frames == 0)
     reason = bench.clock.invalid_reason or ("dropped_frames" if eng.dropped_frames else "")
-    rows = analyze(col, round_id, ok)
+    rows = analyze(
+        col, round_id, ok, frame_zero=bench.rel(frame_zero) if frame_zero is not None else None
+    )
     summary = summarize(rows, ok, reason, col, eng.dropped_frames, eng.lag_ms_max)
     summary.update(
         provider=args.provider, mt_provider=cfg.mt.provider, src=args.lang, dst=args.dst,
         clip=clip.name, pacing=args.pacing, round=round_id,
     )
-    # 旁路日志自己坏了，这一轮的数值就不能当"有效基准"报出去。
-    st = bench.status()
-    summary["evidence_ok"] = st["ok"]
-    if st["error"]:
-        summary["log_error"] = st["error"]
-    bench.note("summary", **summary)
-    bench.close()
+    # 注意顺序：**先写摘要、再关闭、关闭之后才取最终状态**。
+    # 刷盘与关文件的失败只可能发生在这两步里，提前读状态会把坏日志报成"有效基准"。
+    finish_round(summary, bench.note, bench.close, bench.status)
 
     write_csv(rows, outdir / f"{base}.csv")
     (outdir / f"{base}_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return {"summary": summary, "jsonl": jsonl, "csv": outdir / f"{base}.csv", "rows": rows}
+
+
+def finish_round(summary: dict, note, close, status) -> dict:
+    """写入摘要 → 关闭日志 → **关闭之后**再取最终证据状态。
+
+    `note` / `close` / `status` 由调用方注入（生产用 `bench` 的同名函数），
+    这样"关闭时才失败"的路径可以被确定性地测到。
+    JSONL 里那条 summary 是**关闭前**的快照，用 `summary_scope` 标明；
+    真正的最终状态写进外部 `_summary.json`。
+    """
+    summary["summary_scope"] = "pre_close"
+    note("summary", **summary)
+    close()
+    st = status()
+    summary.pop("summary_scope", None)
+    summary["evidence_ok"] = bool(st.get("ok"))
+    summary["log_records"] = int(st.get("records") or 0)
+    if st.get("error"):
+        summary["log_error"] = st["error"]
+    return summary
 
 
 def write_csv(rows: list[dict], path: Path) -> None:
