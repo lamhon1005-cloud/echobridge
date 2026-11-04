@@ -419,11 +419,10 @@ def test_update_without_event_does_not_borrow_later_event_time():
 
 
 def test_late_event_is_dropped_when_batch_wrote_nothing():
-    """立即重排的事件一块都没写 → 事件时刻必须清掉，不能留给下一次。"""
+    """立即重排的事件一块都没写 → 它自己那条事件时刻必须清掉。"""
     probe, rows, labels = _rig()
-    seq0 = probe._seq
-    probe.note_event("panel", 1, "dst", 100.0)
-    probe.settle_after(seq0, immediate=True)
+    tok = probe.note_event("panel", 1, "dst", 100.0)
+    probe.settle_after([tok], immediate=True)
     assert probe.pending_event == {}
     assert probe.skipped[-1]["reason"] == "no_visible_change"
 
@@ -431,10 +430,47 @@ def test_late_event_is_dropped_when_batch_wrote_nothing():
 def test_partial_event_survives_settle_because_it_is_deferred():
     """partial 要等 50ms 批处理，这一刻没写是正常的。"""
     probe, rows, labels = _rig()
-    seq0 = probe._seq
-    probe.note_event("panel", 1, "src", 100.0)
-    probe.settle_after(seq0, immediate=False)
+    tok = probe.note_event("panel", 1, "src", 100.0)
+    probe.settle_after([tok], immediate=False)
     assert ("panel", 1, "src") in probe.pending_event
+
+
+# ---- 结案只能清自己那几条（复核阻断项） -------------------------------
+def test_settle_does_not_clear_other_rows_pending_partial():
+    """行 2 的无变化译文事件，不能清掉行 1 正在等 50ms 刷新的原文登记。"""
+    probe, rows, labels = _rig(seg=1)
+    probe._owners = None
+    tok_row1 = probe.note_event("panel", 1, "src", 100.0)      # 行 1 的 partial
+    tok_row2 = probe.note_event("panel", 2, "dst", 140.0)      # 行 2 的译文
+    probe.settle_after([tok_row2], immediate=True)             # 只结案行 2
+    assert ("panel", 2, "dst") not in probe.pending_event
+    assert probe.pending_event.get(("panel", 1, "src")) == 100.0
+
+
+def test_repeated_partial_keeps_the_earliest_start():
+    """同一条通道连来两次 partial：起点取最早那个，第二次不新建登记。"""
+    probe, rows, labels = _rig()
+    first = probe.note_event("panel", 1, "src", 100.0)
+    second = probe.note_event("panel", 1, "src", 160.0)
+    assert first is not None
+    assert second is None                      # 不拥有，结案时也就清不到它
+    assert probe.pending_event[("panel", 1, "src")] == 100.0
+
+
+def test_settle_resolves_each_view_separately():
+    """一个视图更新了、另一个没更新：只结案没更新的那一路。"""
+    probe, rows, labels = _rig()
+    tok_panel = probe.note_event("panel", 1, "dst", 100.0)
+    tok_overlay = probe.note_event("overlay", 1, "dst", 100.0)
+    probe.begin_batch()
+    probe.note_update("panel", 1, "dst", 0, "只更新了主面板")
+    probe.end_batch()
+    probe.settle_after([tok_panel, tok_overlay], immediate=True)
+    assert ("panel", 1, "dst") not in probe.pending_event     # 已被更新消费
+    assert ("overlay", 1, "dst") not in probe.pending_event   # 无变化，被结案
+    assert probe.all[0].origin == "event"
+    assert not [x for x in probe.skipped if x["reason"] == "no_visible_change"
+                and x["view"] == "panel"]
 
 
 # ---- 闭合条件 -------------------------------------------------------------

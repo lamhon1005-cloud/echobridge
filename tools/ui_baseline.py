@@ -36,6 +36,10 @@ from PySide6.QtGui import QColor, QPainter, QPixmap  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+# 字位度量要复用产品里的换算，不能在工具里另写一份
+from echobridge.ui import anchor as anchor_mod          # noqa: E402
+from echobridge.ui.panel import _label_char_rect        # noqa: E402
+
 #: 结构回放的拍长。50ms 脏标记 + 16ms 布局合并都在这个量级。
 TICK = 0.04
 
@@ -366,6 +370,52 @@ def scroll_hold(snapshots: list[dict], ops: list[tuple[float, str]]) -> dict:
     }
 
 
+def _text_anchor_y(app, state):
+    """锚点那个字现在在视口里的 y。锚不住返回 None。
+
+    和产品里的补偿用**同一个**换算（`locate` + `_label_char_rect`），
+    所以这里量的就是"补偿想钉住的那个东西"。
+    """
+    if state is None:
+        return None
+    seg, anchor, _y0, _old = state
+    raw, _ = app.panel._src_raw.get(seg, ("", False))
+    rows = app.panel._blocks.get(seg) or []
+    blocks = [r.src.text() for r in rows]
+    spot = anchor_mod.locate(raw, blocks, anchor)
+    if spot is None or not (0 <= spot[0] < len(rows)):
+        return None
+    rect = _label_char_rect(rows[spot[0]].src, spot[1])
+    if rect is None:
+        return None
+    return rows[spot[0]].src.mapTo(app.panel.scroll.viewport(), rect.topLeft()).y()
+
+
+def scroll_hold_text(track: list[tuple[float, int | None]]) -> dict:
+    """用户上翻之后，**同一个字**在屏幕上还稳不稳。
+
+    `track` 是逐拍的 `(t, y)`；`y` 为 None 表示那一刻锚不上（字被改写/删掉）。
+    理想值 0；有值就是"读着读着自己跑了"。
+    """
+    valid = [(t, y) for t, y in track if y is not None]
+    if len(valid) < 2:
+        return {"n": len(valid), "lost": len(track) - len(valid)}
+    y0 = valid[0][1]
+    drift = [abs(y - y0) for _t, y in valid]
+    # 逐拍"不在原位"会把"一次位移之后一直没再动"也数成几百拍，
+    # 那读起来像"一直在抖"。真正该数的是**动了几下**。
+    steps = [abs(b[1] - a[1]) for a, b in zip(valid, valid[1:])]
+    return {
+        "n": len(valid),
+        "lost": len(track) - len(valid),
+        "max_drift_px": max(drift),
+        "avg_drift_px": round(sum(drift) / len(drift), 1),
+        "drifted_ticks": sum(1 for d in drift if d),
+        "change_count": sum(1 for x in steps if x),
+        "max_step_px": max(steps) if steps else 0,
+    }
+
+
 def _by_tick(snapshots: list[dict], ticks: list[float]) -> list[list[dict]]:
     buckets: dict[float, list[dict]] = {t: [] for t in ticks}
     for s in snapshots:
@@ -417,7 +467,11 @@ def _resize_plan(app):
 
 def apply_script(app, script: list[dict], seg_offset: int = 0, shots: Path | None = None,
                  scroll_ops: list[tuple[float, str]] | None = None):
-    """结构回放：按拍投递 + 立即刷新 + 读几何。返回 (逐拍快照, 拍时间, 事件)。"""
+    """结构回放：按拍投递 + 立即刷新 + 读几何。
+
+    返回 `(逐拍快照, 拍时间, 事件, 字位跟踪)`；最后一项是上翻之后逐拍的
+    "那个字在屏幕上的 y"（见 `scroll_hold_text`）。
+    """
     from echobridge.events import Event
 
     panel, overlay = app.panel, app.overlay
@@ -426,6 +480,8 @@ def apply_script(app, script: list[dict], seg_offset: int = 0, shots: Path | Non
     snapshots: list[dict] = []
     idx = 0
     active: int | None = None
+    text_anchor = None
+    track: list[tuple[float, int | None]] = []
     plan = _resize_plan(app)
 
     for t in ticks:
@@ -460,14 +516,21 @@ def apply_script(app, script: list[dict], seg_offset: int = 0, shots: Path | Non
                     bar.setValue(int(bar.maximum() * 0.4))
                 else:
                     bar.setValue(bar.maximum())
+                if how in ("top", "mid"):
+                    # 上翻的那一刻记下"视口最上面那个字"，之后逐拍看它跑没跑
+                    text_anchor = panel._viewport_anchor()
+                else:
+                    text_anchor = None
                 touched = True
 
         if touched:
             _flush(app)
+        if text_anchor is not None and t >= (scroll_ops[0][0] if scroll_ops else 0):
+            track.append((t, _text_anchor_y(app, text_anchor)))
         if _shots_at(shots, t):
             _grab(app, shots, t)
         snapshots.extend(_snapshot(app, t, active, op))
-    return snapshots, ticks, script
+    return snapshots, ticks, script, track
 
 
 def _shots_at(dir_: Path | None, t: float) -> bool:
@@ -694,6 +757,11 @@ class PaintProbe(QObject):
         self.base = 0.0
         #: 事件已到、控件还没被写
         self.pending_event: dict[tuple[str, int, str], float] = {}
+        #: 每条待处理登记的身份。结案只能清**本次投递自己建的**那几条：
+        #: 用全局"有没有新记录"来判会把别的行正在等 50ms 刷新的 partial 一起清掉。
+        self._tok = 0
+        self._tok_of: dict[tuple[str, int, str], int] = {}
+        self._tok_key: dict[int, tuple[str, int, str]] = {}
         self.batch = 0
         self._batch_depth = 0
 
@@ -707,17 +775,34 @@ class PaintProbe(QObject):
         self._batch_depth = max(0, self._batch_depth - 1)
 
     # ---- 事件登记（必须早于控件更新）-----------------------------------
-    def note_event(self, view: str, seg: int, ch: str, at: float) -> None:
-        """记下事件时刻。**只有它真的引起一次可见更新，才算这一行的起点**。
+    def note_event(self, view: str, seg: int, ch: str, at: float) -> int | None:
+        """记下事件时刻，返回**本次登记的身份**（没有新建则 None）。
+
+        同一条通道连着来两次 partial 时，只保留**最早**那个起点——那才是"这段文字
+        第一次开始变"的时刻。第二次不新建登记，也就不拥有它，结案时不许清。
 
         旧版在这里就写 `first_event`，结果是：字幕条一开始还没显示这一段，
         事件时刻照样被记下、又没有对应绘制，行级延迟被算成 279ms / 493ms 那种假数。
         """
-        self.pending_event.setdefault(key := (view, int(seg), ch), at)
+        key = (view, int(seg), ch)
+        if key in self.pending_event:
+            self.pending_event[key] = min(self.pending_event[key], at)
+            return None
+        self._tok += 1
+        self.pending_event[key] = at
+        self._tok_of[key] = self._tok
+        self._tok_key[self._tok] = key
+        return self._tok
+
+    def _forget(self, key: tuple[str, int, str]) -> None:
+        tok = self._tok_of.pop(key, None)
+        if tok is not None:
+            self._tok_key.pop(tok, None)
 
     def drop_event(self, view: str, seg: int, ch: str, why: str) -> None:
         key = (view, int(seg), ch)
         self.pending_event.pop(key, None)
+        self._forget(key)
         self.skipped.append({"view": view, "seg": seg, "ch": ch, "reason": why})
 
     def unconsumed(self) -> list[dict]:
@@ -738,6 +823,8 @@ class PaintProbe(QObject):
             self.skipped.append({"view": view, "seg": seg, "ch": ch, "reason": "empty_text"})
             return None
         at = self.pending_event.pop(key, None)
+        if at is not None:
+            self._forget(key)         # 这条登记已经被消费，身份作废
         origin = "event" if at is not None else "update"
         if cur is not None and cur.state == "open":
             # 跨批次：前一次还没画出来就被新内容盖掉，这才是"被取代"
@@ -750,15 +837,23 @@ class PaintProbe(QObject):
         self.all.append(d)
         return d
 
-    def settle_after(self, kinds_seen: int, immediate: bool) -> None:
-        """`apply_event` 之后收尾：立即重排的事件若一块都没写，就说明没有可见变化。
+    def settle_after(self, tokens: list[int], immediate: bool) -> None:
+        """`apply_event` 之后收尾：本次投递建的登记若一块都没写，就说明没有可见变化。
+
+        **只清自己那几条**。用"这次有没有新增记录"（全局 `_seq`）来判是错的：
+        行 2 来一条无变化的译文事件时，行 1 正在等 50ms 刷新的 partial 会被一并清掉，
+        之后行 1 的原文更新就丢了事件来源——样本被静默吞掉。
 
         partial 例外——它要等 50ms 批处理，此刻还没写是正常的，事件时刻必须留着。
         """
         if not immediate:
             return
-        for key in [k for k in self.pending_event if self._seq == kinds_seen]:
+        for tok in tokens:
+            key = self._tok_key.get(tok)
+            if key is None or self._tok_of.get(key) != tok:
+                continue          # 已被后续事件接管 / 已经被更新消费
             self.pending_event.pop(key, None)
+            self._forget(key)
             self.skipped.append({"view": key[0], "seg": key[1], "ch": key[2],
                                  "reason": "no_visible_change"})
 
@@ -1130,15 +1225,15 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
         # **事件时刻必须先落账，再 apply_event**：译文走立即重排，`apply_event` 里就会
         # 调 `set_target`；反过来做的话，钩子先跑、拿不到事件时刻，只能记成"无来源更新"，
         # 事件时刻还会残留下来污染下一次（上一版 −2616ms 就是这么来的）。
-        for view in ("panel", "overlay"):
-            probe.note_event(view, seg, ch, now)
-        seq0 = probe._seq
+        tokens = [
+            tok for view in ("panel", "overlay")
+            if (tok := probe.note_event(view, seg, ch, now)) is not None
+        ]
         panel.apply_event(ev)
         overlay.apply_event(ev)
         # partial 走 50ms 批处理，这一刻没写是正常的；其它事件是立即重排，
-        # 一块都没写就说明"这次事件没有可见变化"，残留的事件时刻必须清掉，
-        # 否则会被下一次更新拿去当起点，把延迟算大。
-        probe.settle_after(seq0, immediate=e["kind"] != "partial")
+        # 一块都没写就说明"这次事件没有可见变化"。**只结案自己建的登记**。
+        probe.settle_after(tokens, immediate=e["kind"] != "partial")
         # 模型里没变 / 字幕条根本不显示这一段 → 撤销登记，别让它变成"无来源"
         for view in ("panel", "overlay"):
             if _view_text(app, view, seg, ch) == before[view]:
@@ -1364,12 +1459,15 @@ def run_one(app, fixture: Path, shots: Path | None = None,
             scroll_ops: list[tuple[float, str]] | None = None) -> dict:
     reset(app)
     script = load_script(fixture)
-    snaps, ticks, events = apply_script(app, script, shots=shots, scroll_ops=scroll_ops)
+    snaps, ticks, events, track = apply_script(
+        app, script, shots=shots, scroll_ops=scroll_ops
+    )
     m = summarize(snaps, ticks, events)
     m["freeze"] = freeze(fixture, app.env, [[n, at] for n, at, _ in _resize_plan(app)])
     m["events"] = len(script)
     if scroll_ops:
         m["scroll_hold"] = scroll_hold(snaps, scroll_ops)
+        m["scroll_hold_text"] = scroll_hold_text(track)
         bottoms = [t for t, how in scroll_ops if how == "bottom"]
         m["scroll_probe"] = _scroll_probe(
             snaps, scroll_ops[0][0], bottoms[0] if bottoms else None
@@ -1465,8 +1563,14 @@ def main() -> int:
             print(f"  上翻探针：视口取值 {sp['after_values']}  被抢回底部 {sp['pulled_back']}")
         if "scroll_hold" in m:
             sh = m["scroll_hold"]
-            print(f"  阅读位置保持：锚点 {sh.get('anchor')}  最大漂移 {sh.get('max_drift_px', '-')}px"
+            print(f"  阅读位置保持（按块）：锚点 {sh.get('anchor')}  最大漂移 {sh.get('max_drift_px', '-')}px"
                   f"  平均 {sh.get('avg_drift_px', '-')}px  有漂移的拍 {sh.get('drifted_ticks', '-')}/{sh.get('n', '-')}")
+        if "scroll_hold_text" in m:
+            st = m["scroll_hold_text"]
+            print(f"  阅读位置保持（按字）：最大漂移 {st.get('max_drift_px', '-')}px"
+                  f"  平均 {st.get('avg_drift_px', '-')}px"
+                  f"  动 {st.get('change_count', '-')} 次（最大单步 {st.get('max_step_px', '-')}px）"
+                  f"  锚不住 {st.get('lost', '-')}")
 
     if args.realtime_stem:
         f = next((x for x in fixtures if x.stem == args.realtime_stem), None)

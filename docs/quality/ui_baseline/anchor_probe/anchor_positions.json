@@ -1,0 +1,608 @@
+{
+ "widths": [
+  1180,
+  1000,
+  900
+ ],
+ "langs": {
+  "zh": {
+   "text": "第一句讲的是安全检查的整改情况。第二句讲的是隐患整改的完成率比上个月提高了十二个百分点。所以我们现在看到的就是市场在这个位置反复震荡没有明确方向而且成交额一直上不去说明增量资金没有进来观望情绪比较浓这个时候最怕的就是追高因为一旦回落很容易被套住所以我们建议还是等一个明确的信号再动手不要着急",
+   "anchors": [
+    7,
+    44,
+    79,
+    116
+   ],
+   "runs": [
+    {
+     "width": 1180,
+     "panel_width": 1180,
+     "text_width": 686,
+     "blocks": 4,
+     "anchors": [
+      {
+       "anchor": 7,
+       "char": "全",
+       "ok": true,
+       "block": 0,
+       "offset": 7,
+       "block_text_head": "第一句讲的是安全检查的整改情况。",
+       "rect_in_label": [
+        112,
+        0,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        112,
+        8,
+        16,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 44,
+       "char": "所",
+       "ok": true,
+       "block": 2,
+       "offset": 0,
+       "block_text_head": "所以我们现在看到的就是市场在这个位置反复震荡没有",
+       "rect_in_label": [
+        0,
+        0,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        0,
+        98,
+        16,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 79,
+       "char": "上",
+       "ok": true,
+       "block": 2,
+       "offset": 35,
+       "block_text_head": "所以我们现在看到的就是市场在这个位置反复震荡没有",
+       "rect_in_label": [
+        560,
+        0,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        560,
+        98,
+        16,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 116,
+       "char": "很",
+       "ok": true,
+       "block": 2,
+       "offset": 73,
+       "block_text_head": "所以我们现在看到的就是市场在这个位置反复震荡没有",
+       "rect_in_label": [
+        480,
+        20,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        480,
+        118,
+        16,
+        20
+       ],
+       "baseline_y": 36
+      }
+     ],
+     "lang": "zh",
+     "png": "docs\\quality\\ui_baseline\\anchor_probe\\zh_w1180.png"
+    },
+    {
+     "width": 1000,
+     "panel_width": 1000,
+     "text_width": 506,
+     "blocks": 4,
+     "anchors": [
+      {
+       "anchor": 7,
+       "char": "全",
+       "ok": true,
+       "block": 0,
+       "offset": 7,
+       "block_text_head": "第一句讲的是安全检查的整改情况。",
+       "rect_in_label": [
+        112,
+        0,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        112,
+        8,
+        16,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 44,
+       "char": "所",
+       "ok": true,
+       "block": 2,
+       "offset": 0,
+       "block_text_head": "所以我们现在看到的就是市场在这个位置反复震荡没有",
+       "rect_in_label": [
+        0,
+        0,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        0,
+        98,
+        16,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 79,
+       "char": "上",
+       "ok": true,
+       "block": 2,
+       "offset": 36,
+       "block_text_head": "所以我们现在看到的就是市场在这个位置反复震荡没有",
+       "rect_in_label": [
+        64,
+        20,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        64,
+        118,
+        16,
+        20
+       ],
+       "baseline_y": 36
+      },
+      {
+       "anchor": 116,
+       "char": "很",
+       "ok": true,
+       "block": 3,
+       "offset": 10,
+       "block_text_head": "就是追高因为一旦回落很容易被套住所以我们建议还是",
+       "rect_in_label": [
+        160,
+        0,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        160,
+        163,
+        16,
+        20
+       ],
+       "baseline_y": 16
+      }
+     ],
+     "lang": "zh",
+     "png": "docs\\quality\\ui_baseline\\anchor_probe\\zh_w1000.png"
+    },
+    {
+     "width": 900,
+     "panel_width": 900,
+     "text_width": 406,
+     "blocks": 5,
+     "anchors": [
+      {
+       "anchor": 7,
+       "char": "全",
+       "ok": true,
+       "block": 0,
+       "offset": 7,
+       "block_text_head": "第一句讲的是安全检查的整改情况。",
+       "rect_in_label": [
+        112,
+        0,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        112,
+        8,
+        16,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 44,
+       "char": "所",
+       "ok": true,
+       "block": 2,
+       "offset": 0,
+       "block_text_head": "所以我们现在看到的就是市场在这个位置反复震荡没有",
+       "rect_in_label": [
+        0,
+        0,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        0,
+        118,
+        16,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 79,
+       "char": "上",
+       "ok": true,
+       "block": 2,
+       "offset": 36,
+       "block_text_head": "所以我们现在看到的就是市场在这个位置反复震荡没有",
+       "rect_in_label": [
+        160,
+        20,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        160,
+        138,
+        16,
+        20
+       ],
+       "baseline_y": 36
+      },
+      {
+       "anchor": 116,
+       "char": "很",
+       "ok": true,
+       "block": 3,
+       "offset": 22,
+       "block_text_head": "情绪比较浓这个时候最怕的就是追高因为一旦回落很容",
+       "rect_in_label": [
+        352,
+        0,
+        16,
+        20
+       ],
+       "rect_in_content": [
+        352,
+        183,
+        16,
+        20
+       ],
+       "baseline_y": 16
+      }
+     ],
+     "lang": "zh",
+     "png": "docs\\quality\\ui_baseline\\anchor_probe\\zh_w900.png"
+    }
+   ],
+   "block_counts": [
+    4,
+    5
+   ],
+   "all_anchors_ok": true,
+   "block_split_observed": true
+  },
+  "en": {
+   "text": "There are hundreds of outlets on this campus and they open every single day. So the queue is long in the morning and nobody has the right to skip it because the staff are checking every single badge at the gate and the system is very slow when too many people arrive at the same time in the rain while the line keeps growing and nobody knows when it will finally end and the security team is doing what they can with the people they have so please be patient and keep your badge ready before you reach the gate",
+   "anchors": [
+    25,
+    153,
+    280,
+    408
+   ],
+   "runs": [
+    {
+     "width": 1180,
+     "panel_width": 1180,
+     "text_width": 686,
+     "blocks": 4,
+     "anchors": [
+      {
+       "anchor": 25,
+       "char": "l",
+       "ok": true,
+       "block": 0,
+       "offset": 25,
+       "block_text_head": "There are hundreds of ou",
+       "rect_in_label": [
+        201,
+        10,
+        4,
+        20
+       ],
+       "rect_in_content": [
+        201,
+        18,
+        4,
+        20
+       ],
+       "baseline_y": 26
+      },
+      {
+       "anchor": 153,
+       "char": "u",
+       "ok": true,
+       "block": 1,
+       "offset": 76,
+       "block_text_head": "So the queue is long in ",
+       "rect_in_label": [
+        587,
+        0,
+        10,
+        20
+       ],
+       "rect_in_content": [
+        587,
+        73,
+        10,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 280,
+       "char": "i",
+       "ok": true,
+       "block": 2,
+       "offset": 27,
+       "block_text_head": "people arrive at the sam",
+       "rect_in_label": [
+        205,
+        0,
+        4,
+        20
+       ],
+       "rect_in_content": [
+        205,
+        138,
+        4,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 408,
+       "char": "c",
+       "ok": true,
+       "block": 2,
+       "offset": 155,
+       "block_text_head": "people arrive at the sam",
+       "rect_in_label": [
+        547,
+        20,
+        8,
+        20
+       ],
+       "rect_in_content": [
+        547,
+        158,
+        8,
+        20
+       ],
+       "baseline_y": 36
+      }
+     ],
+     "lang": "en",
+     "png": "docs\\quality\\ui_baseline\\anchor_probe\\en_w1180.png"
+    },
+    {
+     "width": 1000,
+     "panel_width": 1000,
+     "text_width": 506,
+     "blocks": 5,
+     "anchors": [
+      {
+       "anchor": 25,
+       "char": "l",
+       "ok": true,
+       "block": 0,
+       "offset": 25,
+       "block_text_head": "There are hundreds of ou",
+       "rect_in_label": [
+        201,
+        0,
+        4,
+        20
+       ],
+       "rect_in_content": [
+        201,
+        8,
+        4,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 153,
+       "char": "u",
+       "ok": true,
+       "block": 1,
+       "offset": 76,
+       "block_text_head": "So the queue is long in ",
+       "rect_in_label": [
+        86,
+        20,
+        10,
+        20
+       ],
+       "rect_in_content": [
+        86,
+        93,
+        10,
+        20
+       ],
+       "baseline_y": 36
+      },
+      {
+       "anchor": 280,
+       "char": "i",
+       "ok": true,
+       "block": 2,
+       "offset": 74,
+       "block_text_head": "gate and the system is v",
+       "rect_in_label": [
+        81,
+        20,
+        4,
+        20
+       ],
+       "rect_in_content": [
+        81,
+        158,
+        4,
+        20
+       ],
+       "baseline_y": 36
+      },
+      {
+       "anchor": 408,
+       "char": "c",
+       "ok": true,
+       "block": 3,
+       "offset": 79,
+       "block_text_head": "nobody knows when it wil",
+       "rect_in_label": [
+        130,
+        20,
+        8,
+        20
+       ],
+       "rect_in_content": [
+        130,
+        223,
+        8,
+        20
+       ],
+       "baseline_y": 36
+      }
+     ],
+     "lang": "en",
+     "png": "docs\\quality\\ui_baseline\\anchor_probe\\en_w1000.png"
+    },
+    {
+     "width": 900,
+     "panel_width": 900,
+     "text_width": 406,
+     "blocks": 6,
+     "anchors": [
+      {
+       "anchor": 25,
+       "char": "l",
+       "ok": true,
+       "block": 0,
+       "offset": 25,
+       "block_text_head": "There are hundreds of ou",
+       "rect_in_label": [
+        201,
+        0,
+        4,
+        20
+       ],
+       "rect_in_content": [
+        201,
+        8,
+        4,
+        20
+       ],
+       "baseline_y": 16
+      },
+      {
+       "anchor": 153,
+       "char": "u",
+       "ok": true,
+       "block": 1,
+       "offset": 76,
+       "block_text_head": "So the queue is long in ",
+       "rect_in_label": [
+        178,
+        20,
+        10,
+        20
+       ],
+       "rect_in_content": [
+        178,
+        93,
+        10,
+        20
+       ],
+       "baseline_y": 36
+      },
+      {
+       "anchor": 280,
+       "char": "i",
+       "ok": true,
+       "block": 2,
+       "offset": 100,
+       "block_text_head": "every single badge at th",
+       "rect_in_label": [
+        369,
+        20,
+        4,
+        20
+       ],
+       "rect_in_content": [
+        369,
+        158,
+        4,
+        20
+       ],
+       "baseline_y": 36
+      },
+      {
+       "anchor": 408,
+       "char": "c",
+       "ok": true,
+       "block": 4,
+       "offset": 19,
+       "block_text_head": "is doing what they can w",
+       "rect_in_label": [
+        146,
+        0,
+        8,
+        20
+       ],
+       "rect_in_content": [
+        146,
+        268,
+        8,
+        20
+       ],
+       "baseline_y": 16
+      }
+     ],
+     "lang": "en",
+     "png": "docs\\quality\\ui_baseline\\anchor_probe\\en_w900.png"
+    }
+   ],
+   "block_counts": [
+    4,
+    5,
+    6
+   ],
+   "all_anchors_ok": true,
+   "block_split_observed": true
+  }
+ }
+}

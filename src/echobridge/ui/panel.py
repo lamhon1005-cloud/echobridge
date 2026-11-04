@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -31,6 +31,67 @@ from .textflow import BLOCK_SENTENCES, align_blocks
 from .theme import PANEL_QSS, style_all_combos
 
 MODES = [("语音识别", "asr"), ("同声传译", "interp")]
+
+
+def _line_spot(text: str, offset: int) -> tuple[int, int] | None:
+    """字符在块内的 `(行号, 行内列号)`；越界或落在换行上返回 None。"""
+    if not (0 <= offset < len(text)) or text[offset] == "\n":
+        return None
+    line, acc = 0, 0
+    for part in text.split("\n"):
+        if offset < acc + len(part):
+            return line, offset - acc
+        acc += len(part) + 1
+        line += 1
+    return None
+
+
+def _offset_of_line(text: str, line: int) -> int | None:
+    """块内第 `line` 行第一个字符的偏移。"""
+    if line < 0:
+        return None
+    parts = text.split("\n")
+    if line >= len(parts):
+        return None
+    return sum(len(x) + 1 for x in parts[:line])
+
+
+def _label_char_rect(label: QLabel, offset: int) -> QRect | None:
+    """字符在**标签坐标系**里的矩形。算不出来就 None，不给"差不多"的框。
+
+    行高取 `lineSpacing()`、垂直偏移按 `AlignVCenter` 补——`QLabel` 实际就是这么排的
+    （实测 2 行标签高 33，`17 + 16`）。标签高度对不上行数时直接判失效。
+    """
+    text = label.text()
+    spot = _line_spot(text, offset)
+    if spot is None:
+        return None
+    line_idx, col = spot
+    lines = text.split("\n")
+    fm = QFontMetrics(label.font())
+    content = label.contentsRect()
+
+    block_h = fm.lineSpacing() * (len(lines) - 1) + fm.height()
+    if block_h > content.height() + 2:
+        return None
+
+    align = label.alignment()
+    y0 = content.top()
+    if align & Qt.AlignmentFlag.AlignVCenter:
+        y0 += max(0, (content.height() - block_h) // 2)
+    line_w = fm.horizontalAdvance(lines[line_idx])
+    x0 = content.left()
+    if align & Qt.AlignmentFlag.AlignHCenter:
+        x0 += max(0, (content.width() - line_w) // 2)
+    elif align & Qt.AlignmentFlag.AlignRight:
+        x0 += max(0, content.width() - line_w)
+
+    y = y0 + line_idx * fm.lineSpacing()
+    x = x0 + fm.horizontalAdvance(lines[line_idx][:col])
+    w = max(1, fm.horizontalAdvance(lines[line_idx][col]))
+    if y + fm.height() > label.height() + 2 or x + w > label.width() + 2:
+        return None
+    return QRect(x, y, w, fm.height())
 
 
 class SegmentItem(QWidget):

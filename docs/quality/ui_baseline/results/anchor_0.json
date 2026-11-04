@@ -1,0 +1,474 @@
+{
+ "en_aliyun_baidu": {
+  "version": "ui-baseline/2",
+  "ticks": 2825,
+  "duration_s": 112.96,
+  "panel": {
+   "blocks": 36,
+   "jump": {
+    "visible": {
+     "count": 137,
+     "avg_px": 55.2,
+     "max_px": 377
+    },
+    "visible_settled": {
+     "count": 16,
+     "avg_px": 263.1,
+     "max_px": 377
+    },
+    "op": {
+     "count": 9,
+     "avg_px": 20.2,
+     "max_px": 45
+    },
+    "scroll": {
+     "count": 448,
+     "avg_px": 114.5,
+     "max_px": 1347
+    },
+    "offscreen": {
+     "count": 147,
+     "avg_px": 160.4,
+     "max_px": 871
+    },
+    "content_only": {
+     "count": 58,
+     "avg_px": 0.0,
+     "max_px": 0
+    }
+   },
+   "jump_visible_count": 137,
+   "jump_visible_settled": 16,
+   "jump_sealed_moves": 0,
+   "dwell_avg_s": 67.27,
+   "dwell_min_s": 8.8,
+   "clip_rate": 0.0,
+   "outside_rate": 0.2818,
+   "overlap_rate": 0.0,
+   "visible_block_ratio": 0.4434,
+   "src": {
+    "rewrite": 194,
+    "rewrite_chars": 1000,
+    "added_chars": 0,
+    "shrink": 0,
+    "append": 0,
+    "max_rewrite_chars": 105,
+    "change_events": 194,
+    "rewrite_ratio": 1.0
+   },
+   "dst": {
+    "rewrite": 44,
+    "rewrite_chars": 716,
+    "added_chars": 929,
+    "shrink": 11,
+    "append": 48,
+    "max_rewrite_chars": 345,
+    "change_events": 103,
+    "rewrite_ratio": 0.4353
+   }
+  },
+  "overlay": {
+   "blocks": 31,
+   "jump": {
+    "visible": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "visible_settled": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "op": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "scroll": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "offscreen": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "content_only": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    }
+   },
+   "jump_visible_count": 0,
+   "jump_visible_settled": 0,
+   "jump_sealed_moves": 0,
+   "dwell_avg_s": 3.57,
+   "dwell_min_s": 0.4,
+   "clip_rate": 0.015,
+   "outside_rate": 0.0,
+   "overlap_rate": 0.0,
+   "visible_block_ratio": 1.0,
+   "src": {
+    "rewrite": 169,
+    "rewrite_chars": 517,
+    "added_chars": 0,
+    "shrink": 0,
+    "append": 0,
+    "max_rewrite_chars": 28,
+    "change_events": 169,
+    "rewrite_ratio": 1.0
+   },
+   "dst": {
+    "rewrite": 22,
+    "rewrite_chars": 447,
+    "added_chars": 145,
+    "shrink": 0,
+    "append": 15,
+    "max_rewrite_chars": 344,
+    "change_events": 37,
+    "rewrite_ratio": 0.7551
+   }
+  },
+  "occlusion": {
+   "hidden_avg": 0.52,
+   "hidden_max": 1,
+   "handover": {
+    "segments": 2,
+    "overlap_count": 0,
+    "replace_count": 1,
+    "gap_count": 0,
+    "gap_max_s": 0.0,
+    "reappear_count": 0
+   }
+  },
+  "cross_view": {
+   "segments_compared": 2,
+   "block_count_mismatch": 1,
+   "mismatch_rate": 0.5
+  },
+  "sample_quantization": {
+   "note": "结构回放绕过定时器，只表示采样量化差，不是 UI 延迟",
+   "src": {
+    "n": 2,
+    "p50_ms": 31.0,
+    "p90_ms": 31.0,
+    "max_ms": 31.0
+   },
+   "dst": {
+    "n": 2,
+    "p50_ms": 29.0,
+    "p90_ms": 29.0,
+    "max_ms": 29.0
+   }
+  },
+  "freeze": {
+   "fixture": "en_aliyun_baidu.jsonl",
+   "fixture_sha256": "4af139788945adae",
+   "tick_ms": 40,
+   "ops": [
+    [
+     "overlay→720",
+     12.0
+    ],
+    [
+     "overlay→1536",
+     20.0
+    ],
+    [
+     "字号→40",
+     28.0
+    ],
+    [
+     "字号→31",
+     34.0
+    ]
+   ],
+   "env": {
+    "font_family": "Microsoft YaHei UI",
+    "font_loaded": [
+     "Microsoft YaHei",
+     "Microsoft YaHei UI"
+    ],
+    "font_families": 2,
+    "dpi": 96.0,
+    "screen": "800x800",
+    "ui": {
+     "stream_font_px": 18,
+     "stream_block_lines": 2,
+     "overlay_font_px": 31,
+     "overlay_src_px": 32,
+     "overlay_width": 1536,
+     "overlay_height": 267,
+     "history_lines": 1,
+     "show_source": true
+    }
+   }
+  },
+  "events": 415,
+  "scroll_hold": {
+   "n": 1250,
+   "anchor": {
+    "seg": 1,
+    "idx": 7
+   },
+   "max_drift_px": 247,
+   "avg_drift_px": 3.4,
+   "drifted_ticks": 17
+  },
+  "scroll_hold_text": {
+   "n": 1250,
+   "lost": 0,
+   "max_drift_px": 117,
+   "avg_drift_px": 1.6,
+   "drifted_ticks": 17,
+   "change_count": 2,
+   "max_step_px": 117
+  },
+  "scroll_probe": {
+   "n": 29407,
+   "after_values": [
+    192
+   ],
+   "max": 2118,
+   "pulled_back": false
+  }
+ },
+ "zh_aliyun_baidu": {
+  "version": "ui-baseline/2",
+  "ticks": 3067,
+  "duration_s": 122.64,
+  "panel": {
+   "blocks": 43,
+   "jump": {
+    "visible": {
+     "count": 335,
+     "avg_px": 37.1,
+     "max_px": 147
+    },
+    "visible_settled": {
+     "count": 295,
+     "avg_px": 36.5,
+     "max_px": 147
+    },
+    "op": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "scroll": {
+     "count": 479,
+     "avg_px": 97.0,
+     "max_px": 981
+    },
+    "offscreen": {
+     "count": 309,
+     "avg_px": 46.8,
+     "max_px": 221
+    },
+    "content_only": {
+     "count": 61,
+     "avg_px": 0.0,
+     "max_px": 0
+    }
+   },
+   "jump_visible_count": 335,
+   "jump_visible_settled": 295,
+   "jump_sealed_moves": 39,
+   "dwell_avg_s": 41.45,
+   "dwell_min_s": 0.0,
+   "clip_rate": 0.0,
+   "outside_rate": 0.233,
+   "overlap_rate": 0.0,
+   "visible_block_ratio": 0.488,
+   "src": {
+    "rewrite": 91,
+    "rewrite_chars": 512,
+    "added_chars": 358,
+    "shrink": 0,
+    "append": 119,
+    "max_rewrite_chars": 31,
+    "change_events": 210,
+    "rewrite_ratio": 0.5885
+   },
+   "dst": {
+    "rewrite": 128,
+    "rewrite_chars": 6459,
+    "added_chars": 3178,
+    "shrink": 10,
+    "append": 62,
+    "max_rewrite_chars": 313,
+    "change_events": 200,
+    "rewrite_ratio": 0.6702
+   }
+  },
+  "overlay": {
+   "blocks": 25,
+   "jump": {
+    "visible": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "visible_settled": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "op": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "scroll": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "offscreen": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    },
+    "content_only": {
+     "count": 0,
+     "avg_px": 0.0,
+     "max_px": 0
+    }
+   },
+   "jump_visible_count": 0,
+   "jump_visible_settled": 0,
+   "jump_sealed_moves": 0,
+   "dwell_avg_s": 6.87,
+   "dwell_min_s": 0.0,
+   "clip_rate": 0.0,
+   "outside_rate": 0.0,
+   "overlap_rate": 0.0,
+   "visible_block_ratio": 1.0,
+   "src": {
+    "rewrite": 55,
+    "rewrite_chars": 342,
+    "added_chars": 441,
+    "shrink": 0,
+    "append": 126,
+    "max_rewrite_chars": 18,
+    "change_events": 181,
+    "rewrite_ratio": 0.4368
+   },
+   "dst": {
+    "rewrite": 60,
+    "rewrite_chars": 1606,
+    "added_chars": 351,
+    "shrink": 5,
+    "append": 30,
+    "max_rewrite_chars": 111,
+    "change_events": 95,
+    "rewrite_ratio": 0.8206
+   }
+  },
+  "occlusion": {
+   "hidden_avg": 11.12,
+   "hidden_max": 20,
+   "handover": {
+    "segments": 8,
+    "overlap_count": 0,
+    "replace_count": 7,
+    "gap_count": 0,
+    "gap_max_s": 0.0,
+    "reappear_count": 0
+   }
+  },
+  "cross_view": {
+   "segments_compared": 8,
+   "block_count_mismatch": 2,
+   "mismatch_rate": 0.25
+  },
+  "sample_quantization": {
+   "note": "结构回放绕过定时器，只表示采样量化差，不是 UI 延迟",
+   "src": {
+    "n": 21,
+    "p50_ms": 20.0,
+    "p90_ms": 22558.0,
+    "max_ms": 22558.0
+   },
+   "dst": {
+    "n": 21,
+    "p50_ms": 27.0,
+    "p90_ms": 20720.0,
+    "max_ms": 21589.0
+   }
+  },
+  "freeze": {
+   "fixture": "zh_aliyun_baidu.jsonl",
+   "fixture_sha256": "a7c393440e8e0e75",
+   "tick_ms": 40,
+   "ops": [
+    [
+     "overlay→720",
+     12.0
+    ],
+    [
+     "overlay→1536",
+     20.0
+    ],
+    [
+     "字号→40",
+     28.0
+    ],
+    [
+     "字号→31",
+     34.0
+    ]
+   ],
+   "env": {
+    "font_family": "Microsoft YaHei UI",
+    "font_loaded": [
+     "Microsoft YaHei",
+     "Microsoft YaHei UI"
+    ],
+    "font_families": 2,
+    "dpi": 96.0,
+    "screen": "800x800",
+    "ui": {
+     "stream_font_px": 18,
+     "stream_block_lines": 2,
+     "overlay_font_px": 31,
+     "overlay_src_px": 32,
+     "overlay_width": 1536,
+     "overlay_height": 267,
+     "history_lines": 1,
+     "show_source": true
+    }
+   }
+  },
+  "events": 384,
+  "scroll_hold": {
+   "n": 1250,
+   "anchor": {
+    "seg": 5,
+    "idx": 0
+   },
+   "max_drift_px": 74,
+   "avg_drift_px": 2.8,
+   "drifted_ticks": 165
+  },
+  "scroll_hold_text": {
+   "n": 1250,
+   "lost": 0,
+   "max_drift_px": 74,
+   "avg_drift_px": 2.8,
+   "drifted_ticks": 165,
+   "change_count": 31,
+   "max_step_px": 74
+  },
+  "scroll_probe": {
+   "n": 21526,
+   "after_values": [
+    195
+   ],
+   "max": 1176,
+   "pulled_back": false
+  }
+ }
+}
