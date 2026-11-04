@@ -572,6 +572,23 @@ engine 重写约 200 行）——**至今未开始**，实际走的是「引擎�
 | 11-02 | `cut_is_boundary` / `cut_grace_ms` / `tail_grace_ms` / `reveal_cps` | 四个只能单引擎用的开关，默认值 = 现状，加字段不改行为 |
 | 11-02 | `min_silence_ms_cjk` / `phrase_mode` / `cut_at_pause` | 中文与英文的停顿分布相反，必须分语种 |
 
+### 结项（2026-11-04 08:35）· 基线 `01aecc6`
+
+**本轮到此为止**。`01aecc6` 打标签 `stage2-r1r2r3-closed`，作为 R1/R2/R3 的修复基线；
+去重仍默认关闭（`STRIP`/`SHADOW` 均 False）、仅 `run_provider.py --strip-dedupe` 对阿里生效，
+GUI 未接线。全量 382 passed / 2 xfailed（引用提交结果，收尾轮未重跑）。
+
+**新登记 E-03（`log_records`，只登记不改）**：`bench.close()` 把 `records` 写进
+`session_end` 后就把 `_session = None`，而 `status()` 用 `s.records if s else 0` 取值，
+于是 `close()` 之后 `records` 恒为 0；`finish_round()` 按 R2 要求必须在 close 之后读状态，
+所以外部摘要的 `log_records` 永远是 0。**只影响这一个展示字段**——`evidence_ok` 取的是
+`_last_error`（close 时已抄好），故障判定仍然准，偏差方向固定为"读到 0"，不会把坏日志
+误报成好日志。修法（留待 E-03）：`close()` 留存 `_last_records`，`status()` 无会话时回退。
+
+**延期项统一登记**：D-01 / E-01 / E-02 / E-03 四项的「现象 / 影响面 / 为什么不做 /
+重新评估条件」已汇总到 `STAGE2_REVIEW_02_R1R2R3.md` 的「结项 → 延期项登记」，
+`STAGE2_REVIEW_01` §8 保留 D-01 原始上下文并指向该表，避免两处口径分叉。
+
 ---
 
 ## 一条方法论

@@ -151,3 +151,7 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/run_provider.py aliyun \
 - **现状**：`--strip-dedupe` 打开时仍会出现；关着时同样出现，**不是本次改动引入的**。
 - **复现**：`docs/quality/results/dedupe_shadow_aliyun.jsonl` 第 6 条 + 受控实跑日志。
 - **重新评估条件**：等方案 B（适配器按句交付）立项时一并处理。
+
+> **延期项登记已统一**：D-01 / E-01 / E-02 / E-03 的完整登记表（含影响面、不做的理由、
+> 重新评估条件）见 `STAGE2_REVIEW_02_R1R2R3.md` 的「结项 → 延期项登记」。
+> 本节保留 D-01 的原始上下文，不再在此新增条目。

@@ -283,3 +283,81 @@ PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q
 | `tests/test_dedupe_shadow.py` | R1 补充：3 条（多起点拒绝 / 同切点接受 / 异切点拒绝） |
 | `tests/test_bench_round.py`（新） | R2 补充：3 条 |
 | `tests/test_bench_clock.py` | R3 补充：现场 `analyze` vs 离线 `rescore` 对照 |
+
+---
+
+# 结项（2026-11-04 08:35）
+
+## 本轮基线
+
+| 项 | 值 |
+|---|---|
+| 基线提交 | **`01aecc6`** `fix: 补齐 R1/R2/R3 的三个接入缺口（复核意见）` |
+| 前序提交 | `8471765`（R1/R2/R3 主体）、`8bbde6b`（阿里受控去重） |
+| 标签 | `stage2-r1r2r3-closed`（指向 `01aecc6`，可 `git tag -d` 撤销） |
+| 提交规模 | 7 文件，+404 / −27 |
+| 工作区 | 干净；只有未跟踪的 `tools/probe_pending.py`（候选 5 的临时探针，有意不入库） |
+
+> 本文档记录 R1/R2/R3 的修复内容与结论。此后若要重跑，先 `git checkout 01aecc6`，
+> 或直接以标签 `stage2-r1r2r3-closed` 为准。
+
+## 最终状态（引用 B 提交的测试结果，本轮未重跑）
+
+```
+PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q
+382 passed, 2 xfailed
+```
+
+两条 `xfail` 是阶段 2 第 1 项遗留的根因红测试（改写前缀导致整段重发），
+**不是本轮引入**；它们在受控剥离打开时才可能转绿，默认关闭状态下保持 xfail 是预期。
+
+## 范围锁定（本轮到此为止）
+
+- 去重仍 **默认关闭**（`dedupe.STRIP = False`、`dedupe.SHADOW = False`）；
+- 仅 **阿里命令行**可启用：`run_provider.py --strip-dedupe`，`Engine.__init__` 再判一次
+  `provider == "aliyun"`；
+- **未进 GUI**：`src/echobridge/ui/` 无任何引用；
+- 其它 provider（火山 / 百度 / Azure / Google / Qwen）路径未改；
+- 未调用云端、未重跑音频、未改 `config.json`、未做界面回归（UI 代码未动）。
+
+## 延期项登记（统一口径，均独立跟踪，不在本轮处理）
+
+| ID | 现象 | 影响面 | 为什么不本轮做 | 重新评估条件 |
+|---|---|---|---|---|
+| **D-01** | 云端把同一段发两遍并逐句改写，落句仍留重复（120s 处 4 行） | 用户可见：重复行 | 要改 `take_final` 交付粒度（方案 B），迁移面比本轮大一档；且与"水位"不是同一层问题 | 方案 B 立项时一并处理 |
+| **E-01** | `feed()` 的块数与 `Engine.push()` 的块数在 `block != block_frames` 时不等价 | 测量口径：未来改块长时合成钟推进量会算错 | 当前唯一调用点传的就是 `block_frames`，成立；改法是返回 `_push_seq` 增量，属测量层重构 | 任何修改 `audio.block_frames` 或 `feed()` 块长的改动之前 |
+| **E-02** | `map_divergence_ms` 的符号说明（"与延迟差相反"）只有文字解释，无测试钉住 | 可读性 / 误读风险：符号搞反会得出相反结论 | 属阶段 1 口径遗留，改它要动已冻结的指标定义 | 下次动 `bench.map_divergence_ms` 或重写指标文档时 |
+| **E-03** | `bench.status()` 在 `close()` 之后 `records` 恒为 0，导致外部摘要 `log_records` 永远是 0 | **仅诊断字段**：不影响 `evidence_ok`、不影响任何延迟/质量指标 | 补它要改 `close()` 的状态留存（把 records 存到模块级），属"日志层小重构"；本轮只做收尾 | 下次改 `bench.close()` / `status()` 时顺手修 |
+
+### E-03 证据（2026-11-04 08:33 离线复算，未联网）
+
+```python
+bench.bind(path, probe="log_records")
+for i in range(5):
+    bench.note("tick", rid=i)
+bench.status()   # {'enabled': True,  'ok': True, 'error': '', 'records': 6}
+bench.close()
+bench.status()   # {'enabled': False, 'ok': True, 'error': '', 'records': 0}   ← 应为 6
+# 文件里那一行是对的
+# {"kind": "session_end", "t": 0.003, "records": 6}
+```
+
+**成因**：`bench.close()` 先取 `records` 写进 `session_end`（这一步是对的），随后把
+`_session = None`；`status()` 用 `s.records if s else 0` 取值，会话已置空 → 恒 0。
+`finish_round()` 在 `close()` 之后读 `status()`（R2 补充的要求，顺序不能改），
+于是 `summary["log_records"]` 必然拿到 0。
+
+**为什么不影响结论**：`evidence_ok` 取的是 `st["ok"]`，而 `ok` 来自 `_last_error`
+（`close()` 已经把会话的 `error` 抄到 `_last_error`）——故障判定是准的。
+错的只是"这轮记了多少条"这个展示字段。已知偏差方向固定（读到 0，不会虚高），
+不会把坏日志误报成好日志。
+
+**修法（留待 E-03 处理）**：`close()` 里把 `s.records` 存到模块级 `_last_records`，
+`status()` 在无会话时回退到它；或让 `close()` 返回最终状态由 `finish_round()` 接收。
+两种都不改 `evidence_ok` 语义。
+
+## 交 A 的一句话结论
+
+`01aecc6` 可作本轮修复基线：三项修复（含三个接入缺口）齐备、可独立回滚、
+去重默认关闭且仅阿里命令行可启用；遗留 4 项（D-01 / E-01 / E-02 / E-03）
+均已登记且有复现路径，本轮不动。
