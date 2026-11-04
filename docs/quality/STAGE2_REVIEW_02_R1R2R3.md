@@ -308,8 +308,18 @@ PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q
 382 passed, 2 xfailed
 ```
 
-两条 `xfail` 是阶段 2 第 1 项遗留的根因红测试（改写前缀导致整段重发），
-**不是本轮引入**；它们在受控剥离打开时才可能转绿，默认关闭状态下保持 xfail 是预期。
+两条 `xfail` 是阶段 2 第 1 项遗留的根因红测试（云端改写已交付前缀 → 整段重发），
+**不是本轮引入**。需要说明的是：它们**不会因为打开受控剥离而转绿**——这两条直接设
+`_delivered`、不设 `_delivered_phrases`，而 `_diff_text` 的剥离分支读的是后者，
+`plan()` 收到空短语列表就返回 `no_watermark` 并回退到旧路径。离线核对（2026-11-04，不联网）：
+
+```
+STRIP=False  _diff_text → 157 字（整段重发）
+STRIP=True   _diff_text → 157 字（plan 无水位 → 回退）
+```
+
+所以它们标记的是「**旧水位本身**在遇到前缀改写时会整段重发」这一事实，而旧路径要保留给
+其它 provider 作兜底；要让它俩转绿只能改旧水位，本轮明确不做。
 
 ## 范围锁定（本轮到此为止）
 
