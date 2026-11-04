@@ -58,13 +58,15 @@ def test_common_prefix_handles_empty_and_prefix():
 
 # ------------------------------------------------------------------ 跳动分桶
 def _snap(t, view, seg, idx, src, dst, y_view=0, y_content=0, vis=1.0,
-          op=None, scroll=0, clip=False, outside=False, overlap=False, h=40, w=600):
+          op=None, scroll=0, clip=False, outside=False, overlap=False, h=40, w=600,
+          shown=None, want=None, avail=None):
     return {
         "t": t, "view": view, "seg": seg, "idx": idx, "src": src, "dst": dst,
         "y_view": y_view, "y_content": y_content, "vis": vis, "h": h, "w": w,
         "clip": clip, "outside": outside, "overlap": overlap,
         "active": False, "op": op, "scroll": scroll, "scroll_max": 1000,
         "scroll_visible": True, "text_width": w,
+        "shown": shown, "want": want, "avail": avail,
     }
 
 
@@ -587,3 +589,37 @@ def test_clip_band_handles_scroll_beyond_4000px():
     assert ub.clip_band(4000, 40, 4100, 600) is None
     vy, h = ub.clip_band(4090, 40, 4100, 600)
     assert vy == -10 and h == 40
+
+
+# ------------------------------------------------------------ 两展示块
+def test_multi_block_counts_ticks_with_two_visible():
+    """两块同屏的拍数与时长：逐拍数可见段，不靠最大最小值猜。"""
+    ts = _ticks(5)
+    snaps = [_snap(t, "overlay", 1, 0, "a", "b", shown=2, want=2) for t in ts]
+    snaps += [_snap(t, "overlay", 2, 0, "c", "d", shown=2, want=2) for t in ts[2:]]
+    mb = ub.multi_block(snaps, ts)
+    assert mb["max_simultaneous"] == 2
+    assert mb["ticks_2plus"] == 3          # ts[2] 起两段同时在
+    assert mb["co_visible_total_s"] == pytest.approx(3 * ub.TICK, abs=1e-6)
+    assert mb["trim_ticks"] == 0           # 想要 2 块、实留 2 块
+
+
+def test_multi_block_reports_height_budget_trim():
+    """想要 2 块、实际有 2 行、却只留 1 行 —— 这才是"历史块先退出"。"""
+    ts = _ticks(4)
+    snaps = [_snap(t, "overlay", 1, 0, "a", "b", shown=1, want=2, avail=2) for t in ts]
+    mb = ub.multi_block(snaps, ts)
+    assert mb["want_blocks"] == 2
+    assert mb["shown_min"] == 1
+    assert mb["trim_ticks"] == 4
+    assert mb["trim_ratio"] == pytest.approx(1.0)
+    assert mb["ticks_2plus"] == 0
+
+
+def test_single_row_is_not_counted_as_trimmed():
+    """只有一句话时 `want=2` 但只有 1 行——那不是被预算裁掉，不能算 trim。"""
+    ts = _ticks(3)
+    snaps = [_snap(t, "overlay", 1, 0, "a", "b", shown=1, want=2, avail=1) for t in ts]
+    mb = ub.multi_block(snaps, ts)
+    assert mb["trim_ticks"] == 0
+    assert mb["trim_ratio"] == pytest.approx(0.0)

@@ -43,6 +43,9 @@ from echobridge.ui.panel import _label_char_rect        # noqa: E402
 #: 结构回放的拍长。50ms 脏标记 + 16ms 布局合并都在这个量级。
 TICK = 0.04
 
+#: 一段在屏幕上待不足这么久的，算"一闪而过"（等于没读到）。
+FLASH_S = 0.6
+
 #: 可见比例低于它就算"没真正看到"（贴着视口边缘的那几像素不算）。
 VISIBLE_EPS = 0.02
 
@@ -129,6 +132,68 @@ def _bucket_stats(hits: dict[str, list[int]]) -> dict:
     }
 
 
+def multi_block(snapshots: list[dict], ticks: list[float]) -> dict:
+    """字幕条上「同时有几块」——两块策略能不能稳住就看这个。
+
+    逐拍数：可见段数、配置想要几块（`want`）、预算裁完实留几块（`shown`）。
+    `trim_ratio` 是"想要 2 块、被高度预算裁到 1 块"的拍占比：
+    这就是"高度不够时历史块先退出"的实际发生频率。
+    """
+    per_tick: dict[float, set[int]] = {}
+    want_shown: dict[float, tuple[int, int, int]] = {}
+    for s in snapshots:
+        if s["view"] != "overlay":
+            continue
+        per_tick.setdefault(s["t"], set()).add(int(s["seg"]))
+        if s.get("want") is not None:
+            want_shown[s["t"]] = (int(s["shown"]), int(s["want"]), int(s.get("avail") or s["shown"]))
+    if not per_tick:
+        return {"n": 0}
+    counts = {t: len(v) for t, v in per_tick.items()}
+    two_plus = [t for t, n in counts.items() if n >= 2]
+    # "想要 2 块"要和**实际存在几块**比：只有一句话时 `want=2` 但只有 1 行，
+    # 那不是被预算裁掉，不能算进 trim。
+    trimmed = [t for t, (sh, wt, av) in want_shown.items() if sh < min(wt, av)]
+
+    # 「一条都没显示」的拍：字幕条空着。`handover.gap` 是相邻段之间的空档，
+    # 段被预算裁掉时它会把"没出现过"算成空档，两者不要混。
+    known = set(counts)
+    empty_ticks = [t for t in ticks if t not in known]
+    longest = cur = 0
+    prev_t = None
+    for t in ticks:
+        if t in known:
+            cur = 0
+        else:
+            cur += 1
+            longest = max(longest, cur)
+        prev_t = t
+
+    # 每段在屏幕上待了多久。**一闪而过的段**（< 0.6s）等于没读到，
+    # 只留一块时最容易出现这种——它还没来得及被看一眼就被下一句顶掉。
+    seg_ticks: dict[int, int] = {}
+    for t, segs in per_tick.items():
+        for seg in segs:
+            seg_ticks[seg] = seg_ticks.get(seg, 0) + 1
+    flash = sorted(seg for seg, c in seg_ticks.items() if c * TICK < FLASH_S)
+    return {
+        "n": len(counts),
+        "max_simultaneous": max(counts.values()),
+        "ticks_2plus": len(two_plus),
+        "two_block_ratio": round(len(two_plus) / len(counts), 4),
+        "co_visible_total_s": round(len(two_plus) * TICK, 2),
+        "want_blocks": max((wt for _sh, wt, _av in want_shown.values()), default=0),
+        "trim_ticks": len(trimmed),
+        "trim_ratio": round(len(trimmed) / max(1, len(want_shown)), 4),
+        "shown_min": min((sh for sh, _wt, _av in want_shown.values()), default=0),
+        "empty_ticks": len(empty_ticks),
+        "empty_max_s": round(longest * TICK, 2),
+        "segments_seen": len(seg_ticks),
+        "min_visible_s": round(min((c * TICK for c in seg_ticks.values()), default=0), 2),
+        "flash_segments": len(flash),
+    }
+
+
 def handover(snapshots: list[dict], ticks: list[float]) -> dict:
     """字幕条上「上一句 → 下一句」是怎么换的。
 
@@ -168,6 +233,9 @@ def handover(snapshots: list[dict], ticks: list[float]) -> dict:
     out = {
         "segments": len(order),
         "overlap_count": len(overlap),
+        "overlap_total_s": round(sum(overlap), 2),
+        "overlap_max_s": max(overlap) if overlap else 0.0,
+        "overlap_median_s": sorted(overlap)[len(overlap) // 2] if overlap else 0.0,
         "replace_count": len(replace),
         "gap_count": len(gap),
         "gap_max_s": max(gap) if gap else 0.0,
@@ -288,6 +356,7 @@ def summarize(snapshots: list[dict], ticks: list[float], events: list[dict]) -> 
             "hidden_avg": round(sum(hidden) / len(hidden), 2) if hidden else 0.0,
             "hidden_max": max(hidden) if hidden else 0,
             "handover": handover(snapshots, ticks),
+            "multi_block": multi_block(snapshots, ticks),
         },
         "cross_view": {
             "segments_compared": compared,
@@ -439,8 +508,13 @@ def load_script(path: Path) -> list[dict]:
     return out
 
 
-def _resize_plan(app):
-    """固定脚本里的缩放/字号动作。时间点写死，保证可复现。"""
+def _resize_plan(app, with_width: bool = True):
+    """固定脚本里的缩放/字号动作。时间点写死，保证可复现。
+
+    `with_width=False` 时跳过 12s/20s 的宽度切换：那两个动作会在中途把用户
+    指定的宽度改回 720/1536，做"宽度单变量"对照时必须关掉，否则所有组跑的是
+    同一条宽度时间线（这一版之前就是这样，八组数字完全一样）。
+    """
     def narrow():
         app.cfg.ui.overlay_width = 720
         app.overlay.apply_ui_settings()
@@ -457,16 +531,18 @@ def _resize_plan(app):
         app.cfg.ui.overlay_font_px = 31
         app.overlay.apply_ui_settings()
 
-    return [
-        ("overlay→720", 12.0, narrow),
-        ("overlay→1536", 20.0, widen),
+    ops = [
         ("字号→40", 28.0, font_up),
         ("字号→31", 34.0, font_down),
     ]
+    if with_width:
+        ops = [("overlay→720", 12.0, narrow), ("overlay→1536", 20.0, widen)] + ops
+    return ops
 
 
 def apply_script(app, script: list[dict], seg_offset: int = 0, shots: Path | None = None,
-                 scroll_ops: list[tuple[float, str]] | None = None):
+                 scroll_ops: list[tuple[float, str]] | None = None,
+                 resize_ops=None):
     """结构回放：按拍投递 + 立即刷新 + 读几何。
 
     返回 `(逐拍快照, 拍时间, 事件, 字位跟踪)`；最后一项是上翻之后逐拍的
@@ -482,7 +558,7 @@ def apply_script(app, script: list[dict], seg_offset: int = 0, shots: Path | Non
     active: int | None = None
     text_anchor = None
     track: list[tuple[float, int | None]] = []
-    plan = _resize_plan(app)
+    plan = _resize_plan(app) if resize_ops is None else resize_ops
 
     for t in ticks:
         touched = False
@@ -623,6 +699,8 @@ def _snapshot(app, t: float, active: int | None = None, op: str | None = None) -
             outside=y_view + g.height() > overlay.height() - 1,
             overlap=_hits_buttons(overlay, g), active=row.seg_id == active, op=op,
             scroll=0, scroll_max=0, scroll_visible=False, text_width=overlay._content_width,
+            # 受高度预算裁到几块 / 配置要几块——「两块能不能稳定保留」就看这两个数
+            shown=overlay._shown, want=overlay.history, avail=len(overlay._flat),
         ))
 
     for i in range(len(rects)):
@@ -643,7 +721,8 @@ def _visible_ratio(y: int, h: int, viewport_h: int) -> float:
 
 
 def _row(t, view, seg, idx, src, dst, y_content, y_view, h, w, vis, clip, outside,
-         overlap, active, op, scroll, scroll_max, scroll_visible, text_width) -> dict:
+         overlap, active, op, scroll, scroll_max, scroll_visible, text_width,
+         shown=None, want=None, avail=None) -> dict:
     return {
         "t": t, "view": view, "seg": int(seg), "idx": int(idx),
         "src": src, "dst": dst,
@@ -653,6 +732,10 @@ def _row(t, view, seg, idx, src, dst, y_content, y_view, h, w, vis, clip, outsid
         "active": bool(active), "op": op,
         "scroll": int(scroll), "scroll_max": int(scroll_max),
         "scroll_visible": bool(scroll_visible), "text_width": int(text_width),
+        # 两块策略的两个关键数：配置要几块、预算裁完实留几块
+        "shown": None if shown is None else int(shown),
+        "want": None if want is None else int(want),
+        "avail": None if avail is None else int(avail),
     }
 
 
@@ -1393,8 +1476,13 @@ class _Ctx:
         self.overlay = overlay
 
 
-def make_app():
-    """隔离配置 + 装字体 + 关掉落盘：基线工具绝不能改用户 config.json。"""
+def make_app(overrides: dict | None = None):
+    """隔离配置 + 装字体 + 关掉落盘：基线工具绝不能改用户 config.json。
+
+    `overrides` 只改**本进程内存里的配置副本**（`ui.history_lines` /
+    `ui.overlay_width` / `ui.overlay_height`），用来做单变量对照；
+    磁盘上的 `config.json` 一个字节都不动。
+    """
     import shutil
     import tempfile
 
@@ -1426,6 +1514,10 @@ def make_app():
         shutil.copy2(CONFIG_PATH, dst)
     cfg = AppConfig.load(dst)
     cfg.save = lambda *a, **kw: None
+    for key, val in (overrides or {}).items():
+        if not hasattr(cfg.ui, key):
+            raise SystemExit(f"未知的 ui 配置项：{key}")
+        setattr(cfg.ui, key, val)
 
     ctx = _Ctx(cfg, qapp, ControlPanel(cfg), Overlay(cfg))
     screen = qapp.primaryScreen()
@@ -1472,14 +1564,16 @@ def freeze(path: Path, env: dict, ops: list[list]) -> dict:
 
 
 def run_one(app, fixture: Path, shots: Path | None = None,
-            scroll_ops: list[tuple[float, str]] | None = None) -> dict:
+            scroll_ops: list[tuple[float, str]] | None = None,
+            resize_ops=None) -> dict:
     reset(app)
     script = load_script(fixture)
+    plan = _resize_plan(app) if resize_ops is None else resize_ops
     snaps, ticks, events, track = apply_script(
-        app, script, shots=shots, scroll_ops=scroll_ops
+        app, script, shots=shots, scroll_ops=scroll_ops, resize_ops=plan
     )
     m = summarize(snaps, ticks, events)
-    m["freeze"] = freeze(fixture, app.env, [[n, at] for n, at, _ in _resize_plan(app)])
+    m["freeze"] = freeze(fixture, app.env, [[n, at] for n, at, _ in plan])
     m["events"] = len(script)
     if scroll_ops:
         m["scroll_hold"] = scroll_hold(snaps, scroll_ops)
@@ -1524,6 +1618,13 @@ def main() -> int:
                     help="实时回放中模拟翻页，形如 top@2,bottom@6（秒）")
     ap.add_argument("--no-frames", action="store_true",
                     help="实时回放只量延迟、不截图（截图会占用界面线程，影响延迟）")
+    # 单变量对照用：只改本进程内存里的配置副本，不动磁盘 config.json
+    ap.add_argument("--history-lines", type=int, default=None,
+                    help="覆盖 ui.history_lines（两展示块实验用，产品默认值不变）")
+    ap.add_argument("--overlay-width", type=int, default=None,
+                    help="覆盖 ui.overlay_width（窄窗/宽窗对照）")
+    ap.add_argument("--overlay-height", type=int, default=None,
+                    help="覆盖 ui.overlay_height（0=自动高度，>0=手动高度）")
     args = ap.parse_args()
 
     scroll_ops = []
@@ -1538,7 +1639,21 @@ def main() -> int:
         print(f"没有事件流：{args.fixtures}", file=sys.stderr)
         return 2
 
-    app = make_app()
+    overrides = {}
+    if args.history_lines is not None:
+        overrides["history_lines"] = args.history_lines
+    if args.overlay_width is not None:
+        overrides["overlay_width"] = args.overlay_width
+    if args.overlay_height is not None:
+        overrides["overlay_height"] = args.overlay_height
+    app = make_app(overrides)
+    # 宽度一旦当自变量，就把脚本里的 12s/20s 宽度切换关掉（否则中途被改回去）
+    resize_ops = _resize_plan(app, with_width=args.overlay_width is None)
+    if args.overlay_width is not None:
+        print(f"宽度固定为 {args.overlay_width}：已跳过脚本里的 12s/20s 宽度切换")
+    print(f"配置：history_lines={app.cfg.ui.history_lines}"
+          f" overlay={app.cfg.ui.overlay_width}×{app.cfg.ui.overlay_height or '自动'}"
+          f"（磁盘 config.json 未改）")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     results = {}
@@ -1547,7 +1662,7 @@ def main() -> int:
         if args.shots:
             shots = ROOT / "docs/quality/ui_baseline/shots" / f"{args.label}_{f.stem}"
             shots.mkdir(parents=True, exist_ok=True)
-        m = run_one(app, f, shots, scroll_ops)
+        m = run_one(app, f, shots, scroll_ops, resize_ops)
         results[f.stem] = m
         print(f"\n=== {f.stem}  {m['duration_s']}s / {m['ticks']} 拍 / {m['events']} 事件")
         for view in VIEWS:
@@ -1568,9 +1683,16 @@ def main() -> int:
                       f"   改写 {c['rewrite_chars']:4d} 字 / {c['rewrite']:3d} 次"
                       f"（最大 {c['max_rewrite_chars']:3d}）  占比 {c['rewrite_ratio']:6.1%}")
         h = m["occlusion"]["handover"]
-        print(f"  交接：同屏 {h['overlap_count']} / 无缝替换 {h['replace_count']}"
+        mb = m["occlusion"]["multi_block"]
+        print(f"  交接：同屏 {h['overlap_count']}（合计 {h['overlap_total_s']}s"
+              f" 最长 {h['overlap_max_s']}s）/ 无缝替换 {h['replace_count']}"
               f" / 空拍 {h['gap_count']}（最长 {h['gap_max_s']}s）"
               f" / 旧句重现 {h['reappear_count']}  (段 {h['segments']})")
+        print(f"  同屏块数：最多 {mb['max_simultaneous']} 块"
+              f"  两块的拍 {mb['ticks_2plus']}/{mb['n']}（{mb['two_block_ratio']:.1%}"
+              f"，合计 {mb['co_visible_total_s']}s）"
+              f"  想要 {mb['want_blocks']} 块  被预算裁 {mb['trim_ticks']} 拍"
+              f"（{mb['trim_ratio']:.1%}）")
         sq = m["sample_quantization"]
         print(f"  采样量化差 原文 p50 {sq['src'].get('p50_ms', '-')}ms"
               f" / 译文 p50 {sq['dst'].get('p50_ms', '-')}ms（不是 UI 延迟）")
