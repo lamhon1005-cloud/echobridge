@@ -614,109 +614,153 @@ def _hits_buttons(overlay, g) -> bool:
 
 # --------------------------------------------------------------------- 实时回放
 class Dispatch:
-    """一次投递的配对生命周期。
+    """一次**可见更新**的配对生命周期。
 
-    一次投递 ≠ 一次绘制：同一条通道连着来两次 partial 时，前一次很可能被后一次
-    **合并**掉，屏幕上只画一次。旧实现把两次投递塞进同一个槽，后一次沿用前一次的
-    绘制时刻——这就是 −36.7ms 的来源。
+    "一次投递"和"一次可见更新"不是一回事：
+    * 同一次刷写会把一句话摊成好几块，`set_source` 被连调多次——这些块是**同时出现的内容**，
+      不是彼此的"新版本"，必须合成一条记录；
+    * 反过来，同一条通道连着来两次 partial 时，前一次确实会被后一次取代、屏幕上一次都没画。
 
-    这里给每次投递一个编号，状态只有三种去向：
-    `painted`（本次更新真的被画出来了）/ `superseded`（被后一次投递取代）/
-    `open`（到结束都没画上）。另外单独记 `stale`：画了，但画的是别的文字。
+    所以：同一个批次内的写合并；跨批次才谈取代。来源也分开记：
+    `origin="event"` 才有事件起点，`origin="update"`（比如窗口缩放、只改原文却重写旧译文）
+    只进账目，**不进事件延迟**。
     """
 
-    __slots__ = ("id", "view", "seg", "ch", "at", "changed", "state", "paint_at", "note")
+    __slots__ = ("id", "view", "seg", "ch", "origin", "event_at", "update_at",
+                 "changed", "batch", "state", "paint_at", "note")
 
-    def __init__(self, id_: int, view: str, seg: int, ch: str, at: float,
-                 changed: dict[int, str]) -> None:
+    def __init__(self, id_: int, view: str, seg: int, ch: str, origin: str,
+                 event_at: float | None, update_at: float, batch: int) -> None:
         self.id = id_
         self.view = view
         self.seg = seg
         self.ch = ch
-        self.at = at
-        self.changed = changed
+        self.origin = origin
+        self.event_at = event_at
+        self.update_at = update_at
+        self.changed: dict[int, str] = {}
+        self.batch = batch
         self.state = "open"
         self.paint_at: float | None = None
         self.note = ""
 
+    @property
+    def at(self) -> float:
+        """计时起点：有事件就用事件时刻，否则退到控件更新时刻。"""
+        return self.event_at if self.event_at is not None else self.update_at
+
     def key(self) -> tuple[str, int, str]:
         return self.view, self.seg, self.ch
 
-    def as_dict(self) -> dict:
-        return {"id": self.id, "view": self.view, "seg": self.seg, "ch": self.ch,
-                "state": self.state, "changed_blocks": sorted(self.changed),
-                "ms": round((self.paint_at - self.at) * 1000, 2) if self.paint_at else None,
-                "note": self.note}
+    def as_dict(self, base: float | None = None) -> dict:
+        def rel(x):
+            return None if x is None else round((x - (base or 0.0)) * 1000, 2)
+
+        return {
+            "id": self.id, "view": self.view, "seg": self.seg, "ch": self.ch,
+            "origin": self.origin, "batch": self.batch, "state": self.state,
+            "changed_blocks": sorted(self.changed),
+            "event_ms": rel(self.event_at), "update_ms": rel(self.update_at),
+            "paint_ms": rel(self.paint_at),
+            "event_to_paint_ms": (round((self.paint_at - self.at) * 1000, 2)
+                                  if self.paint_at is not None else None),
+            "note": self.note,
+        }
 
 
 class PaintProbe(QObject):
-    """配对「某次投递 → 它对应的那次自然绘制」。
+    """配对「一次可见更新 → 它对应的那次自然绘制」。
 
     闭合条件（缺一不可）：
-    1. 绘制发生在某个 `open` 投递之后；
-    2. 画的是**这次投递改过的那一块**（块序号必须在该投递的 `changed` 里）；
-    3. 那块当前的文本**正好等于**这次投递写入的文本。
+    1. 绘制发生在这次更新之后；
+    2. 画的是**这次改过的某一块**；
+    3. 那一块此刻的文本**正好等于这次写进去的**。
 
-    只按 `(视图,段,通道)` 匹配是不够的：同一行里没变的另一块重绘、或者旧文字先重绘，
-    都会被误算成"这次更新已经上屏"。
+    同批次的多块写合并成一条（`changed` 里可能有多个块号），
+    最先画出来的那一块就算这条记录闭合——这正是"行首次可见文字绘制"。
     """
 
     def __init__(self, owners: dict | None = None) -> None:
         super().__init__()
-        self.owners = owners or {}                  # {"panel": panel, "overlay": overlay}
+        self.owners = owners or {}
         self.open: dict[tuple[str, int, str], Dispatch] = {}
         self.all: list[Dispatch] = []
         self.stale: list[dict] = []
+        self.skipped: list[dict] = []
         self.paints = 0
         self.ignored = 0
         self._suspend = 0
         self._seq = 0
-        #: 事件来了、但控件还没被写：`(视图,段,通道) -> 最早事件时刻`
+        self.base = 0.0
+        #: 事件已到、控件还没被写
         self.pending_event: dict[tuple[str, int, str], float] = {}
-        #: 段级口径：`(视图,段,通道)` 第一次有事件 / 第一次真的画出来。
-        #: 逐块归因会被"块重新划分"打乱（这次更新落到了另一块上），段级不会。
-        self.first_event: dict[tuple[str, int, str], float] = {}
-        self.first_paint: dict[tuple[str, int, str], float] = {}
-        #: 同一次刷写里后续块沿用的起点（否则一次刷写写 5 块会吃掉 5 个事件）
-        self.flush_at: dict[tuple[str, int, str], float] = {}
-        self.no_change: list[dict] = []
+        self.batch = 0
+        self._batch_depth = 0
 
-    # ---- 事件登记（只记时刻，不代表已经画了）--------------------------
+    # ---- 批次：一次刷写 = 一次可见更新 ---------------------------------
+    def begin_batch(self) -> None:
+        self._batch_depth += 1
+        if self._batch_depth == 1:
+            self.batch += 1
+
+    def end_batch(self) -> None:
+        self._batch_depth = max(0, self._batch_depth - 1)
+
+    # ---- 事件登记（必须早于控件更新）-----------------------------------
     def note_event(self, view: str, seg: int, ch: str, at: float) -> None:
-        key = (view, int(seg), ch)
-        self.pending_event.setdefault(key, at)
-        self.first_event.setdefault(key, at)
-        self.flush_at.pop(key, None)          # 新一轮事件，上一次刷写的归属作废
+        """记下事件时刻。**只有它真的引起一次可见更新，才算这一行的起点**。
+
+        旧版在这里就写 `first_event`，结果是：字幕条一开始还没显示这一段，
+        事件时刻照样被记下、又没有对应绘制，行级延迟被算成 279ms / 493ms 那种假数。
+        """
+        self.pending_event.setdefault(key := (view, int(seg), ch), at)
 
     def drop_event(self, view: str, seg: int, ch: str, why: str) -> None:
         key = (view, int(seg), ch)
-        if key in self.pending_event:
-            self.pending_event.pop(key)
-            self.no_change.append({"view": view, "seg": seg, "ch": ch, "reason": why})
+        self.pending_event.pop(key, None)
+        self.skipped.append({"view": view, "seg": seg, "ch": ch, "reason": why})
 
-    # ---- 控件更新登记（这次文字真的被写进控件了）----------------------
-    def note_update(self, view: str, seg: int, ch: str, idx: int, text: str) -> Dispatch:
+    def unconsumed(self) -> list[dict]:
+        return [{"view": v, "seg": sg, "ch": c, "reason": "event_without_update"}
+                for (v, sg, c) in self.pending_event]
+
+    # ---- 控件更新登记 --------------------------------------------------
+    def note_update(self, view: str, seg: int, ch: str, idx: int, text: str) -> Dispatch | None:
         key = (view, int(seg), ch)
+        now = time.perf_counter()
+        cur = self.open.get(key)
+        # 同一批次里同一条通道的多次写 = 同一次可见更新，合并
+        if cur is not None and cur.batch == self.batch and cur.state == "open":
+            cur.changed[idx] = text
+            cur.update_at = now
+            return cur
+        if not text.strip():
+            self.skipped.append({"view": view, "seg": seg, "ch": ch, "reason": "empty_text"})
+            return None
         at = self.pending_event.pop(key, None)
-        if at is None:
-            # 同一次刷写里第 2..N 块：沿用这次刷写的起点，别去偷后面的事件
-            at = self.flush_at.get(key, time.perf_counter())
-        else:
-            self.flush_at[key] = at
-        return self.expect(view, seg, ch, at, {idx: text})
-
-    # ---- 登记 ------------------------------------------------------
-    def expect(self, view: str, seg: int, ch: str, at: float, changed: dict[int, str]) -> Dispatch:
-        key = (view, int(seg), ch)
-        prev = self.open.get(key)
-        if prev is not None:
-            prev.state = "superseded"
-            prev.note = f"被 #{self._seq + 1} 取代"
+        origin = "event" if at is not None else "update"
+        if cur is not None and cur.state == "open":
+            # 跨批次：前一次还没画出来就被新内容盖掉，这才是"被取代"
+            cur.state = "superseded"
+            cur.note = f"被 #{self._seq + 1} 取代"
         self._seq += 1
-        d = Dispatch(self._seq, view, int(seg), ch, at, dict(changed))
+        d = Dispatch(self._seq, view, int(seg), ch, origin, at, now, self.batch)
+        d.changed[idx] = text
         self.open[key] = d
         self.all.append(d)
         return d
+
+    def settle_after(self, kinds_seen: int, immediate: bool) -> None:
+        """`apply_event` 之后收尾：立即重排的事件若一块都没写，就说明没有可见变化。
+
+        partial 例外——它要等 50ms 批处理，此刻还没写是正常的，事件时刻必须留着。
+        """
+        if not immediate:
+            return
+        for key in [k for k in self.pending_event if self._seq == kinds_seen]:
+            self.pending_event.pop(key, None)
+            self.skipped.append({"view": key[0], "seg": key[1], "ch": key[2],
+                                 "reason": "no_visible_change"})
 
     def suspend(self) -> None:
         self._suspend += 1
@@ -724,9 +768,8 @@ class PaintProbe(QObject):
     def resume(self) -> None:
         self._suspend = max(0, self._suspend - 1)
 
-    # ---- 识别绘制属于谁 -------------------------------------------
+    # ---- 识别绘制属于谁 -----------------------------------------------
     def _identify(self, obj):
-        """返回 `(视图, 段, 通道, 块号)`；认不出就 None。"""
         name = getattr(obj, "objectName", lambda: "")().lower()
         if "src" in name:
             ch = "src"
@@ -736,7 +779,8 @@ class PaintProbe(QObject):
             return None
         if not getattr(obj, "isVisible", lambda: True)():
             return None
-        if not (getattr(obj, "text", lambda: "")() or "").strip():
+        text = getattr(obj, "text", lambda: "")() or ""
+        if not text.strip():
             return None
         parent = obj.parent()
         for _ in range(5):
@@ -754,7 +798,7 @@ class PaintProbe(QObject):
                         idx = rows.index(parent)
                     except ValueError:
                         idx = -1
-                return view, int(seg), ch, idx, obj.text()
+                return view, int(seg), ch, idx, text
             parent = parent.parent()
         return None
 
@@ -770,7 +814,6 @@ class PaintProbe(QObject):
         if d is None:
             self.ignored += 1
             return False
-        # 画的不是这次改的那块 / 不是这次写入的文字 → 不算闭合
         if idx not in d.changed:
             self.stale.append({"dispatch": d.id, "view": view, "seg": seg, "ch": ch,
                                "idx": idx, "reason": "unchanged_block"})
@@ -781,7 +824,6 @@ class PaintProbe(QObject):
             return False
         d.state = "painted"
         d.paint_at = time.perf_counter()
-        self.first_paint.setdefault((view, seg, ch), d.paint_at)
         self.paints += 1
         self.open.pop((view, seg, ch), None)
         return False
@@ -797,43 +839,77 @@ def _stat(xs: list[float]) -> dict:
 
 
 def summarize_dispatch(probe: PaintProbe, still_visible=None) -> dict:
-    """核对账目：登记了多少、画出多少、被取代多少、陈旧绘制多少、还剩多少没闭合。"""
-    counts = {"registered": len(probe.all), "painted": 0, "superseded": 0, "open": 0}
-    per_view: dict[str, dict[str, list[float]]] = {
-        v: {"src": [], "dst": []} for v in ("panel", "overlay")
-    }
+    """核对账目 + 两条延迟口径，**每条路径都查负值**。
+
+    * `dispatch_latency`：逐条事件来源的更新，事件 → 首次绘制；
+    * `row_first`：**行首次可见文字绘制代理**——每个 `(视图,段,通道)` 只取最早那一次，
+      样本数是"行数"，另给未配对行数。这条才是对外的延迟口径。
+
+    `origin="update"` 的记录（缩放、只改原文却重写旧译文）只进账目，不进任何延迟。
+    """
+    counts = {"registered": len(probe.all), "painted": 0, "superseded": 0, "open": 0,
+              "event_origin": 0, "update_origin": 0}
+    per: dict[str, dict[str, list[float]]] = {v: {"src": [], "dst": []} for v in ("panel", "overlay")}
     negatives: list[dict] = []
+
     for d in probe.all:
         counts[d.state] = counts.get(d.state, 0) + 1
-        if d.state != "painted" or d.paint_at is None:
+        counts["event_origin" if d.origin == "event" else "update_origin"] += 1
+        if d.state != "painted" or d.paint_at is None or d.origin != "event":
             continue
         ms = round((d.paint_at - d.at) * 1000, 2)
         if ms < 0:
-            negatives.append({"id": d.id, "view": d.view, "seg": d.seg, "ch": d.ch, "ms": ms})
+            negatives.append({"scope": "dispatch", "id": d.id, "view": d.view,
+                              "seg": d.seg, "ch": d.ch, "ms": ms})
             continue
-        per_view[d.view][d.ch].append(ms)
-    unclosed = [d.as_dict() for d in probe.all if d.state == "open"]
+        per[d.view][d.ch].append(ms)
+
+    # 行级：**行首次可见文字绘制**——每个 `(视图,段,通道)` 取最早画出来的那次事件来源更新，
+    # 用它自己的事件时刻算。不能拿"第一次事件"配"第一次绘制"：
+    # 中间那几条可能被取代、一次都没上屏，会把延迟算成几百毫秒的假数。
+    rows: dict[str, dict[str, list[float]]] = {v: {"src": [], "dst": []} for v in ("panel", "overlay")}
+    best: dict[tuple[str, int, str], tuple[float, float]] = {}
+    seen_keys: set[tuple[str, int, str]] = set()
+    for d in probe.all:
+        if d.origin != "event":
+            continue
+        key = (d.view, d.seg, d.ch)
+        seen_keys.add(key)
+        if d.state != "painted" or d.paint_at is None:
+            continue
+        if key not in best or d.paint_at < best[key][0]:
+            best[key] = (d.paint_at, d.paint_at - d.at)
+
+    unpaired: list[dict] = []
+    for key in sorted(seen_keys):
+        if key not in best:
+            unpaired.append({"view": key[0], "seg": key[1], "ch": key[2]})
+            continue
+        _paint, delta = best[key]
+        ms = round(delta * 1000, 2)
+        if ms < 0:
+            negatives.append({"scope": "row", "view": key[0], "seg": key[1], "ch": key[2], "ms": ms})
+            continue
+        rows[key[0]][key[2]].append(ms)
+
+    unclosed = [d.as_dict(probe.base) for d in probe.all if d.state == "open"]
     if still_visible is not None:
         for rec in unclosed:
             rec["still_visible"] = bool(still_visible(rec["view"], rec["seg"]))
-    # 段级延迟：第一个事件 → 该段该通道第一次真正画出来
-    seg: dict[str, dict[str, list[float]]] = {v: {"src": [], "dst": []} for v in ("panel", "overlay")}
-    for key, ev_at in probe.first_event.items():
-        paint = probe.first_paint.get(key)
-        if paint is None:
-            continue
-        view, _seg, ch = key
-        seg[view][ch].append(round((paint - ev_at) * 1000, 2))
 
     return {
         "counts": counts,
-        "seg_latency": {v: {ch: _stat(xs) for ch, xs in chs.items()} for v, chs in seg.items()},
-        "latency": {v: {ch: _stat(xs) for ch, xs in chs.items()} for v, chs in per_view.items()},
+        "dispatch_latency": {v: {ch: _stat(xs) for ch, xs in chs.items()} for v, chs in per.items()},
+        "row_first": {v: {ch: _stat(xs) for ch, xs in chs.items()} for v, chs in rows.items()},
+        "row_first_unpaired": unpaired,
         "negative": negatives,
         "stale": probe.stale[:10],
         "stale_count": len(probe.stale),
+        "skipped": probe.skipped[:10],
+        "skipped_count": len(probe.skipped),
+        "unconsumed_events": probe.unconsumed()[:10],
         "unclosed": unclosed[:10],
-        "dispatch_table": [d.as_dict() for d in probe.all],
+        "dispatch_table": [d.as_dict(probe.base) for d in probe.all],
     }
 
 
@@ -897,22 +973,48 @@ def _overlay_shows(app, seg: int) -> bool:
     )
 
 
+#: 当前正在观测的探针。钩子只装一次，靠这个指针切换——
+#: 旧实现每次回放都重新 `setattr`，包装会一层层套上去（第 N 次回放记 N 遍）。
+_ACTIVE: "PaintProbe | None" = None
+_HOOKED = False
+
+
 def install_update_hooks(probe: "PaintProbe") -> None:
-    """把「文字被写进控件」这件事接出来。
+    """把「文字真的被写进控件」这件事接出来，并给每次刷写打批次号。
 
-    看事件不够：partial 先进 50ms 批处理，投递那一刻标签还没变。
-    看绘制也不够：一次绘制可能对应好几次投递。真正的分界点是 `set_source/set_target`——
-    标签文本就在这一刻被改写，之后才有重排与绘制。包住这四个方法即可。
+    为什么要钩子而不是只看事件/绘制：
+    * 看事件不够——partial 先进 50ms 批处理，投递那一刻标签还没变；
+    * 看绘制也不够——一次绘制可能对应好几次投递。
+
+    `set_source` / `set_target` 是标签文本被改写的唯一入口；`_reflow` 是一次刷写的边界。
+    批次号让"同一句话摊成几块"的多写合成一条记录，而不是互相标成"被取代"。
     """
-    from echobridge.ui.overlay import SubtitleRow
-    from echobridge.ui.panel import SegmentItem
+    global _ACTIVE, _HOOKED
+    _ACTIVE = probe
+    if _HOOKED:
+        return
 
-    def wrap(cls, method: str, view: str, ch: str) -> None:
+    from echobridge.ui.overlay import Overlay, SubtitleRow
+    from echobridge.ui.panel import ControlPanel, SegmentItem
+
+    def wrap_setter(cls, method: str, view: str, ch: str) -> None:
         orig = getattr(cls, method)
 
         def patched(self, text, *a, **kw):
+            label = self.src if ch == "src" else self.dst
+            before = label.text()
             orig(self, text, *a, **kw)
-            owner = probe.owners.get(view)
+            after = label.text()
+            probe_ = _ACTIVE
+            if probe_ is None:
+                return
+            if after == before:
+                # 文字没变（典型：只改了原文，译文仍被重写一遍旧内容）——
+                # 这不会产生"新内容上屏"，登记它只会造出配不上的记录
+                probe_.skipped.append({"view": view, "seg": int(self.seg_id), "ch": ch,
+                                       "reason": "same_text"})
+                return
+            owner = probe_.owners.get(view)
             idx = -1
             if owner is not None:
                 rows = owner._blocks.get(int(self.seg_id)) or []
@@ -920,16 +1022,63 @@ def install_update_hooks(probe: "PaintProbe") -> None:
                     idx = rows.index(self)
                 except ValueError:
                     idx = -1
-            if idx >= 0 and text:
-                probe.note_update(view, self.seg_id, ch, idx, self.src.text() if ch == "src" else self.dst.text())
+            if idx < 0:
+                probe_.skipped.append({"view": view, "seg": int(self.seg_id), "ch": ch,
+                                       "reason": "block_not_found"})
+                return
+            probe_.note_update(view, int(self.seg_id), ch, idx, after)
 
+        patched.__name__ = method
         setattr(cls, method, patched)
 
-    for _ in range(1):
-        wrap(SegmentItem, "set_source", "panel", "src")
-        wrap(SegmentItem, "set_target", "panel", "dst")
-        wrap(SubtitleRow, "set_source", "overlay", "src")
-        wrap(SubtitleRow, "set_target", "overlay", "dst")
+    def wrap_batch(cls, method: str) -> None:
+        orig = getattr(cls, method)
+
+        def patched(self, *a, **kw):
+            probe_ = _ACTIVE
+            if probe_ is not None:
+                probe_.begin_batch()
+            try:
+                return orig(self, *a, **kw)
+            finally:
+                if probe_ is not None:
+                    probe_.end_batch()
+
+        patched.__name__ = method
+        setattr(cls, method, patched)
+
+    wrap_setter(SegmentItem, "set_source", "panel", "src")
+    wrap_setter(SegmentItem, "set_target", "panel", "dst")
+    wrap_setter(SubtitleRow, "set_source", "overlay", "src")
+    wrap_setter(SubtitleRow, "set_target", "overlay", "dst")
+    # `_reflow` 在**容器**上（一次刷写 = 一次可见更新），不在行控件上
+    wrap_batch(ControlPanel, "_reflow")
+    wrap_batch(Overlay, "_reflow")
+    _HOOKED = True
+
+
+def uninstall_update_hooks() -> None:
+    global _ACTIVE
+    _ACTIVE = None
+
+
+def _view_text(app, view: str, seg: int, ch: str) -> str:
+    """某个视图里，这一段的某个通道**当前应有的全文**。
+
+    必须读 `_src_raw` / `_dst_raw` 而不是标签：
+    主面板与字幕条的 partial 走 50ms 脏标记批处理，投递那一刻标签还没更新。
+    拿标签比对会得出"没变化"，于是永远不登记（旧版 src 一直 0 样本就是这个）。
+    """
+    owner = app.panel if view == "panel" else app.overlay
+    raw = owner._src_raw if ch == "src" else owner._dst_raw
+    item = raw.get(seg)
+    return item[0] if item else ""
+
+
+def _overlay_shows(app, seg: int) -> bool:
+    return any(
+        id(row) in app.overlay._visible_ids for row in app.overlay._blocks.get(seg, [])
+    )
 
 
 def replay_realtime(app, script: list[dict], at: float, dur: float,
@@ -955,6 +1104,7 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
 
     probe = PaintProbe({"panel": panel, "overlay": overlay})
     install_update_hooks(probe)
+    probe.base = time.perf_counter()
     app.app.installEventFilter(probe)
     loop = QEventLoop()
     queue = [e for e in script if at <= e["t"] < at + dur]
@@ -977,12 +1127,24 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
         ch = "src" if e["kind"] in ("partial", "final") else "dst"
         seg = int(e["seg_id"]) + seg_offset
         before = {v: _view_text(app, v, seg, ch) for v in ("panel", "overlay")}
+        # **事件时刻必须先落账，再 apply_event**：译文走立即重排，`apply_event` 里就会
+        # 调 `set_target`；反过来做的话，钩子先跑、拿不到事件时刻，只能记成"无来源更新"，
+        # 事件时刻还会残留下来污染下一次（上一版 −2616ms 就是这么来的）。
+        for view in ("panel", "overlay"):
+            probe.note_event(view, seg, ch, now)
+        seq0 = probe._seq
         panel.apply_event(ev)
         overlay.apply_event(ev)
-        # 只登记"模型里确实变了"的那一路；真正的配对照样要等控件被写（note_update）。
+        # partial 走 50ms 批处理，这一刻没写是正常的；其它事件是立即重排，
+        # 一块都没写就说明"这次事件没有可见变化"，残留的事件时刻必须清掉，
+        # 否则会被下一次更新拿去当起点，把延迟算大。
+        probe.settle_after(seq0, immediate=e["kind"] != "partial")
+        # 模型里没变 / 字幕条根本不显示这一段 → 撤销登记，别让它变成"无来源"
         for view in ("panel", "overlay"):
-            if _view_text(app, view, seg, ch) != before[view]:
-                probe.note_event(view, seg, ch, now)
+            if _view_text(app, view, seg, ch) == before[view]:
+                probe.drop_event(view, seg, ch, "model_unchanged")
+            elif view == "overlay" and not _overlay_shows(app, seg):
+                probe.drop_event(view, seg, ch, "not_in_overlay")
         dispatched.append({
             "t_ms": round((now - start) * 1000, 2),
             "kind": e["kind"], "seg": seg, "chars": len(e.get("text", "")),
@@ -1046,6 +1208,7 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
     if grabber:
         grabber.stop()
     app.app.removeEventFilter(probe)
+    uninstall_update_hooks()
 
     # ---- 配对：每个被登记过的 (视图,段,通道) 找它投递之后的第一次绘制 ----
     account = summarize_dispatch(
@@ -1068,10 +1231,14 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
         "ignored_paints": probe.ignored,
         "stale_paints": account["stale_count"],
         "stale_detail": account["stale"][:6],
+        "skipped": account["skipped"],
+        "skipped_count": account["skipped_count"],
+        "unconsumed_events": account["unconsumed_events"],
         "negative": account["negative"],
         "counts": account["counts"],
-        "paint_latency": account["latency"],
-        "seg_latency": account["seg_latency"],
+        "dispatch_latency": account["dispatch_latency"],
+        "row_first": account["row_first"],
+        "row_first_unpaired": account["row_first_unpaired"],
         "unclosed": account["unclosed"],
         "dispatch_table": account["dispatch_table"],
         "frames": len(frames_meta),
@@ -1316,24 +1483,29 @@ def main() -> int:
                              None if args.no_frames else frames, scroll_at=scroll_at)
         results[f"{f.stem}::realtime"] = rt
         print(f"\n=== 实时回放 {f.stem}  {args.realtime_at}s 起 {args.realtime_dur}s")
+        print("  行首次可见文字绘制（事件 → 该行第一次由事件来源画出来）")
         for view, vname in (("panel", "主面板"), ("overlay", "字幕条")):
             for ch, cname in (("src", "原文"), ("dst", "译文")):
-                lat = rt["paint_latency"][view][ch]
-                print(f"  {vname}·{cname} 段级 p50 {lat.get('p50_ms', '-')}ms"
-                      f"  p90 {lat.get('p90_ms', '-')}  max {lat.get('max_ms', '-')}  (n={lat['n']})")
+                lat = rt["row_first"][view][ch]
+                print(f"    {vname}·{cname}  n={lat['n']}  p50 {lat.get('p50_ms', '-')}ms"
+                      f"  max {lat.get('max_ms', '-')}")
+        if rt["row_first_unpaired"]:
+            print(f"    未配对行 {len(rt['row_first_unpaired'])}："
+                  f"{rt['row_first_unpaired'][:3]}")
+        print("  逐次更新（事件来源，仅供诊断）")
         for view, vname in (("panel", "主面板"), ("overlay", "字幕条")):
             for ch, cname in (("src", "原文"), ("dst", "译文")):
-                lat = rt["paint_latency"][view][ch]
+                lat = rt["dispatch_latency"][view][ch]
                 if lat["n"]:
-                    print(f"    （逐块口径 {vname}·{cname} p50 {lat['p50_ms']}ms"
-                          f" p90 {lat['p90_ms']} n={lat['n']}）")
+                    print(f"    {vname}·{cname}  n={lat['n']}  p50 {lat['p50_ms']}ms"
+                          f"  max {lat['max_ms']}")
         c = rt["counts"]
-        print(f"  账目：登记 {c['registered']}  画出 {c['painted']}  被取代 {c['superseded']}"
-              f"  未闭合 {c['open']}  陈旧绘制 {rt['stale_paints']}  负值 {len(rt['negative'])}")
+        print(f"  账目：登记 {c['registered']}（事件来源 {c['event_origin']} / 无来源 {c['update_origin']}）"
+              f"  画出 {c['painted']}  被取代 {c['superseded']}  未闭合 {c['open']}")
+        print(f"  其它：陈旧绘制 {rt['stale_paints']}  跳过 {rt['skipped_count']}"
+              f"  事件未消费 {len(rt['unconsumed_events'])}  负值 {len(rt['negative'])}")
         print(f"  截图：{'关' if args.no_frames else '开'}  帧 {rt['frames']}"
               f"  绘制 {rt['paints']}  忽略 {rt['ignored_paints']}")
-        if rt["stale_detail"]:
-            print(f"  陈旧样例：{rt['stale_detail'][:2]}")
         if rt["negative"]:
             print(f"  ⚠ 负值：{rt['negative'][:3]}")
         sheet = None if args.no_frames else contact_sheet(
