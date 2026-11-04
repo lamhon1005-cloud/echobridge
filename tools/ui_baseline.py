@@ -324,6 +324,48 @@ def _quant(snapshots: list[dict], events: list[dict], ch: str, kinds: tuple) -> 
     }
 
 
+def scroll_hold(snapshots: list[dict], ops: list[tuple[float, str]]) -> dict:
+    """用户上翻之后，同一块文字在屏幕上还稳不稳。
+
+    取"上翻后第一拍里最靠上的可见块"当锚点，逐拍找同一 `(seg, idx)`，
+    统计它 `y_view` 的最大漂移。理想值 0（锚住），有值就是"读着读着自己跑了"。
+    回到底部之后不计——那时跟随新内容是对的。
+    """
+    tops = [t for t, how in ops if how in ("top", "mid")]
+    bottoms = [t for t, how in ops if how == "bottom"]
+    if not tops:
+        return {"n": 0}
+    t0 = tops[0]
+    t1 = bottoms[0] if bottoms else 10 ** 9
+    panel = [s for s in snapshots if s["view"] == "panel" and t0 <= s["t"] < t1]
+    if not panel:
+        return {"n": 0}
+    by_tick: dict[float, list[dict]] = {}
+    for s in panel:
+        by_tick.setdefault(s["t"], []).append(s)
+    first_tick = min(by_tick)
+    visible = [s for s in by_tick[first_tick] if s["vis"] > VISIBLE_EPS]
+    if not visible:
+        return {"n": 0}
+    # 取**视口中线**附近那块：最顶上那块在 scroll=0 时天然不动，选它等于没测
+    mid = max(s["y_view"] + s["h"] / 2 for s in visible) / 2
+    anchor = min(visible, key=lambda s: abs(s["y_view"] + s["h"] / 2 - mid))
+    key = (anchor["seg"], anchor["idx"])
+    drift = []
+    for t in sorted(by_tick):
+        for s in by_tick[t]:
+            if (s["seg"], s["idx"]) == key:
+                drift.append(abs(s["y_view"] - anchor["y_view"]))
+                break
+    return {
+        "n": len(drift),
+        "anchor": {"seg": key[0], "idx": key[1]},
+        "max_drift_px": max(drift) if drift else 0,
+        "avg_drift_px": round(sum(drift) / len(drift), 1) if drift else 0.0,
+        "drifted_ticks": sum(1 for d in drift if d),
+    }
+
+
 def _by_tick(snapshots: list[dict], ticks: list[float]) -> list[list[dict]]:
     buckets: dict[float, list[dict]] = {t: [] for t in ticks}
     for s in snapshots:
@@ -374,7 +416,7 @@ def _resize_plan(app):
 
 
 def apply_script(app, script: list[dict], seg_offset: int = 0, shots: Path | None = None,
-                 scroll_probe: float | None = None):
+                 scroll_ops: list[tuple[float, str]] | None = None):
     """结构回放：按拍投递 + 立即刷新 + 读几何。返回 (逐拍快照, 拍时间, 事件)。"""
     from echobridge.events import Event
 
@@ -408,10 +450,17 @@ def apply_script(app, script: list[dict], seg_offset: int = 0, shots: Path | Non
                 op = name
                 touched = True
 
-        # 模拟用户上翻：之后来的字不许把视口拉回去
-        if scroll_probe is not None and abs(t - scroll_probe) < TICK / 2:
-            panel.scroll.verticalScrollBar().setValue(0)
-            touched = True
+        # 模拟用户翻页：上翻之后不许被拉回；回到底部后恢复跟随
+        for at, how in (scroll_ops or []):
+            if abs(t - at) < TICK / 2:
+                bar = panel.scroll.verticalScrollBar()
+                if how == "top":
+                    bar.setValue(0)
+                elif how == "mid":
+                    bar.setValue(int(bar.maximum() * 0.4))
+                else:
+                    bar.setValue(bar.maximum())
+                touched = True
 
         if touched:
             _flush(app)
@@ -564,50 +613,181 @@ def _hits_buttons(overlay, g) -> bool:
 
 
 # --------------------------------------------------------------------- 实时回放
-class PaintProbe(QObject):
-    """记录「某段某通道第一次被绘制」的墙钟时刻。
+def pair_latencies(pairs: list[tuple], open_left: dict) -> tuple[dict, list, list]:
+    """把「一次投递」与「它之后的一次绘制」配对。
 
-    绘制事件只是**代理**：它比光子早，比布局晚。报告里必须写成代理量。
+    `pairs` 是已经闭合的 `(视图, 段, 通道, 投递时刻, 绘制时刻)`；
+    `open_left` 是等不到绘制的登记（合并重绘/被裁掉/没变化都可能）。
+
+    返回 `(每视图每通道的毫秒列表, 配对失败, 负值)`。
+    **负值单独返回、不截零、不并入正常值**——它意味着配对逻辑又错了，
+    要当缺陷查，而不是"接近 0 的好成绩"。
+    """
+    out: dict[str, dict[str, list[float]]] = {v: {"src": [], "dst": []} for v in ("panel", "overlay")}
+    negatives: list[dict] = []
+    for view, seg, ch, at_ts, paint_ts in pairs:
+        ms = round((paint_ts - at_ts) * 1000, 2)
+        if ms < 0:
+            negatives.append({"view": view, "seg": seg, "ch": ch, "ms": ms})
+            continue
+        out.setdefault(view, {"src": [], "dst": []}).setdefault(ch, []).append(ms)
+    # 等不到绘制的两种情况要分开：被裁掉（正常）vs 该画没画（缺陷）
+    failures = []
+    for (v, sg, c), why in open_left.items():
+        failures.append({"view": v, "seg": sg, "ch": c, "reason": why or "no_paint"})
+    return out, failures, negatives
+
+
+def _stat(xs: list[float]) -> dict:
+    if not xs:
+        return {"n": 0}
+    xs = sorted(xs)
+    return {"n": len(xs), "p50_ms": xs[len(xs) // 2],
+            "p90_ms": xs[min(len(xs) - 1, int(len(xs) * 0.9))],
+            "max_ms": xs[-1], "values": xs}
+
+
+class PaintProbe(QObject):
+    """配对「某次投递 → 对应视图那一路的第一次自然绘制」。
+
+    旧版按 `(seg, channel)` 记"第一次绘制"，**没有区分视图**，也不管这次绘制是
+    预热内容、空标签还是截图触发的——于是把别的绘制记到被测事件头上，甚至算出负延迟。
+
+    现在的规则：
+    * 投递**之前**先登记 `expect(视图, 段, 通道, 投递时刻)`，只有登记过的才可能被记；
+    * 绘制时必须能在祖先里认出视图（主面板 / 字幕条），且标签文本**非空**；
+    * 截图/渲染期间 `suspend()`，这段时间的绘制一律不计（`render()` 也会触发 Paint）；
+    * 时间全部用 `time.perf_counter()` 绝对值，投递与绘制同一个零点。
+
+    绘制事件只是**代理**：比光子早、比布局晚。报告里写成代理量。
     """
 
     def __init__(self) -> None:
         super().__init__()
-        self.t0 = time.perf_counter()
-        self.first: dict[tuple[int, str], float] = {}
+        #: 已登记但还没等到绘制的投递：`(视图,段,通道) -> 投递时刻`
+        self.open: dict[tuple[str, int, str], float] = {}
+        #: 已经闭合的配对：`(视图,段,通道,投递时刻,绘制时刻)`
+        self.pairs: list[tuple] = []
         self.paints = 0
+        self.ignored = 0
+        self._suspend = 0
+
+    # ---- 计时控制 -------------------------------------------------
+    def expect(self, view: str, seg: int, ch: str, at: float) -> None:
+        """登记"这次投递应该会画一次"。
+
+        同一个 `(视图,段,通道)` 连续投递两次时，**前一次必须已经被闭合**，
+        否则说明上一次压根没画——直接把旧登记挤掉会让配对错位。
+        """
+        self.open[(view, int(seg), ch)] = at
+
+    def suspend(self) -> None:
+        self._suspend += 1
+
+    def resume(self) -> None:
+        self._suspend = max(0, self._suspend - 1)
+
+    # ---- 识别绘制属于谁 -------------------------------------------
+    @staticmethod
+    def _identify(obj) -> tuple[str, int, str] | None:
+        name = getattr(obj, "objectName", lambda: "")().lower()
+        # 标签的 objectName 会随状态改：字幕条把草稿译文标成 `dstDraft`、原文标成 `srcDraft`。
+        # 只认精确的 "dst"/"src" 会让草稿译文永远配不上（旧版 overlay 一直 0 样本就是这个）。
+        if "src" in name:
+            ch = "src"
+        elif "dst" in name:
+            ch = "dst"
+        else:
+            return None
+        if not getattr(obj, "isVisible", lambda: True)():
+            return None
+        text = getattr(obj, "text", lambda: "")()
+        if not text or not text.strip():
+            return None                      # 空标签的绘制不算"内容上屏"
+        parent = obj.parent()
+        for _ in range(5):
+            if parent is None:
+                return None
+            cls = parent.__class__.__name__
+            seg = getattr(parent, "seg_id", None)
+            if seg is not None and cls in ("SegmentItem", "SubtitleRow"):
+                view = "panel" if cls == "SegmentItem" else "overlay"
+                return view, int(seg), ch
+            parent = parent.parent()
+        return None
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
-        if ev.type() != QEvent.Type.Paint:
+        if self._suspend or ev.type() != QEvent.Type.Paint:
             return False
-        name = getattr(obj, "objectName", lambda: "")()
-        ch = "src" if name in ("src", "itemSrc") else ("dst" if name in ("dst", "itemDst") else "")
-        if not ch:
+        who = self._identify(obj)
+        if who is None:
+            self.ignored += 1
             return False
-        seg = None
-        parent = obj.parent()
-        for _ in range(4):
-            if parent is None:
-                break
-            seg = getattr(parent, "seg_id", None)
-            if seg is not None:
-                break
-            parent = parent.parent()
-        if seg is None:
+        at = self.open.get(who)
+        if at is not None:
+            at = self.open.pop(who)
+        if at is None:
+            self.ignored += 1
             return False
         self.paints += 1
-        self.first.setdefault((int(seg), ch), time.perf_counter() - self.t0)
+        self.pairs.append((who[0], who[1], who[2], at, time.perf_counter()))
         return False
+
+
+def _panel_viewport_pixmap(app) -> QPixmap:
+    """主面板**真实视口**的画面：先逐块合成内容，再按滚动位置裁出视口那一段。
+
+    直接 `viewport.render()` 会把滚动区子控件重复绘制（同 `grab()` 的老问题）。
+    """
+    items = [i for i in app.panel._flat if i.isVisible()]
+    widget = app.panel.scroll.widget()
+    height = max(1, max((i.geometry().bottom() for i in items), default=0) + 1)
+    content = QPixmap(widget.width(), min(height, 4000))
+    content.fill(QColor("#ffffff"))
+    painter = QPainter(content)
+    for item in items:
+        g = item.geometry()
+        if g.y() >= content.height():
+            break
+        item.render(painter, QPoint(0, g.y()))
+    painter.end()
+    viewport = app.panel.scroll.viewport()
+    top = app.panel.scroll.verticalScrollBar().value()
+    return content.copy(0, top, viewport.width(), max(1, viewport.height()))
+
+
+def _view_text(app, view: str, seg: int, ch: str) -> str:
+    """某个视图里，这一段的某个通道**当前应有的全文**。
+
+    必须读 `_src_raw` / `_dst_raw` 而不是标签：
+    主面板与字幕条的 partial 走 50ms 脏标记批处理，投递那一刻标签还没更新。
+    拿标签比对会得出"没变化"，于是永远不登记（旧版 src 一直 0 样本就是这个）。
+    """
+    owner = app.panel if view == "panel" else app.overlay
+    raw = owner._src_raw if ch == "src" else owner._dst_raw
+    item = raw.get(seg)
+    return item[0] if item else ""
+
+
+def _overlay_shows(app, seg: int) -> bool:
+    return any(
+        id(row) in app.overlay._visible_ids for row in app.overlay._blocks.get(seg, [])
+    )
 
 
 def replay_realtime(app, script: list[dict], at: float, dur: float,
                     frames: Path | None = None, fps: int = 10,
-                    seg_offset: int = 0) -> dict:
-    """按记录时刻用**真定时器**投递，不碰内部刷新函数。"""
+                    seg_offset: int = 0, scroll_at: list[tuple[float, str]] | None = None) -> dict:
+    """按记录时刻用**真定时器**投递，不碰内部刷新函数。
+
+    `frames` 目录里除了帧图，还会写 `frames.json`：逐帧实际时刻 + 每次投递的时刻，
+    这样 73 帧不是"按 10fps 假装还原"，而是有真实时间戳可核。
+    """
     from PySide6.QtCore import QEventLoop
     from echobridge.events import Event
 
     panel, overlay = app.panel, app.overlay
-    for e in script:                     # 预热到窗口起点
+    for e in script:                     # 预热到窗口起点（这些绘制不该被计时）
         if e["t"] >= at:
             break
         ev = Event(kind=e["kind"], seg_id=int(e["seg_id"]) + seg_offset,
@@ -621,7 +801,9 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
     loop = QEventLoop()
     queue = [e for e in script if at <= e["t"] < at + dur]
     start = time.perf_counter()
-    sent: list[tuple[float, dict]] = []
+    dispatched: list[dict] = []
+    frames_meta: list[dict] = []
+    scroll_log: list[dict] = []
     if frames:
         frames.mkdir(parents=True, exist_ok=True)
         for old in frames.glob("frame_*.png"):
@@ -630,15 +812,34 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
     ticker = QTimer()
     ticker.setInterval(5)
 
+    def _dispatch(e: dict) -> None:
+        ev = Event(kind=e["kind"], seg_id=int(e["seg_id"]) + seg_offset,
+                   text=e.get("text", ""), meta=dict(e.get("meta") or {}))
+        now = time.perf_counter()
+        ch = "src" if e["kind"] in ("partial", "final") else "dst"
+        seg = int(e["seg_id"]) + seg_offset
+        before = {v: _view_text(app, v, seg, ch) for v in ("panel", "overlay")}
+        panel.apply_event(ev)
+        overlay.apply_event(ev)
+        # **只给"确实改了字"的那一路登记**：没变化的投递本来就不该产生绘制，
+        # 登记了只会变成 false negative（旧版 8/10 配对失败就是这么来的）。
+        # 登记用投递时刻 `now`，而绘制是异步的（setText 只安排 update），
+        # 所以这里晚一步登记不影响精度。
+        for view in ("panel", "overlay"):
+            if _view_text(app, view, seg, ch) == before[view]:
+                continue
+            if view == "overlay" and not _overlay_shows(app, seg):
+                continue          # 字幕条只显示最近 N 块，没显示就不会画
+            probe.expect(view, seg, ch, now)
+        dispatched.append({
+            "t_ms": round((now - start) * 1000, 2),
+            "kind": e["kind"], "seg": seg, "chars": len(e.get("text", "")),
+        })
+
     def _on_tick() -> None:
         now = time.perf_counter() - start
         while queue and queue[0]["t"] - at <= now:
-            e = queue.pop(0)
-            ev = Event(kind=e["kind"], seg_id=int(e["seg_id"]) + seg_offset,
-                       text=e.get("text", ""), meta=dict(e.get("meta") or {}))
-            panel.apply_event(ev)
-            overlay.apply_event(ev)
-            sent.append((time.perf_counter(), e))
+            _dispatch(queue.pop(0))
         if not queue and now > dur:
             loop.quit()
 
@@ -652,14 +853,31 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
         counter = {"i": 0}
 
         def _frame() -> None:
-            pm = QPixmap(overlay.size())
-            pm.fill(Qt.GlobalColor.transparent)
-            overlay.render(pm)
-            pm.save(str(frames / f"frame_{counter['i']:04d}.png"))
+            probe.suspend()                       # 截图触发的绘制不能计入延迟
+            try:
+                pm = QPixmap(overlay.size())
+                pm.fill(Qt.GlobalColor.transparent)
+                overlay.render(pm)
+                pm.save(str(frames / f"frame_{counter['i']:04d}_overlay.png"))
+                _panel_viewport_pixmap(app).save(
+                    str(frames / f"frame_{counter['i']:04d}_panel.png"))
+            finally:
+                probe.resume()
+            frames_meta.append({"i": counter["i"],
+                                "t_ms": round((time.perf_counter() - start) * 1000, 2),
+                                "scroll": panel.scroll.verticalScrollBar().value()})
             counter["i"] += 1
 
         grabber.timeout.connect(_frame)
         grabber.start()
+
+    for when, how in (scroll_at or []):
+        def _do(how=how):
+            bar = panel.scroll.verticalScrollBar()
+            bar.setValue(0 if how == "top" else bar.maximum())
+            scroll_log.append({"t_ms": round((time.perf_counter() - start) * 1000, 2),
+                               "action": how, "value": bar.value()})
+        QTimer.singleShot(int(when * 1000), _do)
 
     QTimer.singleShot(int(dur * 1000) + 200, loop.quit)
     loop.exec()
@@ -668,32 +886,34 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
         grabber.stop()
     app.app.removeEventFilter(probe)
 
-    lat: dict[str, list[float]] = {"src": [], "dst": []}
-    seen: set[tuple[int, str]] = set()
-    for ts, e in sent:
-        ch = "src" if e["kind"] in ("partial", "final") else "dst"
-        key = (int(e["seg_id"]) + seg_offset, ch)
-        if key in seen:
-            continue
-        seen.add(key)
-        first = probe.first.get(key)
-        if first is None:
-            continue
-        lat[ch].append(round((first - (ts - start)) * 1000, 1))
+    # ---- 配对：每个被登记过的 (视图,段,通道) 找它投递之后的第一次绘制 ----
+    left = {}
+    for key in list(probe.open):
+        view, seg, _ch = key
+        still = _overlay_shows(app, seg) if view == "overlay" else True
+        left[key] = "hidden_before_paint" if not still else "no_paint"
+    out, failures, negatives = pair_latencies(probe.pairs, left)
 
-    def _stat(xs: list[float]) -> dict:
-        if not xs:
-            return {"n": 0}
-        xs = sorted(xs)
-        return {"n": len(xs), "p50_ms": xs[len(xs) // 2],
-                "max_ms": xs[-1], "values": xs}
+    if frames:
+        (frames / "frames.json").write_text(
+            json.dumps({"fps": fps, "window": {"from_s": at, "dur_s": dur},
+                        "frames": frames_meta, "dispatched": dispatched,
+                        "scroll_ops": scroll_log},
+                       ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
 
     return {
         "window": {"from_s": at, "dur_s": dur, "fps": fps},
-        "sent_events": len(sent),
+        "dispatched_events": len(dispatched),
         "paints": probe.paints,
-        "paint_latency": {"src": _stat(lat["src"]), "dst": _stat(lat["dst"])},
-        "frames": len(list(frames.glob("frame_*.png"))) if frames else 0,
+        "ignored_paints": probe.ignored,
+        "paint_latency": {v: {ch: _stat(xs) for ch, xs in chs.items()} for v, chs in out.items()},
+        "pairing_failures": len(failures),
+        "pairing_failure_detail": failures[:8],
+        "negative_latency": len(negatives),
+        "negative_detail": negatives[:8],
+        "frames": len(frames_meta),
     }
 
 
@@ -813,21 +1033,26 @@ def freeze(path: Path, env: dict, ops: list[list]) -> dict:
 
 
 def run_one(app, fixture: Path, shots: Path | None = None,
-            scroll_probe: float | None = None) -> dict:
+            scroll_ops: list[tuple[float, str]] | None = None) -> dict:
     reset(app)
     script = load_script(fixture)
-    snaps, ticks, events = apply_script(app, script, shots=shots, scroll_probe=scroll_probe)
+    snaps, ticks, events = apply_script(app, script, shots=shots, scroll_ops=scroll_ops)
     m = summarize(snaps, ticks, events)
     m["freeze"] = freeze(fixture, app.env, [[n, at] for n, at, _ in _resize_plan(app)])
     m["events"] = len(script)
-    if scroll_probe is not None:
-        m["scroll_probe"] = _scroll_probe(snaps, scroll_probe)
+    if scroll_ops:
+        m["scroll_hold"] = scroll_hold(snaps, scroll_ops)
+        bottoms = [t for t, how in scroll_ops if how == "bottom"]
+        m["scroll_probe"] = _scroll_probe(
+            snaps, scroll_ops[0][0], bottoms[0] if bottoms else None
+        )
     return m
 
 
-def _scroll_probe(snapshots: list[dict], at: float) -> dict:
-    """上翻之后，自动贴底有没有把视口抢回去。"""
-    after = [s for s in snapshots if s["view"] == "panel" and s["t"] > at]
+def _scroll_probe(snapshots: list[dict], at: float, until: float | None = None) -> dict:
+    """上翻之后、回到底部之前，自动贴底有没有把视口抢回去。"""
+    end = until if until is not None else 10 ** 9
+    after = [s for s in snapshots if s["view"] == "panel" and at < s["t"] < end]
     if not after:
         return {"n": 0}
     values = sorted({s["scroll"] for s in after})
@@ -847,11 +1072,22 @@ def main() -> int:
     ap.add_argument("--label", default="baseline")
     ap.add_argument("--shots", action="store_true")
     ap.add_argument("--scroll-probe", type=float, default=None,
-                    help="在这一秒模拟用户上翻，之后检查视口是否被抢回底部")
+                    help="在这一秒模拟用户上翻（等价于 --scroll-ops <t>:top）")
+    ap.add_argument("--scroll-ops", default="",
+                    help="翻页脚本，形如 60:top,90:bottom（秒）")
     ap.add_argument("--realtime-stem", default="")
     ap.add_argument("--realtime-at", type=float, default=10.0)
     ap.add_argument("--realtime-dur", type=float, default=8.0)
+    ap.add_argument("--realtime-scroll", default="",
+                    help="实时回放中模拟翻页，形如 top@2,bottom@6（秒）")
     args = ap.parse_args()
+
+    scroll_ops = []
+    for part in filter(None, args.scroll_ops.split(",")):
+        when, _, how = part.partition(":")
+        scroll_ops.append((float(when), how.strip()))
+    if args.scroll_probe is not None:
+        scroll_ops.append((args.scroll_probe, "mid"))
 
     fixtures = sorted(Path(args.fixtures).glob("*.jsonl"))
     if not fixtures:
@@ -867,7 +1103,7 @@ def main() -> int:
         if args.shots:
             shots = ROOT / "docs/quality/ui_baseline/shots" / f"{args.label}_{f.stem}"
             shots.mkdir(parents=True, exist_ok=True)
-        m = run_one(app, f, shots, args.scroll_probe)
+        m = run_one(app, f, shots, scroll_ops)
         results[f.stem] = m
         print(f"\n=== {f.stem}  {m['duration_s']}s / {m['ticks']} 拍 / {m['events']} 事件")
         for view in VIEWS:
@@ -897,6 +1133,10 @@ def main() -> int:
         if "scroll_probe" in m:
             sp = m["scroll_probe"]
             print(f"  上翻探针：视口取值 {sp['after_values']}  被抢回底部 {sp['pulled_back']}")
+        if "scroll_hold" in m:
+            sh = m["scroll_hold"]
+            print(f"  阅读位置保持：锚点 {sh.get('anchor')}  最大漂移 {sh.get('max_drift_px', '-')}px"
+                  f"  平均 {sh.get('avg_drift_px', '-')}px  有漂移的拍 {sh.get('drifted_ticks', '-')}/{sh.get('n', '-')}")
 
     if args.realtime_stem:
         f = next((x for x in fixtures if x.stem == args.realtime_stem), None)
@@ -905,14 +1145,25 @@ def main() -> int:
             return 2
         reset(app)
         frames = ROOT / "docs/quality/ui_baseline/shots" / f"{args.label}_{f.stem}_frames"
-        rt = replay_realtime(app, load_script(f), args.realtime_at, args.realtime_dur, frames)
+        scroll_at = []
+        for part in filter(None, args.realtime_scroll.split(",")):
+            how, _, when = part.partition("@")
+            scroll_at.append((float(when or 0), how.strip()))
+        rt = replay_realtime(app, load_script(f), args.realtime_at, args.realtime_dur,
+                             frames, scroll_at=scroll_at)
         results[f"{f.stem}::realtime"] = rt
         print(f"\n=== 实时回放 {f.stem}  {args.realtime_at}s 起 {args.realtime_dur}s")
-        for ch, name in (("src", "原文"), ("dst", "译文")):
-            lat = rt["paint_latency"][ch]
-            print(f"  {name} 事件→首次绘制 p50 {lat.get('p50_ms', '-')}ms"
-                  f"  max {lat.get('max_ms', '-')}ms  (n={lat['n']})")
-        print(f"  绘制次数 {rt['paints']}  帧 {rt['frames']}")
+        for view, vname in (("panel", "主面板"), ("overlay", "字幕条")):
+            for ch, cname in (("src", "原文"), ("dst", "译文")):
+                lat = rt["paint_latency"][view][ch]
+                print(f"  {vname}·{cname} 投递→首次绘制 p50 {lat.get('p50_ms', '-')}ms"
+                      f"  p90 {lat.get('p90_ms', '-')}  max {lat.get('max_ms', '-')}  (n={lat['n']})")
+        print(f"  配对失败 {rt['pairing_failures']}  负值 {rt['negative_latency']}"
+              f"  绘制 {rt['paints']}  忽略 {rt['ignored_paints']}  帧 {rt['frames']}")
+        if rt["pairing_failure_detail"]:
+            print(f"  失败样例：{rt['pairing_failure_detail'][:3]}")
+        if rt["negative_detail"]:
+            print(f"  ⚠ 负值：{rt['negative_detail'][:3]}")
         sheet = contact_sheet(frames, frames.parent / f"{frames.name}_sheet.png")
         if sheet:
             print(f"  拼图 {sheet}")

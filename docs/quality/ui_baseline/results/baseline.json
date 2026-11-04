@@ -416,37 +416,5 @@
    }
   },
   "events": 384
- },
- "zh_aliyun_baidu::realtime": {
-  "window": {
-   "from_s": 12.0,
-   "dur_s": 8.0,
-   "fps": 10
-  },
-  "sent_events": 29,
-  "paints": 136,
-  "paint_latency": {
-   "src": {
-    "n": 5,
-    "p50_ms": 26.4,
-    "max_ms": 102.8,
-    "values": [
-     -36.7,
-     24.6,
-     26.4,
-     28.7,
-     102.8
-    ]
-   },
-   "dst": {
-    "n": 1,
-    "p50_ms": 22.3,
-    "max_ms": 22.3,
-    "values": [
-     22.3
-    ]
-   }
-  },
-  "frames": 73
  }
 }

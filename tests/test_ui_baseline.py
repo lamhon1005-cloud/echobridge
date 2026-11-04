@@ -289,3 +289,132 @@ def test_summary_is_json_serialisable():
 
     snaps = [_snap(0.0, "panel", 1, 0, "一句。", "One line.")]
     json.dumps(ub.summarize(snaps, [0.0], []), ensure_ascii=False)
+
+# ------------------------------------------------------------ 绘制配对（探针）
+class _Node:
+    """最小的控件替身：只有探针真正用到的几个方法。"""
+
+    def __init__(self, name: str = "", text: str = "", visible: bool = True) -> None:
+        self._name = name
+        self._text = text
+        self._visible = visible
+        self._parent = None
+
+    def objectName(self) -> str:  # noqa: N802
+        return self._name
+
+    def text(self) -> str:
+        return self._text
+
+    def isVisible(self) -> bool:  # noqa: N802
+        return self._visible
+
+    def parent(self):
+        return self._parent
+
+    def setParent(self, p) -> None:  # noqa: N802
+        self._parent = p
+
+
+class SegmentItem(_Node):
+    def __init__(self, seg: int) -> None:
+        super().__init__()
+        self.seg_id = seg
+
+
+class SubtitleRow(_Node):
+    def __init__(self, seg: int) -> None:
+        super().__init__()
+        self.seg_id = seg
+
+
+class _Paint:
+    from PySide6.QtCore import QEvent as _E
+
+    def type(self):
+        return self._E.Type.Paint
+
+
+def _label(owner, name: str, text: str = "文字") -> _Node:
+    lab = _Node(name, text)
+    lab.setParent(owner)
+    return lab
+
+
+def test_paint_before_expect_is_ignored():
+    """预热内容的绘制不该被记到后来某次投递头上。"""
+    probe = ub.PaintProbe()
+    row = SegmentItem(1)
+    lab = _label(row, "itemSrc")
+    probe.eventFilter(lab, _Paint())          # 还没登记
+    assert probe.pairs == []
+    assert probe.ignored >= 1
+    probe.expect("panel", 1, "src", 100.0)
+    probe.eventFilter(lab, _Paint())
+    assert len(probe.pairs) == 1
+    assert probe.pairs[0][0] == "panel" and probe.pairs[0][2] == "src"
+
+
+def test_empty_label_paint_is_ignored():
+    """空标签的绘制不算"内容上屏"（字幕条没译文时会先摆一个空标签）。"""
+    probe = ub.PaintProbe()
+    row = SubtitleRow(2)
+    lab = _label(row, "dst", text="   ")
+    probe.expect("overlay", 2, "dst", 100.0)
+    probe.eventFilter(lab, _Paint())
+    assert probe.pairs == []
+
+
+def test_two_views_pair_separately():
+    """同一段在两个视图各画一次，要分别配对，不能互相顶掉。"""
+    probe = ub.PaintProbe()
+    p_row, o_row = SegmentItem(3), SubtitleRow(3)
+    p_lab, o_lab = _label(p_row, "itemDst"), _label(o_row, "dstDraft")
+    probe.expect("panel", 3, "dst", 100.0)
+    probe.expect("overlay", 3, "dst", 100.0)
+    probe.eventFilter(o_lab, _Paint())        # 字幕条先画
+    probe.eventFilter(p_lab, _Paint())        # 主面板后画
+    views = sorted(p[0] for p in probe.pairs)
+    assert views == ["overlay", "panel"]
+    assert all(p[2] == "dst" for p in probe.pairs)
+
+
+def test_draft_label_name_still_matches_channel():
+    """字幕条把草稿译文标成 `dstDraft`——只认精确 "dst" 会让它永远配不上。"""
+    probe = ub.PaintProbe()
+    row = SubtitleRow(4)
+    lab = _label(row, "dstDraft")
+    probe.expect("overlay", 4, "dst", 100.0)
+    probe.eventFilter(lab, _Paint())
+    assert len(probe.pairs) == 1
+
+
+def test_suspended_paint_is_ignored():
+    """截图（render）会触发绘制，那段不能算进延迟。"""
+    probe = ub.PaintProbe()
+    row = SegmentItem(5)
+    lab = _label(row, "itemSrc")
+    probe.expect("panel", 5, "src", 100.0)
+    probe.suspend()
+    probe.eventFilter(lab, _Paint())
+    assert probe.pairs == []
+    probe.resume()
+    probe.eventFilter(lab, _Paint())
+    assert len(probe.pairs) == 1
+
+
+def test_negative_latency_is_reported_not_clamped():
+    """绘制早于投递 → 配对失败，单独返回，不截零、不混进正常值。"""
+    pairs = [("panel", 1, "src", 200.0, 199.9)]     # 早 100µs
+    out, fails, negs = ub.pair_latencies(pairs, {})
+    assert out["panel"]["src"] == []
+    assert len(negs) == 1 and negs[0]["ms"] < 0
+    assert fails == []
+
+
+def test_pending_without_paint_is_a_failure_with_reason():
+    pairs = [("panel", 1, "src", 100.000, 100.012)]     # 12ms
+    out, fails, negs = ub.pair_latencies(pairs, {("overlay", 1, "dst"): "hidden_before_paint"})
+    assert out["panel"]["src"] == [pytest.approx(12.0)]
+    assert fails[0]["reason"] == "hidden_before_paint"
+    assert negs == []
