@@ -119,6 +119,34 @@ def main() -> int:
             tag = "译" if ev.kind == "translation" else "译·临时"
             print(f"  {ts:7.2f}s  {tag} #{ev.seg_id} {ev.text}")
 
+    # 阶段 3 体验基线：把这一轮的事件流（含原文，供 UI 回放）冻结成文件。
+    # **只落盘，不改任何行为**；不打开这个开关时连文件都不建。
+    events_out = _opt("events-out")
+    if events_out:
+        import json
+
+        keep = ("placeholder", "rev", "closed", "dur_s", "finalize_ms", "seg", "source")
+        path = Path(events_out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8", newline="\n") as fh:
+            for ev in seen:
+                if ev.kind in ("status", "metric", "error"):
+                    continue
+                fh.write(
+                    json.dumps(
+                        {
+                            "t": round(ev.t - t0, 3),
+                            "kind": ev.kind,
+                            "seg_id": ev.seg_id,
+                            "text": ev.text,
+                            "meta": {k: ev.meta[k] for k in keep if k in ev.meta},
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        print(f"\n事件流已写：{path}（{len(seen)} 条）")
+
     finals = [e for e in seen if e.kind == "final" and not e.meta.get("placeholder")]
     rows = sorted({e.seg_id for e in finals})
     print(f"\n落句 {len(finals)} 条，占用 {len(rows)} 行：{rows}")
