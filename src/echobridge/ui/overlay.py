@@ -613,8 +613,12 @@ class Overlay(QWidget):
         # 标签就停在上一版的矮高度（实测 152px，实际要 312px），末行直接没了。
         need = self._content_height()
         if self._manual_h:
-            # 用户高度当**下限**：内容变长时窗口跟着长高，绝不裁句尾；
+            # 用户高度当**下限**：内容变长时窗口跟着长高，让这一块的末行显示完整；
             # 内容变短（迟到译文被替换）再回到用户定的高度。
+            #
+            # **仍受高度预算 `limit` 约束**：窄窗 + 超长译文时 `need > limit`，
+            # 窗口停在 limit，末行依旧会被裁——这一层不承诺"内容永远完整可见"，
+            # 只保证"标签内部不切半行"。要彻底解决得动展示策略（见 w720 延期项）。
             target = max(self.overlay_h, min(need, limit))
             if self.height() != target:
                 self.resize(self.width(), target)
