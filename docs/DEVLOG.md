@@ -855,6 +855,10 @@ GUI 未接线。全量 382 passed / 2 xfailed（引用提交结果，收尾轮�
 **待决策**：三条最小改法（零代码修预期 / 预算不足时降级单行摘要 / `history` 改按段计），
 我建议先走第一条。审校件 `docs/quality/STAGE3_REVIEW_B_TWO_BLOCKS.md`。
 
+**顺带发现两处不一致（只登记，未改）**：`AppConfig().ui.history_lines` 的代码默认是 **3**，
+仓库 `config.json` 写的是 **1**——"产品默认值"指哪个要统一；README 说"最多留几段"，
+实现按**行**取（`_flat[-_shown:]`），正是第 1 条结论的根源，改措辞时一并处理。
+
 全量 **464 passed / 2 xfailed**；界面回归 34 pass / 1 skip。本轮**未改生产代码**。
 ## 一条方法论
 
