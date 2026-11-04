@@ -613,29 +613,178 @@ def _hits_buttons(overlay, g) -> bool:
 
 
 # --------------------------------------------------------------------- 实时回放
-def pair_latencies(pairs: list[tuple], open_left: dict) -> tuple[dict, list, list]:
-    """把「一次投递」与「它之后的一次绘制」配对。
+class Dispatch:
+    """一次投递的配对生命周期。
 
-    `pairs` 是已经闭合的 `(视图, 段, 通道, 投递时刻, 绘制时刻)`；
-    `open_left` 是等不到绘制的登记（合并重绘/被裁掉/没变化都可能）。
+    一次投递 ≠ 一次绘制：同一条通道连着来两次 partial 时，前一次很可能被后一次
+    **合并**掉，屏幕上只画一次。旧实现把两次投递塞进同一个槽，后一次沿用前一次的
+    绘制时刻——这就是 −36.7ms 的来源。
 
-    返回 `(每视图每通道的毫秒列表, 配对失败, 负值)`。
-    **负值单独返回、不截零、不并入正常值**——它意味着配对逻辑又错了，
-    要当缺陷查，而不是"接近 0 的好成绩"。
+    这里给每次投递一个编号，状态只有三种去向：
+    `painted`（本次更新真的被画出来了）/ `superseded`（被后一次投递取代）/
+    `open`（到结束都没画上）。另外单独记 `stale`：画了，但画的是别的文字。
     """
-    out: dict[str, dict[str, list[float]]] = {v: {"src": [], "dst": []} for v in ("panel", "overlay")}
-    negatives: list[dict] = []
-    for view, seg, ch, at_ts, paint_ts in pairs:
-        ms = round((paint_ts - at_ts) * 1000, 2)
-        if ms < 0:
-            negatives.append({"view": view, "seg": seg, "ch": ch, "ms": ms})
-            continue
-        out.setdefault(view, {"src": [], "dst": []}).setdefault(ch, []).append(ms)
-    # 等不到绘制的两种情况要分开：被裁掉（正常）vs 该画没画（缺陷）
-    failures = []
-    for (v, sg, c), why in open_left.items():
-        failures.append({"view": v, "seg": sg, "ch": c, "reason": why or "no_paint"})
-    return out, failures, negatives
+
+    __slots__ = ("id", "view", "seg", "ch", "at", "changed", "state", "paint_at", "note")
+
+    def __init__(self, id_: int, view: str, seg: int, ch: str, at: float,
+                 changed: dict[int, str]) -> None:
+        self.id = id_
+        self.view = view
+        self.seg = seg
+        self.ch = ch
+        self.at = at
+        self.changed = changed
+        self.state = "open"
+        self.paint_at: float | None = None
+        self.note = ""
+
+    def key(self) -> tuple[str, int, str]:
+        return self.view, self.seg, self.ch
+
+    def as_dict(self) -> dict:
+        return {"id": self.id, "view": self.view, "seg": self.seg, "ch": self.ch,
+                "state": self.state, "changed_blocks": sorted(self.changed),
+                "ms": round((self.paint_at - self.at) * 1000, 2) if self.paint_at else None,
+                "note": self.note}
+
+
+class PaintProbe(QObject):
+    """配对「某次投递 → 它对应的那次自然绘制」。
+
+    闭合条件（缺一不可）：
+    1. 绘制发生在某个 `open` 投递之后；
+    2. 画的是**这次投递改过的那一块**（块序号必须在该投递的 `changed` 里）；
+    3. 那块当前的文本**正好等于**这次投递写入的文本。
+
+    只按 `(视图,段,通道)` 匹配是不够的：同一行里没变的另一块重绘、或者旧文字先重绘，
+    都会被误算成"这次更新已经上屏"。
+    """
+
+    def __init__(self, owners: dict | None = None) -> None:
+        super().__init__()
+        self.owners = owners or {}                  # {"panel": panel, "overlay": overlay}
+        self.open: dict[tuple[str, int, str], Dispatch] = {}
+        self.all: list[Dispatch] = []
+        self.stale: list[dict] = []
+        self.paints = 0
+        self.ignored = 0
+        self._suspend = 0
+        self._seq = 0
+        #: 事件来了、但控件还没被写：`(视图,段,通道) -> 最早事件时刻`
+        self.pending_event: dict[tuple[str, int, str], float] = {}
+        #: 段级口径：`(视图,段,通道)` 第一次有事件 / 第一次真的画出来。
+        #: 逐块归因会被"块重新划分"打乱（这次更新落到了另一块上），段级不会。
+        self.first_event: dict[tuple[str, int, str], float] = {}
+        self.first_paint: dict[tuple[str, int, str], float] = {}
+        #: 同一次刷写里后续块沿用的起点（否则一次刷写写 5 块会吃掉 5 个事件）
+        self.flush_at: dict[tuple[str, int, str], float] = {}
+        self.no_change: list[dict] = []
+
+    # ---- 事件登记（只记时刻，不代表已经画了）--------------------------
+    def note_event(self, view: str, seg: int, ch: str, at: float) -> None:
+        key = (view, int(seg), ch)
+        self.pending_event.setdefault(key, at)
+        self.first_event.setdefault(key, at)
+        self.flush_at.pop(key, None)          # 新一轮事件，上一次刷写的归属作废
+
+    def drop_event(self, view: str, seg: int, ch: str, why: str) -> None:
+        key = (view, int(seg), ch)
+        if key in self.pending_event:
+            self.pending_event.pop(key)
+            self.no_change.append({"view": view, "seg": seg, "ch": ch, "reason": why})
+
+    # ---- 控件更新登记（这次文字真的被写进控件了）----------------------
+    def note_update(self, view: str, seg: int, ch: str, idx: int, text: str) -> Dispatch:
+        key = (view, int(seg), ch)
+        at = self.pending_event.pop(key, None)
+        if at is None:
+            # 同一次刷写里第 2..N 块：沿用这次刷写的起点，别去偷后面的事件
+            at = self.flush_at.get(key, time.perf_counter())
+        else:
+            self.flush_at[key] = at
+        return self.expect(view, seg, ch, at, {idx: text})
+
+    # ---- 登记 ------------------------------------------------------
+    def expect(self, view: str, seg: int, ch: str, at: float, changed: dict[int, str]) -> Dispatch:
+        key = (view, int(seg), ch)
+        prev = self.open.get(key)
+        if prev is not None:
+            prev.state = "superseded"
+            prev.note = f"被 #{self._seq + 1} 取代"
+        self._seq += 1
+        d = Dispatch(self._seq, view, int(seg), ch, at, dict(changed))
+        self.open[key] = d
+        self.all.append(d)
+        return d
+
+    def suspend(self) -> None:
+        self._suspend += 1
+
+    def resume(self) -> None:
+        self._suspend = max(0, self._suspend - 1)
+
+    # ---- 识别绘制属于谁 -------------------------------------------
+    def _identify(self, obj):
+        """返回 `(视图, 段, 通道, 块号)`；认不出就 None。"""
+        name = getattr(obj, "objectName", lambda: "")().lower()
+        if "src" in name:
+            ch = "src"
+        elif "dst" in name:
+            ch = "dst"
+        else:
+            return None
+        if not getattr(obj, "isVisible", lambda: True)():
+            return None
+        if not (getattr(obj, "text", lambda: "")() or "").strip():
+            return None
+        parent = obj.parent()
+        for _ in range(5):
+            if parent is None:
+                return None
+            cls = parent.__class__.__name__
+            seg = getattr(parent, "seg_id", None)
+            if seg is not None and cls in ("SegmentItem", "SubtitleRow"):
+                view = "panel" if cls == "SegmentItem" else "overlay"
+                owner = self.owners.get(view)
+                idx = -1
+                if owner is not None:
+                    rows = owner._blocks.get(int(seg)) or []
+                    try:
+                        idx = rows.index(parent)
+                    except ValueError:
+                        idx = -1
+                return view, int(seg), ch, idx, obj.text()
+            parent = parent.parent()
+        return None
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if self._suspend or ev.type() != QEvent.Type.Paint:
+            return False
+        who = self._identify(obj)
+        if who is None:
+            self.ignored += 1
+            return False
+        view, seg, ch, idx, text = who
+        d = self.open.get((view, seg, ch))
+        if d is None:
+            self.ignored += 1
+            return False
+        # 画的不是这次改的那块 / 不是这次写入的文字 → 不算闭合
+        if idx not in d.changed:
+            self.stale.append({"dispatch": d.id, "view": view, "seg": seg, "ch": ch,
+                               "idx": idx, "reason": "unchanged_block"})
+            return False
+        if text != d.changed[idx]:
+            self.stale.append({"dispatch": d.id, "view": view, "seg": seg, "ch": ch,
+                               "idx": idx, "reason": "old_text"})
+            return False
+        d.state = "painted"
+        d.paint_at = time.perf_counter()
+        self.first_paint.setdefault((view, seg, ch), d.paint_at)
+        self.paints += 1
+        self.open.pop((view, seg, ch), None)
+        return False
 
 
 def _stat(xs: list[float]) -> dict:
@@ -647,113 +796,86 @@ def _stat(xs: list[float]) -> dict:
             "max_ms": xs[-1], "values": xs}
 
 
-class PaintProbe(QObject):
-    """配对「某次投递 → 对应视图那一路的第一次自然绘制」。
+def summarize_dispatch(probe: PaintProbe, still_visible=None) -> dict:
+    """核对账目：登记了多少、画出多少、被取代多少、陈旧绘制多少、还剩多少没闭合。"""
+    counts = {"registered": len(probe.all), "painted": 0, "superseded": 0, "open": 0}
+    per_view: dict[str, dict[str, list[float]]] = {
+        v: {"src": [], "dst": []} for v in ("panel", "overlay")
+    }
+    negatives: list[dict] = []
+    for d in probe.all:
+        counts[d.state] = counts.get(d.state, 0) + 1
+        if d.state != "painted" or d.paint_at is None:
+            continue
+        ms = round((d.paint_at - d.at) * 1000, 2)
+        if ms < 0:
+            negatives.append({"id": d.id, "view": d.view, "seg": d.seg, "ch": d.ch, "ms": ms})
+            continue
+        per_view[d.view][d.ch].append(ms)
+    unclosed = [d.as_dict() for d in probe.all if d.state == "open"]
+    if still_visible is not None:
+        for rec in unclosed:
+            rec["still_visible"] = bool(still_visible(rec["view"], rec["seg"]))
+    # 段级延迟：第一个事件 → 该段该通道第一次真正画出来
+    seg: dict[str, dict[str, list[float]]] = {v: {"src": [], "dst": []} for v in ("panel", "overlay")}
+    for key, ev_at in probe.first_event.items():
+        paint = probe.first_paint.get(key)
+        if paint is None:
+            continue
+        view, _seg, ch = key
+        seg[view][ch].append(round((paint - ev_at) * 1000, 2))
 
-    旧版按 `(seg, channel)` 记"第一次绘制"，**没有区分视图**，也不管这次绘制是
-    预热内容、空标签还是截图触发的——于是把别的绘制记到被测事件头上，甚至算出负延迟。
+    return {
+        "counts": counts,
+        "seg_latency": {v: {ch: _stat(xs) for ch, xs in chs.items()} for v, chs in seg.items()},
+        "latency": {v: {ch: _stat(xs) for ch, xs in chs.items()} for v, chs in per_view.items()},
+        "negative": negatives,
+        "stale": probe.stale[:10],
+        "stale_count": len(probe.stale),
+        "unclosed": unclosed[:10],
+        "dispatch_table": [d.as_dict() for d in probe.all],
+    }
 
-    现在的规则：
-    * 投递**之前**先登记 `expect(视图, 段, 通道, 投递时刻)`，只有登记过的才可能被记；
-    * 绘制时必须能在祖先里认出视图（主面板 / 字幕条），且标签文本**非空**；
-    * 截图/渲染期间 `suspend()`，这段时间的绘制一律不计（`render()` 也会触发 Paint）；
-    * 时间全部用 `time.perf_counter()` 绝对值，投递与绘制同一个零点。
 
-    绘制事件只是**代理**：比光子早、比布局晚。报告里写成代理量。
+def clip_band(y: int, h: int, top: int, viewport_h: int) -> tuple[int, int] | None:
+    """内容坐标里的一块，在视口里落在哪一段。返回 `(视口 y, 可见高度)`；完全在外返回 None。
+
+    单独抽出来是为了能测"滚到 4000px 以外"这种位置——旧实现按内容高度建图再裁，
+    内容一长就建不出图，只能截前 4000px。
     """
-
-    def __init__(self) -> None:
-        super().__init__()
-        #: 已登记但还没等到绘制的投递：`(视图,段,通道) -> 投递时刻`
-        self.open: dict[tuple[str, int, str], float] = {}
-        #: 已经闭合的配对：`(视图,段,通道,投递时刻,绘制时刻)`
-        self.pairs: list[tuple] = []
-        self.paints = 0
-        self.ignored = 0
-        self._suspend = 0
-
-    # ---- 计时控制 -------------------------------------------------
-    def expect(self, view: str, seg: int, ch: str, at: float) -> None:
-        """登记"这次投递应该会画一次"。
-
-        同一个 `(视图,段,通道)` 连续投递两次时，**前一次必须已经被闭合**，
-        否则说明上一次压根没画——直接把旧登记挤掉会让配对错位。
-        """
-        self.open[(view, int(seg), ch)] = at
-
-    def suspend(self) -> None:
-        self._suspend += 1
-
-    def resume(self) -> None:
-        self._suspend = max(0, self._suspend - 1)
-
-    # ---- 识别绘制属于谁 -------------------------------------------
-    @staticmethod
-    def _identify(obj) -> tuple[str, int, str] | None:
-        name = getattr(obj, "objectName", lambda: "")().lower()
-        # 标签的 objectName 会随状态改：字幕条把草稿译文标成 `dstDraft`、原文标成 `srcDraft`。
-        # 只认精确的 "dst"/"src" 会让草稿译文永远配不上（旧版 overlay 一直 0 样本就是这个）。
-        if "src" in name:
-            ch = "src"
-        elif "dst" in name:
-            ch = "dst"
-        else:
-            return None
-        if not getattr(obj, "isVisible", lambda: True)():
-            return None
-        text = getattr(obj, "text", lambda: "")()
-        if not text or not text.strip():
-            return None                      # 空标签的绘制不算"内容上屏"
-        parent = obj.parent()
-        for _ in range(5):
-            if parent is None:
-                return None
-            cls = parent.__class__.__name__
-            seg = getattr(parent, "seg_id", None)
-            if seg is not None and cls in ("SegmentItem", "SubtitleRow"):
-                view = "panel" if cls == "SegmentItem" else "overlay"
-                return view, int(seg), ch
-            parent = parent.parent()
+    vy = y - top
+    if vy >= viewport_h or vy + h <= 0:
         return None
-
-    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
-        if self._suspend or ev.type() != QEvent.Type.Paint:
-            return False
-        who = self._identify(obj)
-        if who is None:
-            self.ignored += 1
-            return False
-        at = self.open.get(who)
-        if at is not None:
-            at = self.open.pop(who)
-        if at is None:
-            self.ignored += 1
-            return False
-        self.paints += 1
-        self.pairs.append((who[0], who[1], who[2], at, time.perf_counter()))
-        return False
+    return vy, h
 
 
 def _panel_viewport_pixmap(app) -> QPixmap:
-    """主面板**真实视口**的画面：先逐块合成内容，再按滚动位置裁出视口那一段。
+    """主面板**真实视口**的画面。
 
-    直接 `viewport.render()` 会把滚动区子控件重复绘制（同 `grab()` 的老问题）。
+    **画布就是视口大小**，按每块映射到视口的位置逐块绘制，相交才画、超出自然裁掉。
+    旧实现先按内容高度建图再裁切：内容超过 4000px 就截断，长历史下根本取不到
+    用户正在看的那一段；空内容时还会得到 1px 高的图。
     """
-    items = [i for i in app.panel._flat if i.isVisible()]
-    widget = app.panel.scroll.widget()
-    height = max(1, max((i.geometry().bottom() for i in items), default=0) + 1)
-    content = QPixmap(widget.width(), min(height, 4000))
-    content.fill(QColor("#ffffff"))
-    painter = QPainter(content)
-    for item in items:
-        g = item.geometry()
-        if g.y() >= content.height():
-            break
-        item.render(painter, QPoint(0, g.y()))
-    painter.end()
     viewport = app.panel.scroll.viewport()
+    w, h = max(1, viewport.width()), max(1, viewport.height())
+    pm = QPixmap(w, h)
+    pm.fill(QColor("#ffffff"))
     top = app.panel.scroll.verticalScrollBar().value()
-    return content.copy(0, top, viewport.width(), max(1, viewport.height()))
+    painter = QPainter(pm)
+    for item in app.panel._flat:
+        if not item.isVisible():
+            continue
+        g = item.geometry()
+        band = clip_band(g.y(), g.height(), top, h)
+        if band is None:
+            continue
+        vy, _vh = band
+        painter.save()
+        painter.setClipRect(0, max(0, vy), w, min(h, vy + g.height()) - max(0, vy))
+        item.render(painter, QPoint(0, vy))
+        painter.restore()
+    painter.end()
+    return pm
 
 
 def _view_text(app, view: str, seg: int, ch: str) -> str:
@@ -773,6 +895,41 @@ def _overlay_shows(app, seg: int) -> bool:
     return any(
         id(row) in app.overlay._visible_ids for row in app.overlay._blocks.get(seg, [])
     )
+
+
+def install_update_hooks(probe: "PaintProbe") -> None:
+    """把「文字被写进控件」这件事接出来。
+
+    看事件不够：partial 先进 50ms 批处理，投递那一刻标签还没变。
+    看绘制也不够：一次绘制可能对应好几次投递。真正的分界点是 `set_source/set_target`——
+    标签文本就在这一刻被改写，之后才有重排与绘制。包住这四个方法即可。
+    """
+    from echobridge.ui.overlay import SubtitleRow
+    from echobridge.ui.panel import SegmentItem
+
+    def wrap(cls, method: str, view: str, ch: str) -> None:
+        orig = getattr(cls, method)
+
+        def patched(self, text, *a, **kw):
+            orig(self, text, *a, **kw)
+            owner = probe.owners.get(view)
+            idx = -1
+            if owner is not None:
+                rows = owner._blocks.get(int(self.seg_id)) or []
+                try:
+                    idx = rows.index(self)
+                except ValueError:
+                    idx = -1
+            if idx >= 0 and text:
+                probe.note_update(view, self.seg_id, ch, idx, self.src.text() if ch == "src" else self.dst.text())
+
+        setattr(cls, method, patched)
+
+    for _ in range(1):
+        wrap(SegmentItem, "set_source", "panel", "src")
+        wrap(SegmentItem, "set_target", "panel", "dst")
+        wrap(SubtitleRow, "set_source", "overlay", "src")
+        wrap(SubtitleRow, "set_target", "overlay", "dst")
 
 
 def replay_realtime(app, script: list[dict], at: float, dur: float,
@@ -796,7 +953,8 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
         overlay.apply_event(ev)
     app.app.processEvents()
 
-    probe = PaintProbe()
+    probe = PaintProbe({"panel": panel, "overlay": overlay})
+    install_update_hooks(probe)
     app.app.installEventFilter(probe)
     loop = QEventLoop()
     queue = [e for e in script if at <= e["t"] < at + dur]
@@ -821,16 +979,10 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
         before = {v: _view_text(app, v, seg, ch) for v in ("panel", "overlay")}
         panel.apply_event(ev)
         overlay.apply_event(ev)
-        # **只给"确实改了字"的那一路登记**：没变化的投递本来就不该产生绘制，
-        # 登记了只会变成 false negative（旧版 8/10 配对失败就是这么来的）。
-        # 登记用投递时刻 `now`，而绘制是异步的（setText 只安排 update），
-        # 所以这里晚一步登记不影响精度。
+        # 只登记"模型里确实变了"的那一路；真正的配对照样要等控件被写（note_update）。
         for view in ("panel", "overlay"):
-            if _view_text(app, view, seg, ch) == before[view]:
-                continue
-            if view == "overlay" and not _overlay_shows(app, seg):
-                continue          # 字幕条只显示最近 N 块，没显示就不会画
-            probe.expect(view, seg, ch, now)
+            if _view_text(app, view, seg, ch) != before[view]:
+                probe.note_event(view, seg, ch, now)
         dispatched.append({
             "t_ms": round((now - start) * 1000, 2),
             "kind": e["kind"], "seg": seg, "chars": len(e.get("text", "")),
@@ -854,17 +1006,26 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
 
         def _frame() -> None:
             probe.suspend()                       # 截图触发的绘制不能计入延迟
+            marks = {}
             try:
+                t0 = time.perf_counter()
                 pm = QPixmap(overlay.size())
                 pm.fill(Qt.GlobalColor.transparent)
                 overlay.render(pm)
+                t1 = time.perf_counter()
                 pm.save(str(frames / f"frame_{counter['i']:04d}_overlay.png"))
+                t2 = time.perf_counter()
                 _panel_viewport_pixmap(app).save(
                     str(frames / f"frame_{counter['i']:04d}_panel.png"))
+                t3 = time.perf_counter()
+                marks = {"overlay_ms": round((t1 - t0) * 1000, 2),
+                         "panel_ms": round((t3 - t2) * 1000, 2)}
             finally:
                 probe.resume()
             frames_meta.append({"i": counter["i"],
                                 "t_ms": round((time.perf_counter() - start) * 1000, 2),
+                                "overlay_draw_ms": marks.get("overlay_ms"),
+                                "panel_draw_ms": marks.get("panel_ms"),
                                 "scroll": panel.scroll.verticalScrollBar().value()})
             counter["i"] += 1
 
@@ -887,12 +1048,9 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
     app.app.removeEventFilter(probe)
 
     # ---- 配对：每个被登记过的 (视图,段,通道) 找它投递之后的第一次绘制 ----
-    left = {}
-    for key in list(probe.open):
-        view, seg, _ch = key
-        still = _overlay_shows(app, seg) if view == "overlay" else True
-        left[key] = "hidden_before_paint" if not still else "no_paint"
-    out, failures, negatives = pair_latencies(probe.pairs, left)
+    account = summarize_dispatch(
+        probe, still_visible=lambda v, sg: (_overlay_shows(app, sg) if v == "overlay" else True)
+    )
 
     if frames:
         (frames / "frames.json").write_text(
@@ -904,15 +1062,18 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
         )
 
     return {
-        "window": {"from_s": at, "dur_s": dur, "fps": fps},
+        "window": {"from_s": at, "dur_s": dur, "fps": fps, "capture": bool(frames)},
         "dispatched_events": len(dispatched),
         "paints": probe.paints,
         "ignored_paints": probe.ignored,
-        "paint_latency": {v: {ch: _stat(xs) for ch, xs in chs.items()} for v, chs in out.items()},
-        "pairing_failures": len(failures),
-        "pairing_failure_detail": failures[:8],
-        "negative_latency": len(negatives),
-        "negative_detail": negatives[:8],
+        "stale_paints": account["stale_count"],
+        "stale_detail": account["stale"][:6],
+        "negative": account["negative"],
+        "counts": account["counts"],
+        "paint_latency": account["latency"],
+        "seg_latency": account["seg_latency"],
+        "unclosed": account["unclosed"],
+        "dispatch_table": account["dispatch_table"],
         "frames": len(frames_meta),
     }
 
@@ -1080,6 +1241,8 @@ def main() -> int:
     ap.add_argument("--realtime-dur", type=float, default=8.0)
     ap.add_argument("--realtime-scroll", default="",
                     help="实时回放中模拟翻页，形如 top@2,bottom@6（秒）")
+    ap.add_argument("--no-frames", action="store_true",
+                    help="实时回放只量延迟、不截图（截图会占用界面线程，影响延迟）")
     args = ap.parse_args()
 
     scroll_ops = []
@@ -1150,21 +1313,31 @@ def main() -> int:
             how, _, when = part.partition("@")
             scroll_at.append((float(when or 0), how.strip()))
         rt = replay_realtime(app, load_script(f), args.realtime_at, args.realtime_dur,
-                             frames, scroll_at=scroll_at)
+                             None if args.no_frames else frames, scroll_at=scroll_at)
         results[f"{f.stem}::realtime"] = rt
         print(f"\n=== 实时回放 {f.stem}  {args.realtime_at}s 起 {args.realtime_dur}s")
         for view, vname in (("panel", "主面板"), ("overlay", "字幕条")):
             for ch, cname in (("src", "原文"), ("dst", "译文")):
                 lat = rt["paint_latency"][view][ch]
-                print(f"  {vname}·{cname} 投递→首次绘制 p50 {lat.get('p50_ms', '-')}ms"
+                print(f"  {vname}·{cname} 段级 p50 {lat.get('p50_ms', '-')}ms"
                       f"  p90 {lat.get('p90_ms', '-')}  max {lat.get('max_ms', '-')}  (n={lat['n']})")
-        print(f"  配对失败 {rt['pairing_failures']}  负值 {rt['negative_latency']}"
-              f"  绘制 {rt['paints']}  忽略 {rt['ignored_paints']}  帧 {rt['frames']}")
-        if rt["pairing_failure_detail"]:
-            print(f"  失败样例：{rt['pairing_failure_detail'][:3]}")
-        if rt["negative_detail"]:
-            print(f"  ⚠ 负值：{rt['negative_detail'][:3]}")
-        sheet = contact_sheet(frames, frames.parent / f"{frames.name}_sheet.png")
+        for view, vname in (("panel", "主面板"), ("overlay", "字幕条")):
+            for ch, cname in (("src", "原文"), ("dst", "译文")):
+                lat = rt["paint_latency"][view][ch]
+                if lat["n"]:
+                    print(f"    （逐块口径 {vname}·{cname} p50 {lat['p50_ms']}ms"
+                          f" p90 {lat['p90_ms']} n={lat['n']}）")
+        c = rt["counts"]
+        print(f"  账目：登记 {c['registered']}  画出 {c['painted']}  被取代 {c['superseded']}"
+              f"  未闭合 {c['open']}  陈旧绘制 {rt['stale_paints']}  负值 {len(rt['negative'])}")
+        print(f"  截图：{'关' if args.no_frames else '开'}  帧 {rt['frames']}"
+              f"  绘制 {rt['paints']}  忽略 {rt['ignored_paints']}")
+        if rt["stale_detail"]:
+            print(f"  陈旧样例：{rt['stale_detail'][:2]}")
+        if rt["negative"]:
+            print(f"  ⚠ 负值：{rt['negative'][:3]}")
+        sheet = None if args.no_frames else contact_sheet(
+            frames, frames.parent / f"{frames.name}_sheet.png")
         if sheet:
             print(f"  拼图 {sheet}")
 

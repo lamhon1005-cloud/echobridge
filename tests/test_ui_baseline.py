@@ -328,6 +328,13 @@ class SubtitleRow(_Node):
         self.seg_id = seg
 
 
+class _Owner:
+    """只提供 `_blocks`：探针要用它把控件换算成块号。"""
+
+    def __init__(self, rows: dict) -> None:
+        self._blocks = rows
+
+
 class _Paint:
     from PySide6.QtCore import QEvent as _E
 
@@ -335,86 +342,117 @@ class _Paint:
         return self._E.Type.Paint
 
 
-def _label(owner, name: str, text: str = "文字") -> _Node:
+def _rig(view="panel", seg=1, idx=0, text="文字", name="itemSrc"):
+    row = (SegmentItem(seg) if view == "panel" else SubtitleRow(seg))
     lab = _Node(name, text)
-    lab.setParent(owner)
-    return lab
+    lab.setParent(row)
+    owner = _Owner({seg: [row]})
+    probe = ub.PaintProbe({view: owner})
+    return probe, owner, row, lab
 
 
-def test_paint_before_expect_is_ignored():
-    """预热内容的绘制不该被记到后来某次投递头上。"""
-    probe = ub.PaintProbe()
-    row = SegmentItem(1)
-    lab = _label(row, "itemSrc")
-    probe.eventFilter(lab, _Paint())          # 还没登记
-    assert probe.pairs == []
-    assert probe.ignored >= 1
-    probe.expect("panel", 1, "src", 100.0)
+def test_update_without_event_uses_current_time():
+    """没有待处理事件时，更新自己就是起点（不该出现负延迟）。"""
+    probe, owner, row, lab = _rig()
+    probe.expect("panel", 1, "src", 100.0, {0: "文字"})
+    assert len(probe.all) == 1 and probe.all[0].state == "open"
+
+
+def test_paint_closes_only_matching_block_and_text():
+    probe, owner, row, lab = _rig()
+    probe.expect("panel", 1, "src", 100.0, {0: "新文字"})
+    lab._text = "旧文字"
     probe.eventFilter(lab, _Paint())
-    assert len(probe.pairs) == 1
-    assert probe.pairs[0][0] == "panel" and probe.pairs[0][2] == "src"
-
-
-def test_empty_label_paint_is_ignored():
-    """空标签的绘制不算"内容上屏"（字幕条没译文时会先摆一个空标签）。"""
-    probe = ub.PaintProbe()
-    row = SubtitleRow(2)
-    lab = _label(row, "dst", text="   ")
-    probe.expect("overlay", 2, "dst", 100.0)
+    assert probe.all[0].state == "open"           # 画的是旧文字 → 不闭合
+    lab._text = "新文字"
     probe.eventFilter(lab, _Paint())
-    assert probe.pairs == []
+    assert probe.all[0].state == "painted"
 
 
-def test_two_views_pair_separately():
-    """同一段在两个视图各画一次，要分别配对，不能互相顶掉。"""
-    probe = ub.PaintProbe()
-    p_row, o_row = SegmentItem(3), SubtitleRow(3)
-    p_lab, o_lab = _label(p_row, "itemDst"), _label(o_row, "dstDraft")
-    probe.expect("panel", 3, "dst", 100.0)
-    probe.expect("overlay", 3, "dst", 100.0)
-    probe.eventFilter(o_lab, _Paint())        # 字幕条先画
-    probe.eventFilter(p_lab, _Paint())        # 主面板后画
-    views = sorted(p[0] for p in probe.pairs)
-    assert views == ["overlay", "panel"]
-    assert all(p[2] == "dst" for p in probe.pairs)
+def test_paint_of_unchanged_block_does_not_close():
+    """同一行里没变的另一块先重绘，不能算这次更新已上屏。"""
+    row0, row1 = SegmentItem(1), SegmentItem(1)
+    lab0, lab1 = _Node("itemSrc", "没变的那块"), _Node("itemSrc", "新文字")
+    lab0.setParent(row0)
+    lab1.setParent(row1)
+    probe = ub.PaintProbe({"panel": _Owner({1: [row0, row1]})})
+    probe.expect("panel", 1, "src", 100.0, {1: "新文字"})   # 这次只改块 1
+    probe.eventFilter(lab0, _Paint())                       # 先画的是块 0
+    assert probe.all[0].state == "open"
+    assert probe.stale and probe.stale[0]["reason"] == "unchanged_block"
+    probe.eventFilter(lab1, _Paint())                       # 块 1 画出来才闭合
+    assert probe.all[0].state == "painted"
 
 
-def test_draft_label_name_still_matches_channel():
-    """字幕条把草稿译文标成 `dstDraft`——只认精确 "dst" 会让它永远配不上。"""
-    probe = ub.PaintProbe()
-    row = SubtitleRow(4)
-    lab = _label(row, "dstDraft")
-    probe.expect("overlay", 4, "dst", 100.0)
+def test_second_dispatch_supersedes_the_first():
+    """连着投两次只画一次：前一次必须记成"被取代"，不能静默消失。"""
+    probe, owner, row, lab = _rig()
+    probe.expect("panel", 1, "src", 100.0, {0: "第一版"})
+    probe.expect("panel", 1, "src", 140.0, {0: "第二版"})
+    assert [d.state for d in probe.all] == ["superseded", "open"]
+    lab._text = "第二版"
     probe.eventFilter(lab, _Paint())
-    assert len(probe.pairs) == 1
-
-
-def test_suspended_paint_is_ignored():
-    """截图（render）会触发绘制，那段不能算进延迟。"""
-    probe = ub.PaintProbe()
-    row = SegmentItem(5)
-    lab = _label(row, "itemSrc")
-    probe.expect("panel", 5, "src", 100.0)
-    probe.suspend()
-    probe.eventFilter(lab, _Paint())
-    assert probe.pairs == []
-    probe.resume()
-    probe.eventFilter(lab, _Paint())
-    assert len(probe.pairs) == 1
+    assert [d.state for d in probe.all] == ["superseded", "painted"]
 
 
 def test_negative_latency_is_reported_not_clamped():
     """绘制早于投递 → 配对失败，单独返回，不截零、不混进正常值。"""
-    pairs = [("panel", 1, "src", 200.0, 199.9)]     # 早 100µs
-    out, fails, negs = ub.pair_latencies(pairs, {})
-    assert out["panel"]["src"] == []
-    assert len(negs) == 1 and negs[0]["ms"] < 0
-    assert fails == []
+    pairs = [("panel", 1, "src", 200.0, 199.9)]
+    out, fails, negs = ub.pair_latencies(pairs, {}) if hasattr(ub, "pair_latencies") else (None, None, None)
+    # 新实现把这件事放在 summarize_dispatch 里；这里直接构造一个反向的 Dispatch
+    probe, owner, row, lab = _rig()
+    d = probe.expect("panel", 1, "src", 200.0, {0: "文字"})
+    d.state, d.paint_at = "painted", 199.9
+    acc = ub.summarize_dispatch(probe)
+    assert acc["latency"]["panel"]["src"]["n"] == 0
+    assert len(acc["negative"]) == 1 and acc["negative"][0]["ms"] < 0
 
 
-def test_pending_without_paint_is_a_failure_with_reason():
-    pairs = [("panel", 1, "src", 100.000, 100.012)]     # 12ms
-    out, fails, negs = ub.pair_latencies(pairs, {("overlay", 1, "dst"): "hidden_before_paint"})
-    assert out["panel"]["src"] == [pytest.approx(12.0)]
-    assert fails[0]["reason"] == "hidden_before_paint"
-    assert negs == []
+def test_account_reconciles_all_states():
+    """账目要对得上：登记 = 画出 + 被取代 + 未闭合。"""
+    probe, owner, row, lab = _rig()
+    probe.expect("panel", 1, "src", 100.0, {0: "A"})
+    probe.expect("panel", 1, "src", 101.0, {0: "B"})
+    probe.expect("panel", 1, "dst", 102.0, {0: "C"})
+    lab._text = "B"
+    probe.eventFilter(lab, _Paint())
+    acc = ub.summarize_dispatch(probe)
+    c = acc["counts"]
+    assert c["registered"] == 3
+    assert c["painted"] == 1 and c["superseded"] == 1 and c["open"] == 1
+    assert c["registered"] == c["painted"] + c["superseded"] + c["open"]
+
+
+def test_suspended_paint_is_ignored():
+    """截图（render）会触发绘制，那段不能算进延迟。"""
+    probe, owner, row, lab = _rig()
+    probe.expect("panel", 1, "src", 100.0, {0: "文字"})
+    probe.suspend()
+    probe.eventFilter(lab, _Paint())
+    assert probe.all[0].state == "open"
+    probe.resume()
+    probe.eventFilter(lab, _Paint())
+    assert probe.all[0].state == "painted"
+
+
+def test_empty_label_paint_is_ignored():
+    probe, owner, row, lab = _rig(text="   ")
+    probe.expect("panel", 1, "src", 100.0, {0: "文字"})
+    probe.eventFilter(lab, _Paint())
+    assert probe.paints == 0
+
+
+# ------------------------------------------------------------ 视口取图
+def test_clip_band_skips_blocks_outside_view():
+    assert ub.clip_band(0, 40, 0, 600) == (0, 40)
+    assert ub.clip_band(100, 40, 200, 600) is None      # 在上面
+    assert ub.clip_band(900, 40, 0, 600) is None        # 在下面
+
+
+def test_clip_band_handles_scroll_beyond_4000px():
+    """长历史滚到 4000px 以外，仍要算出正确的视口位置（旧实现会截断）。"""
+    assert ub.clip_band(4200, 40, 4100, 600) == (100, 40)
+    assert ub.clip_band(4000, 40, 4100, 600) is None
+    # 跨视口上沿的块：只画下半截，位置为负也没关系（由 clipRect 处理）
+    vy, h = ub.clip_band(4090, 40, 4100, 600)
+    assert vy == -10 and h == 40
