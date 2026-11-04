@@ -270,3 +270,6 @@ PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests/test_ui_baseline.py -q
 5. **`seg_id` 是 UI 行标识，`idx` 是展示槽位**，都不等于音频段或语义句；
    `history_lines` 控制的是**展示块数**，改成 2 也不自动等于"两个语义单元"。
 6. **未测**：多显示器/不同 DPI、真实鼠标拖拽改窗口大小（目前用配置改宽度模拟）。
+7. **钩子是进程内 monkeypatch**（只在本工具里装，不进产品代码）。若 `set_source` / `set_target` /
+   `_reflow` 将来改名，钩子会静默失效——那时 `counts.registered` 会掉到接近 0，
+   看到"没有记录"就要先怀疑这一条，别当成"界面不刷新"。
