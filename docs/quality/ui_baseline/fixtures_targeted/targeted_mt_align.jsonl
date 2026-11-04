@@ -1,0 +1,8 @@
+{"t": 0.3, "kind": "partial", "seg_id": 3, "text": "第一句讲的是", "meta": {"seg": 1}}
+{"t": 0.4, "kind": "partial", "seg_id": 3, "text": "第一句讲的是安全检查。第", "meta": {"seg": 1}}
+{"t": 0.5, "kind": "partial", "seg_id": 3, "text": "第一句讲的是安全检查。第二句讲的是整", "meta": {"seg": 1}}
+{"t": 0.6, "kind": "partial", "seg_id": 3, "text": "第一句讲的是安全检查。第二句讲的是整改进度。第三", "meta": {"seg": 1}}
+{"t": 0.7, "kind": "partial", "seg_id": 3, "text": "第一句讲的是安全检查。第二句讲的是整改进度。第三句讲的是下月", "meta": {"seg": 1}}
+{"t": 0.8, "kind": "final", "seg_id": 3, "text": "第一句讲的是安全检查。第二句讲的是整改进度。第三句讲的是下月安排。", "meta": {"rev": 1, "closed": true}}
+{"t": 1.7, "kind": "translation", "seg_id": 3, "text": "The first sentence is about the safety inspection, and the second is about the rectification progress.", "meta": {"rev": 1}}
+{"t": 2.8, "kind": "translation", "seg_id": 3, "text": "The first sentence is about the safety inspection. The second is about the rectification progress. The third covers next month's plan.", "meta": {"rev": 2}}

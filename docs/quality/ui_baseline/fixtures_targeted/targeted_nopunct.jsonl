@@ -1,0 +1,9 @@
+{"t": 0.3, "kind": "partial", "seg_id": 2, "text": "所以我们", "meta": {"seg": 1}}
+{"t": 0.42, "kind": "partial", "seg_id": 2, "text": "所以我们现在看到", "meta": {"seg": 1}}
+{"t": 0.54, "kind": "partial", "seg_id": 2, "text": "所以我们现在看到的就是市", "meta": {"seg": 1}}
+{"t": 0.66, "kind": "partial", "seg_id": 2, "text": "所以我们现在看到的就是市场在这个", "meta": {"seg": 1}}
+{"t": 0.78, "kind": "partial", "seg_id": 2, "text": "所以我们现在看到的就是市场在这个位置反复", "meta": {"seg": 1}}
+{"t": 0.9, "kind": "partial", "seg_id": 2, "text": "所以我们现在看到的就是市场在这个位置反复震荡没有", "meta": {"seg": 1}}
+{"t": 1.02, "kind": "partial", "seg_id": 2, "text": "所以我们现在看到的就是市场在这个位置反复震荡没有明确方向", "meta": {"seg": 1}}
+{"t": 1.14, "kind": "final", "seg_id": 2, "text": "所以我们现在看到的就是市场在这个位置反复震荡没有明确方向。", "meta": {"rev": 1, "closed": true}}
+{"t": 1.94, "kind": "translation", "seg_id": 2, "text": "So what we see now is the market oscillating here without a clear direction.", "meta": {"rev": 1}}

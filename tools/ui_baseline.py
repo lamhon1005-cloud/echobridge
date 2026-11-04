@@ -1,58 +1,51 @@
 """阶段 3 · UI 体验基线：把冻结的事件流回放进**真实控件**，逐拍量屏幕稳定性。
 
-为什么不靠肉眼：字幕稳不稳，能算的部分是
-「同一条已显示的文本被改了几次、一次改多少字、其它块被顶动了多少像素、
-一句话在屏幕上活了多久、上一句多久被挤掉、有没有被裁」。
-这些都能从控件几何里读出来，也不依赖用户主观感受。
+两种回放，用途不同，**不能混着看**：
 
-用法（必须 offscreen，否则在服务器/CI 上会弹窗）::
+* **结构回放（默认）**：每 40ms 一拍，把该拍的事件一次性投递，并直接调用刷新函数。
+  它量的是「文本与布局怎么变」——改写、跳位、裁切、交接。
+  它**不量延迟**：定时器被绕过了，算出来的"事件→首次可见"只是采样量化差。
+* **实时回放（`--realtime-*`）**：按记录时刻用真定时器投递，不碰内部刷新函数，
+  用绘制事件当代理，量「事件到第一次绘制」的真实间隔，并按帧截窗口。
+
+用法::
 
     QT_QPA_PLATFORM=offscreen .venv/Scripts/python.exe tools/ui_baseline.py \\
-        --fixtures docs/quality/ui_baseline/fixtures --label baseline
+        --fixtures docs/quality/ui_baseline/fixtures --label baseline --shots
+    ... --realtime-stem=zh_aliyun_baidu --realtime-at=10 --realtime-dur=8
 
-输入是 `run_provider.py --events-out=<jsonl>` 冻结下来的事件流：
-同一段固定录音跑一次，之后所有对比都在这个文件上重放，
-所以「改前 / 改后」的唯一变量就是界面代码。
-
-指标口径（全部由 `snapshot()` 的逐拍快照算出，见 `summarize()`）：
-
-===============  ==========================================================
-改写次数          同一 (视图, 段, 块序号) 的文本在相邻两拍之间发生变化
-改写字符数        变化点之后被替换掉的字数（公共前缀之后的旧字符数）
-追加字符数        纯追加（新文本以旧文本开头）的字符数——这是正常出字
-位置跳动          文本没变、块在容器里的 y 却变了（说明被上面的块顶动）
-停留时长          块从出现到消失的秒数
-历史遮挡          已经说过的段在字幕条上不可见的拍数占比
-裁切              标签被钉的高度 < 该宽度实际需要的高度
-越界              块的下沿超出字幕条窗口
-跨视图不一致      同一段在主面板与字幕条上的块数不同
-上屏延迟          事件到达 → 第一次出现在屏幕上（UI 自己引入的那部分）
-===============  ==========================================================
+指标口径见 `docs/quality/STAGE3_BASELINE.md`；本文只负责量，不负责解释。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
-# 必须在 import Qt 之前设置：offscreen 下 QWidget.grab() 也能出图。
+# 必须在 import Qt 之前设置：offscreen 下 QWidget.render() 也能出图。
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, Qt            # noqa: E402
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QColor, QPainter, QPixmap  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-#: 一拍多长。50ms 脏标记 + 16ms 布局合并的窗口都在这个量级，
-#: 再细就变成"每个事件拍一张"，测出来的是实现细节而不是用户看到的东西。
+#: 结构回放的拍长。50ms 脏标记 + 16ms 布局合并都在这个量级。
 TICK = 0.04
 
-#: 观测的视图
+#: 可见比例低于它就算"没真正看到"（贴着视口边缘的那几像素不算）。
+VISIBLE_EPS = 0.02
+
 VIEWS = ("panel", "overlay")
+
+#: 结果格式版本。口径一变就升，旧结果不能跟新结果直接比。
+VERSION = "ui-baseline/2"
 
 
 # --------------------------------------------------------------------- 纯函数
@@ -94,18 +87,101 @@ def fold(snapshots: list[dict]) -> dict[tuple, list[dict]]:
     return out
 
 
-def summarize(snapshots: list[dict], ticks: list[float], events: list[dict]) -> dict:
-    """从逐拍快照算全部指标。**纯函数**，不依赖 Qt，便于单测。
+def _jump_bucket(prev: dict, cur: dict) -> str | None:
+    """这一对相邻快照里，块"在屏幕上"动了吗？返回桶名或 None。
 
-    原文与译文**分开统计**：同一个块里译文的到来不该算成"原文被改写"，
-    反过来也一样。位置跳动、裁切、越界是块级属性，两个通道共用一份。
+    **只看屏幕坐标 `y_view`**，不看内容坐标：用户滚动、内容被顶走但恰好停在原处，
+    这些都不该算成"观众看到它跳了"。五种桶分开记，别混成一个数：
+
+    * ``visible``      —— 两次都看得见、没缩放没滚动：**这一个是验收口径**
+    * ``op``           —— 缩放/改字号那一拍引起的位移（用户自己触发的，单列）
+    * ``scroll``       —— 滚动位置变了（用户翻页或自动贴底），是视口在动，不是布局在动
+    * ``offscreen``    —— 至少一次不在视口里，纯诊断
+    * ``content_only`` —— 内容坐标变了但屏幕位置没变（被滚动抵消），不该计数
     """
-    series = fold(snapshots)
-    #: 每段什么时候 sealed（只有 sealed 之后仍在移动才算病态）
-    sealed_at: dict[int, float] = {
-        int(e["seg_id"]): float(e["t"]) for e in events if e["kind"] == "sealed"
+    if prev["src"] != cur["src"] or prev["dst"] != cur["dst"]:
+        return None
+    if prev["y_view"] == cur["y_view"]:
+        if prev["y_content"] != cur["y_content"]:
+            return "content_only"
+        return None
+    if cur.get("op"):
+        return "op"
+    if prev.get("scroll") != cur.get("scroll"):
+        return "scroll"
+    if prev["vis"] <= VISIBLE_EPS or cur["vis"] <= VISIBLE_EPS:
+        return "offscreen"
+    return "visible"
+
+
+def _bucket_stats(hits: dict[str, list[int]]) -> dict:
+    return {
+        k: {
+            "count": len(v),
+            "avg_px": round(sum(v) / len(v), 1) if v else 0.0,
+            "max_px": max(v) if v else 0,
+        }
+        for k, v in hits.items()
     }
+
+
+def handover(snapshots: list[dict], ticks: list[float]) -> dict:
+    """字幕条上「上一句 → 下一句」是怎么换的。
+
+    只看**可见的拍**：把一个段的可见拍集合与下一个段的可见拍集合比。
+
+    * ``overlap`` —— 两段同屏过（读者有对照）
+    * ``replace`` —— 无缝替换：上一段最后一个可见拍的下一拍，正好是下一段的第一个可见拍
+    * ``gap``     —— 中间有空拍（屏幕上什么都没有）
+
+    旧版用"最后采样点 − 首次采样点"，无缝替换会算出 −40ms，被误读成"断档"。
+    """
+    vis: dict[int, set[int]] = {}
+    for s in snapshots:
+        if s["view"] != "overlay" or s["vis"] <= VISIBLE_EPS:
+            continue
+        vis.setdefault(s["seg"], set()).add(int(round(s["t"] / TICK)))
+    order = sorted(vis, key=lambda seg: min(vis[seg]))
+    overlap: list[float] = []
+    replace: list[float] = []
+    gap: list[float] = []
+    for a, b in zip(order, order[1:]):
+        ta, tb = vis[a], vis[b]
+        both = ta & tb
+        if both:
+            overlap.append(round(len(both) * TICK, 2))
+            continue
+        last_a, first_b = max(ta), min(tb)
+        if first_b == last_a + 1:
+            replace.append(0.0)
+        else:
+            gap.append(round((first_b - last_a - 1) * TICK, 2))
+    reappear = 0
+    for seg, ts in vis.items():
+        idxs = sorted(ts)
+        if any(b - a > 1 for a, b in zip(idxs, idxs[1:])):
+            reappear += 1
+    out = {
+        "segments": len(order),
+        "overlap_count": len(overlap),
+        "replace_count": len(replace),
+        "gap_count": len(gap),
+        "gap_max_s": max(gap) if gap else 0.0,
+        "reappear_count": reappear,
+    }
+    if overlap:
+        xs = sorted(overlap)
+        out["overlap_p50_s"] = xs[len(xs) // 2]
+        out["overlap_max_s"] = xs[-1]
+    return out
+
+
+def summarize(snapshots: list[dict], ticks: list[float], events: list[dict]) -> dict:
+    """从逐拍快照算全部指标。**纯函数**，不依赖 Qt，便于单测。"""
+    series = fold(snapshots)
+    sealed_at = {int(e["seg_id"]): float(e["t"]) for e in events if e["kind"] == "sealed"}
     per_view: dict[str, dict] = {}
+
     for view in VIEWS:
         keys = [k for k in series if k[0] == view]
         stats = {
@@ -113,9 +189,15 @@ def summarize(snapshots: list[dict], ticks: list[float], events: list[dict]) -> 
                  "shrink": 0, "append": 0, "max_rewrite_chars": 0}
             for ch in ("src", "dst")
         }
-        jump = {"active": [0, 0, 0], "settled": [0, 0, 0], "sealed": [0, 0, 0]}  # [次数, 累计px, 最大px]
-        clip_ticks = clip_total = outside_ticks = overlap_ticks = 0
+        buckets: dict[str, list[int]] = {
+            b: [] for b in ("visible", "visible_settled", "op", "scroll",
+                            "offscreen", "content_only")
+        }
+        sealed_moves = 0
         dwell: list[float] = []
+        clip_ticks = clip_total = outside_ticks = overlap_ticks = 0
+        vis_blocks = vis_sum = 0
+
         for k in keys:
             pts = series[k]
             dwell.append(pts[-1]["t"] - pts[0]["t"])
@@ -131,20 +213,17 @@ def summarize(snapshots: list[dict], ticks: list[float], events: list[dict]) -> 
                         st["max_rewrite_chars"] = max(st["max_rewrite_chars"], changed)
                     else:
                         st["added_chars"] += added
-                # 位置跳动只看"文本没变、位置却变了"——那才是被别人顶动。
-                # 再按"这一块是不是当前句"分两档：当前句自己长高把后面的块往下推是必然的，
-                # 已说完的块还在动才是"历史重排"。
-                if prev["src"] == cur["src"] and prev["dst"] == cur["dst"] and prev["y"] != cur["y"]:
-                    slot = jump["active" if cur.get("active") else "settled"]
-                    dy = abs(cur["y"] - prev["y"])
-                    slot[0] += 1
-                    slot[1] += dy
-                    slot[2] = max(slot[2], dy)
-                    # 这一段已经 sealed 了还在动：这是最不该发生的一种
-                    if sealed_at.get(cur["seg"], 1e9) <= cur["t"]:
-                        jump["sealed"][0] += 1
-                        jump["sealed"][1] += dy
-                        jump["sealed"][2] = max(jump["sealed"][2], dy)
+                bucket = _jump_bucket(prev, cur)
+                if bucket:
+                    dy = abs(cur["y_view"] - prev["y_view"])
+                    buckets[bucket].append(dy)
+                    # 当前句自己长高把下面的块推下去是必然的；**已说完的块还在动**才是
+                    # "历史被重排"，单列一档当验收口径。
+                    if bucket == "visible" and not cur.get("active"):
+                        buckets["visible_settled"].append(dy)
+                    if bucket in ("visible", "op") and sealed_at.get(cur["seg"], 1e9) <= cur["t"]:
+                        sealed_moves += 1
+
         for s_ in snapshots:
             if s_["view"] != view:
                 continue
@@ -152,56 +231,42 @@ def summarize(snapshots: list[dict], ticks: list[float], events: list[dict]) -> 
             clip_ticks += bool(s_.get("clip"))
             outside_ticks += bool(s_.get("outside"))
             overlap_ticks += bool(s_.get("overlap"))
-        def _j(slot: list[int]) -> dict:
-            n, px, mx = slot
-            return {"count": n, "avg_px": round(px / n, 1) if n else 0.0, "max_px": mx}
+            vis_blocks += 1
+            vis_sum += s_["vis"] > VISIBLE_EPS
 
         out: dict = {
             "blocks": len(keys),
-            "jump_active": _j(jump["active"]),
-            "jump_settled": _j(jump["settled"]),
-            "jump_sealed": _j(jump["sealed"]),
-            "jump_count": jump["active"][0] + jump["settled"][0],
-            "jump_avg_px": round(
-                (jump["active"][1] + jump["settled"][1]) / max(1, jump["active"][0] + jump["settled"][0]), 1
-            ),
-            "jump_max_px": max(jump["active"][2], jump["settled"][2]),
+            "jump": _bucket_stats(buckets),
+            "jump_visible_count": len(buckets["visible"]),
+            "jump_visible_settled": len(buckets["visible_settled"]),
+            "jump_sealed_moves": sealed_moves,
             "dwell_avg_s": round(sum(dwell) / len(dwell), 2) if dwell else 0.0,
             "dwell_min_s": round(min(dwell), 2) if dwell else 0.0,
             "clip_rate": round(clip_ticks / max(1, clip_total), 4),
             "outside_rate": round(outside_ticks / max(1, clip_total), 4),
             "overlap_rate": round(overlap_ticks / max(1, clip_total), 4),
+            # 可见块占比：防止"把内容藏起来让跳动变少"这种假优化
+            "visible_block_ratio": round(vis_sum / max(1, vis_blocks), 4),
         }
         for ch, st in stats.items():
             out[ch] = {
                 **st,
                 "change_events": st["append"] + st["shrink"] + st["rewrite"],
-                # 改写占比：被改写的字数 /（被改写字数 + 新增字数）
                 "rewrite_ratio": round(
                     st["rewrite_chars"] / max(1, st["rewrite_chars"] + st["added_chars"]), 4
                 ),
             }
         per_view[view] = out
 
-    # ---- 历史遮挡：已经出过的段，在字幕条上还能看见几段 ----
     hidden: list[int] = []
     seen_segs: set[int] = set()
     for bucket in _by_tick(snapshots, ticks):
         seen_segs |= {s_["seg"] for s_ in bucket if s_["view"] == "panel"}
-        shown = {s_["seg"] for s_ in bucket if s_["view"] == "overlay"}
+        shown = {s_["seg"] for s_ in bucket
+                 if s_["view"] == "overlay" and s_["vis"] > VISIBLE_EPS}
         hidden.append(len(seen_segs - shown))
-    occlusion = {
-        "hidden_avg": round(sum(hidden) / len(hidden), 2) if hidden else 0.0,
-        "hidden_max": max(hidden) if hidden else 0,
-        "ticks_fully_hidden": sum(1 for h in hidden if h > 0),
-        # 「上一条在下一句出现后还留多久」——这才是读不读得完的关键。
-        # 负数表示新句出来时上一句已经没了（中间有个空档）。
-        "handover_s": _handover(snapshots, ticks),
-    }
 
-    # ---- 跨视图一致性：同一段在两边的块数 ----
-    mismatch = 0
-    compared = 0
+    mismatch = compared = 0
     for seg in sorted({s_["seg"] for s_ in snapshots}):
         pn = len({s_["idx"] for s_ in snapshots if s_["view"] == "panel" and s_["seg"] == seg})
         on = len({s_["idx"] for s_ in snapshots if s_["view"] == "overlay" and s_["seg"] == seg})
@@ -209,91 +274,57 @@ def summarize(snapshots: list[dict], ticks: list[float], events: list[dict]) -> 
             compared += 1
             mismatch += pn != on
 
-    # ---- 上屏延迟：每条通道**第一次**有字的那一拍，减去该通道第一个事件的时刻 ----
-    latency = {"first_src": _latency(snapshots, events, "src", ("partial", "final")),
-               "first_mt": _latency(snapshots, events, "dst", ("translation", "draft_translation"))}
-
     return {
+        "version": VERSION,
         "ticks": len(ticks),
         "duration_s": round(ticks[-1], 2) if ticks else 0.0,
         "panel": per_view["panel"],
         "overlay": per_view["overlay"],
-        "occlusion": occlusion,
+        "occlusion": {
+            "hidden_avg": round(sum(hidden) / len(hidden), 2) if hidden else 0.0,
+            "hidden_max": max(hidden) if hidden else 0,
+            "handover": handover(snapshots, ticks),
+        },
         "cross_view": {
             "segments_compared": compared,
             "block_count_mismatch": mismatch,
             "mismatch_rate": round(mismatch / compared, 4) if compared else 0.0,
         },
-        "ui_latency": latency,
+        # 结构回放量不了延迟：这里只是"事件时刻 → 第一个把它显示出来的采样拍"，
+        # 上限就是一个拍长。真实延迟看 `--realtime-*` 的 paint_latency。
+        "sample_quantization": {
+            "note": "结构回放绕过定时器，只表示采样量化差，不是 UI 延迟",
+            "src": _quant(snapshots, events, "src", ("partial", "final")),
+            "dst": _quant(snapshots, events, "dst", ("translation", "draft_translation")),
+        },
     }
 
 
-def _latency(snapshots: list[dict], events: list[dict], ch: str, kinds: tuple) -> dict:
-    """某通道从「第一个事件到达」到「屏幕上第一次有字」的间隔。
-
-    只取每个段的**第一个**事件：后面那些 partial 本来就是在同一行上长字，
-    算进去会把延迟摊薄成一个没有意义的平均数。
-    """
+def _quant(snapshots: list[dict], events: list[dict], ch: str, kinds: tuple) -> dict:
     first_ev: dict[int, float] = {}
     for e in events:
         if e["kind"] in kinds:
             first_ev.setdefault(int(e["seg_id"]), float(e["t"]))
     first_vis: dict[int, float] = {}
     for s_ in snapshots:
-        if not s_[ch]:
+        if not s_[ch] or s_["vis"] <= VISIBLE_EPS:
             continue
         if ch == "dst" and not s_["dst"].strip("… ."):
             continue
         first_vis.setdefault(s_["seg"], s_["t"])
-    xs = [
-        round((first_vis[seg] - t) * 1000, 1)
-        for seg, t in sorted(first_ev.items())
-        if seg in first_vis
-    ]
+    xs = sorted(round((first_vis[seg] - t) * 1000, 1)
+                for seg, t in first_ev.items() if seg in first_vis)
     if not xs:
         return {"n": 0}
-    xs_sorted = sorted(xs)
     return {
         "n": len(xs),
-        "p50_ms": round(xs_sorted[len(xs_sorted) // 2], 1),
-        "p90_ms": round(xs_sorted[min(len(xs_sorted) - 1, int(len(xs_sorted) * 0.9))], 1),
-        "max_ms": round(xs_sorted[-1], 1),
-        "per_seg": xs,
-    }
-
-
-def _handover(snapshots: list[dict], ticks: list[float]) -> dict:
-    """字幕条上「上一句 → 下一句」的交接时长。
-
-    对每一段，找它**最后一次可见**的拍，减去**下一段第一次可见**的拍：
-    正数 = 两句同时在屏幕上待了这么久（够读）；负数 = 中间断了，观众读到一半没了。
-    """
-    vis: dict[int, list[float]] = {}
-    for s_ in snapshots:
-        if s_["view"] != "overlay":
-            continue
-        vis.setdefault(s_["seg"], []).append(s_["t"])
-    segs = sorted(vis)
-    out: list[float] = []
-    for cur, nxt in zip(segs, segs[1:]):
-        end = max(vis[cur])
-        start = min(vis[nxt])
-        # 直接记"结束 − 开始"：正数=同屏多久，负数=中间空档多久（越负越糟）
-        out.append(round(end - start, 2))
-    if not out:
-        return {"n": 0}
-    out_sorted = sorted(out)
-    return {
-        "n": len(out),
-        "p50_s": out_sorted[len(out_sorted) // 2],
-        "min_s": out_sorted[0],
-        "max_s": out_sorted[-1],
-        "gap_count": sum(1 for x in out if x < 0),
+        "p50_ms": xs[len(xs) // 2],
+        "p90_ms": xs[min(len(xs) - 1, int(len(xs) * 0.9))],
+        "max_ms": xs[-1],
     }
 
 
 def _by_tick(snapshots: list[dict], ticks: list[float]) -> list[list[dict]]:
-    """按拍把快照分组（快照的 t 就是拍时间）。"""
     buckets: dict[float, list[dict]] = {t: [] for t in ticks}
     for s in snapshots:
         buckets.setdefault(s["t"], []).append(s)
@@ -302,68 +333,22 @@ def _by_tick(snapshots: list[dict], ticks: list[float]) -> list[list[dict]]:
 
 # --------------------------------------------------------------------- 回放
 def load_script(path: Path) -> list[dict]:
+    """读事件流。
+
+    **只按时间稳定排序，不再按事件种类重排**：同一毫秒里 partial 与 final 的先后
+    是抓取时真实发生的顺序，重排会改变"先占位还是先定稿"，测出来的改写次数就变了。
+    """
     out = []
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line:
             out.append(json.loads(line))
-    out.sort(key=lambda r: (r["t"], 0 if r["kind"] == "partial" else 1))
+    out.sort(key=lambda r: r["t"])      # Python 排序稳定，等时刻保持文件顺序
     return out
-
-
-def apply_script(app, script: list[dict], seg_offset: int = 0, keep_shots: Path | None = None):
-    """把事件流按拍喂进两个视图，返回 (逐拍快照, 拍时间, 事件列表)。"""
-    from echobridge.events import Event
-
-    panel, overlay = app.panel, app.overlay
-    end = max((e["t"] for e in script), default=0.0) + 0.6
-    n_ticks = int(end / TICK) + 1
-    ticks = [round(k * TICK, 3) for k in range(n_ticks)]
-    snapshots: list[dict] = []
-    idx = 0
-    active: int | None = None
-    plan = _resize_plan(app)
-
-    for k, t in enumerate(ticks):
-        touched = False
-        while idx < len(script) and script[idx]["t"] <= t:
-            e = script[idx]
-            idx += 1
-            if not e.get("text") and e["kind"] not in ("sealed",):
-                continue
-            ev = Event(
-                kind=e["kind"],
-                seg_id=int(e["seg_id"]) + seg_offset,
-                text=e.get("text", ""),
-                t=t,
-                meta=dict(e.get("meta") or {}),
-            )
-            panel.apply_event(ev)
-            overlay.apply_event(ev)
-            if ev.kind in ("partial", "final"):
-                active = ev.seg_id
-            touched = True
-
-        # 手动触发窗口/字号变化，覆盖"缩放后不裁切"这条
-        for _name, at, fn in plan:
-            if abs(t - at) < TICK / 2:
-                fn()
-                touched = True
-
-        if touched:
-            _flush(app)
-        # 截图必须在刷完之后：否则拍到的是上一拍的画面
-        if _shots_at(keep_shots, t):
-            _grab(app, keep_shots, t)
-        snapshots.extend(_snapshot(app, t, active))
-
-    return snapshots, ticks, script
 
 
 def _resize_plan(app):
     """固定脚本里的缩放/字号动作。时间点写死，保证可复现。"""
-    from echobridge.ui.textflow import BLOCK_SENTENCES  # noqa: F401  (只做可用性检查)
-
     def narrow():
         app.cfg.ui.overlay_width = 720
         app.overlay.apply_ui_settings()
@@ -381,11 +366,59 @@ def _resize_plan(app):
         app.overlay.apply_ui_settings()
 
     return [
-        ("overlay 720", 12.0, narrow),
-        ("overlay 1536", 20.0, widen),
-        ("字号 40", 28.0, font_up),
-        ("字号 31", 34.0, font_down),
+        ("overlay→720", 12.0, narrow),
+        ("overlay→1536", 20.0, widen),
+        ("字号→40", 28.0, font_up),
+        ("字号→31", 34.0, font_down),
     ]
+
+
+def apply_script(app, script: list[dict], seg_offset: int = 0, shots: Path | None = None,
+                 scroll_probe: float | None = None):
+    """结构回放：按拍投递 + 立即刷新 + 读几何。返回 (逐拍快照, 拍时间, 事件)。"""
+    from echobridge.events import Event
+
+    panel, overlay = app.panel, app.overlay
+    end = max((e["t"] for e in script), default=0.0) + 0.6
+    ticks = [round(k * TICK, 3) for k in range(int(end / TICK) + 1)]
+    snapshots: list[dict] = []
+    idx = 0
+    active: int | None = None
+    plan = _resize_plan(app)
+
+    for t in ticks:
+        touched = False
+        op: str | None = None
+        while idx < len(script) and script[idx]["t"] <= t:
+            e = script[idx]
+            idx += 1
+            if not e.get("text") and e["kind"] not in ("sealed",):
+                continue
+            ev = Event(kind=e["kind"], seg_id=int(e["seg_id"]) + seg_offset,
+                       text=e.get("text", ""), t=t, meta=dict(e.get("meta") or {}))
+            panel.apply_event(ev)
+            overlay.apply_event(ev)
+            if e["kind"] in ("partial", "final"):
+                active = int(e["seg_id"]) + seg_offset
+            touched = True
+
+        for name, at, fn in plan:
+            if abs(t - at) < TICK / 2:
+                fn()
+                op = name
+                touched = True
+
+        # 模拟用户上翻：之后来的字不许把视口拉回去
+        if scroll_probe is not None and abs(t - scroll_probe) < TICK / 2:
+            panel.scroll.verticalScrollBar().setValue(0)
+            touched = True
+
+        if touched:
+            _flush(app)
+        if _shots_at(shots, t):
+            _grab(app, shots, t)
+        snapshots.extend(_snapshot(app, t, active, op))
+    return snapshots, ticks, script
 
 
 def _shots_at(dir_: Path | None, t: float) -> bool:
@@ -398,9 +431,10 @@ def _grab(app, dir_: Path, t: float) -> Path:
     * 字幕条是半透明无边框窗（`WA_TranslucentBackground`），`grab()` 会把前后两帧
       叠在一起，看上去像"两行字压着"——那是截图假象，同一时刻的控件几何并不重叠；
     * 主面板包着 `QScrollArea`，整个窗口 `render()` 会把滚动区里的子控件**重复绘制**
-      一遍（上一版截图就是这个样子）。
+      一遍。
 
     所以主面板**逐块合成**：每个 `SegmentItem` 单独 render 到自己的 y 上。
+    这是**内容样例**，不能代替视口证据（视口坐标另记在快照里）。
     """
     items = [i for i in app.panel._flat if i.isVisible()]
     w = app.panel.scroll.widget()
@@ -425,77 +459,88 @@ def _grab(app, dir_: Path, t: float) -> Path:
 
 
 def _flush(app) -> None:
-    """把定时器该做的事立刻做掉：这样"一拍"就是一次确定的刷新。"""
+    """把定时器该做的事立刻做掉：结构回放里"一拍"= 一次确定的刷新。"""
     app.panel._flush_dirty()
     app.overlay._flush_dirty()
     app.overlay._flush_layout()
     app.app.processEvents()
 
 
-def _snapshot(app, t: float, active: int | None = None) -> list[dict]:
-    from PySide6.QtCore import QRect
-
-    out: list[dict] = []
+def _snapshot(app, t: float, active: int | None = None, op: str | None = None) -> list[dict]:
     panel, overlay = app.panel, app.overlay
-    visible_ids = overlay._visible_ids
+    # **必须先强制布局收敛再读几何**：`processEvents()` 之后仍可能是"半算完"的状态，
+    # 读到的 y 比最终值小几十像素，于是下一拍又"跳回去"——那是假的。
+    # 实测 750 拍里有 6 拍会这样，足够制造几十次幽灵跳动。
+    panel.stream.activate()
+    overlay.box.activate()
+    scroll = panel.scroll.verticalScrollBar()
+    viewport = panel.scroll.viewport()
+    text_width = panel._text_width()
+    out: list[dict] = []
 
-    # ---- 主面板：内容坐标系里的块 ----
     for item in panel._flat:
         if not item.isVisible():
             continue
         g = item.geometry()
-        out.append(
-            _row(
-                t, "panel", item.seg_id, panel._blocks.get(item.seg_id, []).index(item),
-                item.src.text(), item.dst.text(), g.y(), g.height(), g.width(),
-                clip=_clipped(item.src, g.width()) or _clipped(item.dst, g.width()),
-                outside=False,
-                overlap=False,
-                visible=True,
-                active=item.seg_id == active,
-            )
-        )
+        y_view = item.mapTo(viewport, QPoint(0, 0)).y()
+        out.append(_row(
+            t, "panel", item.seg_id, panel._blocks.get(item.seg_id, []).index(item),
+            item.src.text(), item.dst.text(),
+            y_content=g.y(), y_view=y_view, h=g.height(), w=g.width(),
+            vis=_visible_ratio(y_view, g.height(), viewport.height()),
+            clip=_clipped(item.src, g.width()) or _clipped(item.dst, g.width()),
+            outside=y_view + g.height() > viewport.height(),
+            overlap=False, active=item.seg_id == active, op=op,
+            scroll=scroll.value(), scroll_max=scroll.maximum(),
+            scroll_visible=scroll.maximum() > 0, text_width=text_width,
+        ))
 
-    # ---- 字幕条：只看真正显示的块 ----
-    rects: list[tuple[QRect, int]] = []
+    rects = []
     for row in overlay._flat:
-        if id(row) not in visible_ids:
+        if id(row) not in overlay._visible_ids:
             continue
         g = row.geometry()
-        rects.append((QRect(g), id(row)))
-        bottom = g.y() + g.height()
-        out.append(
-            _row(
-                t, "overlay", row.seg_id, overlay._blocks.get(row.seg_id, []).index(row),
-                row.src.text(), row.dst.text(), g.y(), g.height(), g.width(),
-                clip=_clipped(row.src, g.width()) or _clipped(row.dst, g.width()),
-                outside=bottom > overlay.height() - 1,
-                overlap=_hits_buttons(overlay, g),
-                visible=True,
-                active=row.seg_id == active,
-            )
-        )
-    # 块与块重叠
+        y_view = row.mapTo(overlay, QPoint(0, 0)).y()
+        rects.append(g)
+        out.append(_row(
+            t, "overlay", row.seg_id, overlay._blocks.get(row.seg_id, []).index(row),
+            row.src.text(), row.dst.text(),
+            y_content=g.y(), y_view=y_view, h=g.height(), w=g.width(),
+            vis=_visible_ratio(y_view, g.height(), overlay.height() - 1),
+            clip=_clipped(row.src, g.width()) or _clipped(row.dst, g.width()),
+            outside=y_view + g.height() > overlay.height() - 1,
+            overlap=_hits_buttons(overlay, g), active=row.seg_id == active, op=op,
+            scroll=0, scroll_max=0, scroll_visible=False, text_width=overlay._content_width,
+        ))
+
     for i in range(len(rects)):
         for j in range(i + 1, len(rects)):
-            if rects[i][0].intersects(rects[j][0]):
+            if rects[i].intersects(rects[j]):
                 for rec in out:
                     if rec["view"] == "overlay":
                         rec["overlap"] = True
     return out
 
 
-def _row(t, view, seg, idx, src, dst, y, h, w, clip, outside, overlap, visible, active=False) -> dict:
+def _visible_ratio(y: int, h: int, viewport_h: int) -> float:
+    if h <= 0 or viewport_h <= 0:
+        return 0.0
+    top = max(0, y)
+    bottom = min(viewport_h, y + h)
+    return max(0.0, (bottom - top) / h)
+
+
+def _row(t, view, seg, idx, src, dst, y_content, y_view, h, w, vis, clip, outside,
+         overlap, active, op, scroll, scroll_max, scroll_visible, text_width) -> dict:
     return {
         "t": t, "view": view, "seg": int(seg), "idx": int(idx),
-        "text": f"{src}\u0001{dst}", "src": src, "dst": dst,
-        "y": int(y), "h": int(h), "w": int(w),
+        "src": src, "dst": dst,
+        "y_content": int(y_content), "y_view": int(y_view),
+        "h": int(h), "w": int(w), "vis": round(float(vis), 3),
         "clip": bool(clip), "outside": bool(outside), "overlap": bool(overlap),
-        # 字幕条在译文没来时先摆一个「…」占位，那不是译文，不能算"译文已上屏"
-        "visible": visible, "is_mt": bool(dst.strip("… .")),
-        #: 这一块是不是"正在说话的那一段"——历史块被顶动才是问题，
-        #: 当前句自己长高是正常的（它本来就在长）。
-        "active": bool(active),
+        "active": bool(active), "op": op,
+        "scroll": int(scroll), "scroll_max": int(scroll_max),
+        "scroll_visible": bool(scroll_visible), "text_width": int(text_width),
     }
 
 
@@ -518,11 +563,161 @@ def _hits_buttons(overlay, g) -> bool:
     return False
 
 
-# --------------------------------------------------------------------- 入口
-#: 受测字体。offscreen 平台上 `QFontDatabase.families()` 可能是**空的**，
-#: 那样所有汉字都退化成等宽方块：截图是豆腐块，英文宽度也全错。
-#: 这不是被测代码的问题，是测量环境缺字体——所以在这里显式装一份，
-#: 并把装到的字族记进结果，避免拿"错误字体的指标"当结论。
+# --------------------------------------------------------------------- 实时回放
+class PaintProbe(QObject):
+    """记录「某段某通道第一次被绘制」的墙钟时刻。
+
+    绘制事件只是**代理**：它比光子早，比布局晚。报告里必须写成代理量。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.t0 = time.perf_counter()
+        self.first: dict[tuple[int, str], float] = {}
+        self.paints = 0
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if ev.type() != QEvent.Type.Paint:
+            return False
+        name = getattr(obj, "objectName", lambda: "")()
+        ch = "src" if name in ("src", "itemSrc") else ("dst" if name in ("dst", "itemDst") else "")
+        if not ch:
+            return False
+        seg = None
+        parent = obj.parent()
+        for _ in range(4):
+            if parent is None:
+                break
+            seg = getattr(parent, "seg_id", None)
+            if seg is not None:
+                break
+            parent = parent.parent()
+        if seg is None:
+            return False
+        self.paints += 1
+        self.first.setdefault((int(seg), ch), time.perf_counter() - self.t0)
+        return False
+
+
+def replay_realtime(app, script: list[dict], at: float, dur: float,
+                    frames: Path | None = None, fps: int = 10,
+                    seg_offset: int = 0) -> dict:
+    """按记录时刻用**真定时器**投递，不碰内部刷新函数。"""
+    from PySide6.QtCore import QEventLoop
+    from echobridge.events import Event
+
+    panel, overlay = app.panel, app.overlay
+    for e in script:                     # 预热到窗口起点
+        if e["t"] >= at:
+            break
+        ev = Event(kind=e["kind"], seg_id=int(e["seg_id"]) + seg_offset,
+                   text=e.get("text", ""), meta=dict(e.get("meta") or {}))
+        panel.apply_event(ev)
+        overlay.apply_event(ev)
+    app.app.processEvents()
+
+    probe = PaintProbe()
+    app.app.installEventFilter(probe)
+    loop = QEventLoop()
+    queue = [e for e in script if at <= e["t"] < at + dur]
+    start = time.perf_counter()
+    sent: list[tuple[float, dict]] = []
+    if frames:
+        frames.mkdir(parents=True, exist_ok=True)
+        for old in frames.glob("frame_*.png"):
+            old.unlink()
+
+    ticker = QTimer()
+    ticker.setInterval(5)
+
+    def _on_tick() -> None:
+        now = time.perf_counter() - start
+        while queue and queue[0]["t"] - at <= now:
+            e = queue.pop(0)
+            ev = Event(kind=e["kind"], seg_id=int(e["seg_id"]) + seg_offset,
+                       text=e.get("text", ""), meta=dict(e.get("meta") or {}))
+            panel.apply_event(ev)
+            overlay.apply_event(ev)
+            sent.append((time.perf_counter(), e))
+        if not queue and now > dur:
+            loop.quit()
+
+    ticker.timeout.connect(_on_tick)
+    ticker.start()
+
+    grabber = None
+    if frames:
+        grabber = QTimer()
+        grabber.setInterval(int(1000 / max(1, fps)))
+        counter = {"i": 0}
+
+        def _frame() -> None:
+            pm = QPixmap(overlay.size())
+            pm.fill(Qt.GlobalColor.transparent)
+            overlay.render(pm)
+            pm.save(str(frames / f"frame_{counter['i']:04d}.png"))
+            counter["i"] += 1
+
+        grabber.timeout.connect(_frame)
+        grabber.start()
+
+    QTimer.singleShot(int(dur * 1000) + 200, loop.quit)
+    loop.exec()
+    ticker.stop()
+    if grabber:
+        grabber.stop()
+    app.app.removeEventFilter(probe)
+
+    lat: dict[str, list[float]] = {"src": [], "dst": []}
+    seen: set[tuple[int, str]] = set()
+    for ts, e in sent:
+        ch = "src" if e["kind"] in ("partial", "final") else "dst"
+        key = (int(e["seg_id"]) + seg_offset, ch)
+        if key in seen:
+            continue
+        seen.add(key)
+        first = probe.first.get(key)
+        if first is None:
+            continue
+        lat[ch].append(round((first - (ts - start)) * 1000, 1))
+
+    def _stat(xs: list[float]) -> dict:
+        if not xs:
+            return {"n": 0}
+        xs = sorted(xs)
+        return {"n": len(xs), "p50_ms": xs[len(xs) // 2],
+                "max_ms": xs[-1], "values": xs}
+
+    return {
+        "window": {"from_s": at, "dur_s": dur, "fps": fps},
+        "sent_events": len(sent),
+        "paints": probe.paints,
+        "paint_latency": {"src": _stat(lat["src"]), "dst": _stat(lat["dst"])},
+        "frames": len(list(frames.glob("frame_*.png"))) if frames else 0,
+    }
+
+
+def contact_sheet(frames_dir: Path, out: Path, cols: int = 6, scale: float = 0.45) -> Path | None:
+    """把帧序列拼成一张对照图（环境里没有 ffmpeg，录屏以帧序列 + 拼图呈现）。"""
+    files = sorted(frames_dir.glob("frame_*.png")) if frames_dir else []
+    if not files:
+        return None
+    sample = QPixmap(str(files[0]))
+    tw, th = max(1, int(sample.width() * scale)), max(1, int(sample.height() * scale))
+    rows = (len(files) + cols - 1) // cols
+    sheet = QPixmap(cols * tw, rows * th)
+    sheet.fill(QColor("#20242c"))
+    painter = QPainter(sheet)
+    for i, f in enumerate(files):
+        pm = QPixmap(str(f)).scaled(tw, th, Qt.AspectRatioMode.KeepAspectRatio,
+                                    Qt.TransformationMode.SmoothTransformation)
+        painter.drawPixmap((i % cols) * tw, (i // cols) * th, pm)
+    painter.end()
+    sheet.save(str(out))
+    return out
+
+
+# --------------------------------------------------------------------- 装配
 _FONT_FILES = (
     r"C:/Windows/Fonts/msyh.ttc",
     r"C:/Windows/Fonts/msyh.ttf",
@@ -571,10 +766,27 @@ def make_app():
     if CONFIG_PATH.exists():
         shutil.copy2(CONFIG_PATH, dst)
     cfg = AppConfig.load(dst)
-    cfg.save = lambda *a, **kw: None          # 双保险：不写盘
+    cfg.save = lambda *a, **kw: None
 
     ctx = _Ctx(cfg, qapp, ControlPanel(cfg), Overlay(cfg))
-    ctx.font = {"family": family, "loaded": loaded, "families": len(QFontDatabase.families())}
+    screen = qapp.primaryScreen()
+    ctx.env = {
+        "font_family": family,
+        "font_loaded": loaded,
+        "font_families": len(QFontDatabase.families()),
+        "dpi": round(screen.logicalDotsPerInch(), 1) if screen else 0,
+        "screen": f"{screen.size().width()}x{screen.size().height()}" if screen else "",
+        "ui": {
+            "stream_font_px": cfg.ui.stream_font_px,
+            "stream_block_lines": cfg.ui.stream_block_lines,
+            "overlay_font_px": cfg.ui.overlay_font_px,
+            "overlay_src_px": getattr(cfg.ui, "overlay_src_px", 0),
+            "overlay_width": cfg.ui.overlay_width,
+            "overlay_height": getattr(cfg.ui, "overlay_height", 0),
+            "history_lines": cfg.ui.history_lines,
+            "show_source": cfg.ui.show_source,
+        },
+    }
     return ctx
 
 
@@ -590,14 +802,42 @@ def reset(app) -> None:
     app.overlay.resize(app.overlay.overlay_w, 267)
 
 
-def run_one(app, fixture: Path, shots: Path | None = None) -> dict:
+def freeze(path: Path, env: dict, ops: list[list]) -> dict:
+    return {
+        "fixture": path.name,
+        "fixture_sha256": hashlib.sha256(path.read_bytes()).hexdigest()[:16],
+        "tick_ms": int(TICK * 1000),
+        "ops": ops,
+        "env": env,
+    }
+
+
+def run_one(app, fixture: Path, shots: Path | None = None,
+            scroll_probe: float | None = None) -> dict:
     reset(app)
     script = load_script(fixture)
-    snaps, ticks, events = apply_script(app, script, keep_shots=shots)
+    snaps, ticks, events = apply_script(app, script, shots=shots, scroll_probe=scroll_probe)
     m = summarize(snaps, ticks, events)
-    m["fixture"] = fixture.name
+    m["freeze"] = freeze(fixture, app.env, [[n, at] for n, at, _ in _resize_plan(app)])
     m["events"] = len(script)
+    if scroll_probe is not None:
+        m["scroll_probe"] = _scroll_probe(snaps, scroll_probe)
     return m
+
+
+def _scroll_probe(snapshots: list[dict], at: float) -> dict:
+    """上翻之后，自动贴底有没有把视口抢回去。"""
+    after = [s for s in snapshots if s["view"] == "panel" and s["t"] > at]
+    if not after:
+        return {"n": 0}
+    values = sorted({s["scroll"] for s in after})
+    maximum = max(s["scroll_max"] for s in after)
+    return {
+        "n": len(after),
+        "after_values": values[:6],
+        "max": maximum,
+        "pulled_back": bool(maximum) and any(v >= maximum - 8 for v in values),
+    }
 
 
 def main() -> int:
@@ -606,6 +846,11 @@ def main() -> int:
     ap.add_argument("--out", default=str(ROOT / "docs/quality/ui_baseline/results"))
     ap.add_argument("--label", default="baseline")
     ap.add_argument("--shots", action="store_true")
+    ap.add_argument("--scroll-probe", type=float, default=None,
+                    help="在这一秒模拟用户上翻，之后检查视口是否被抢回底部")
+    ap.add_argument("--realtime-stem", default="")
+    ap.add_argument("--realtime-at", type=float, default=10.0)
+    ap.add_argument("--realtime-dur", type=float, default=8.0)
     args = ap.parse_args()
 
     fixtures = sorted(Path(args.fixtures).glob("*.jsonl"))
@@ -614,9 +859,6 @@ def main() -> int:
         return 2
 
     app = make_app()
-    app.panel.show()
-    app.overlay.show()
-    app.app.processEvents()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     results = {}
@@ -625,34 +867,55 @@ def main() -> int:
         if args.shots:
             shots = ROOT / "docs/quality/ui_baseline/shots" / f"{args.label}_{f.stem}"
             shots.mkdir(parents=True, exist_ok=True)
-        m = run_one(app, f, shots)
+        m = run_one(app, f, shots, args.scroll_probe)
         results[f.stem] = m
         print(f"\n=== {f.stem}  {m['duration_s']}s / {m['ticks']} 拍 / {m['events']} 事件")
         for view in VIEWS:
             v = m[view]
-            print(f"  {view:8s} 块 {v['blocks']:3d}  停留 {v['dwell_avg_s']:4.1f}s"
-                  f"  跳动 当前句 {v['jump_active']['count']:3d}"
-                  f"/历史块 {v['jump_settled']['count']:3d}"
-                  f"/其中定稿后 {v['jump_sealed']['count']:3d}"
-                  f"（最大 {v['jump_max_px']:3d}px）"
+            j = v["jump"]
+            print(f"  {view:8s} 块 {v['blocks']:3d}  可见比 {v['visible_block_ratio']:.0%}"
+                  f"  停留 {v['dwell_avg_s']:4.1f}s"
+                  f"  跳动[屏上 {j['visible']['count']:3d} 次"
+                  f"（历史 {j['visible_settled']['count']:3d}）/{j['visible']['avg_px']:.0f}px"
+                  f" 缩放 {j['op']['count']:3d}"
+                  f" 滚动 {j['scroll']['count']:3d}"
+                  f" 屏外 {j['offscreen']['count']:3d}"
+                  f" 仅内容 {j['content_only']['count']:3d}]"
                   f"  裁切 {v['clip_rate']:5.1%}  越界 {v['outside_rate']:5.1%}")
             for ch, name in (("src", "原文"), ("dst", "译文")):
                 c = v[ch]
-                print(f"           {name} 追加 {c['added_chars']:5d} 字"
-                      f" / {c['append']:3d} 次   改写 {c['rewrite_chars']:4d} 字"
-                      f" / {c['rewrite']:3d} 次（单次最大 {c['max_rewrite_chars']:3d}）"
-                      f"   改写占比 {c['rewrite_ratio']:6.1%}")
-        oc = m["occlusion"]
-        ho = oc["handover_s"]
-        print(f"  历史遮挡 平均 {oc['hidden_avg']} 段 / 最多 {oc['hidden_max']} 段"
-              f" | 上下句交接 p50 {ho.get('p50_s', '-')}s  最小 {ho.get('min_s', '-')}s"
-              f"  断档 {ho.get('gap_count', '-')}/{ho.get('n', '-')}")
-        print(f"  跨视图块数不一致 {m['cross_view']['block_count_mismatch']}"
-              f"/{m['cross_view']['segments_compared']}")
-        for ch, name in (("first_src", "原文上屏"), ("first_mt", "译文上屏")):
-            l = m['ui_latency'][ch]
-            print(f"  {name}延迟 p50 {l.get('p50_ms', '-')}ms  p90 {l.get('p90_ms', '-')}ms"
-                  f"  max {l.get('max_ms', '-')}ms  (n={l['n']})")
+                print(f"           {name} 追加 {c['added_chars']:5d} 字 / {c['append']:3d} 次"
+                      f"   改写 {c['rewrite_chars']:4d} 字 / {c['rewrite']:3d} 次"
+                      f"（最大 {c['max_rewrite_chars']:3d}）  占比 {c['rewrite_ratio']:6.1%}")
+        h = m["occlusion"]["handover"]
+        print(f"  交接：同屏 {h['overlap_count']} / 无缝替换 {h['replace_count']}"
+              f" / 空拍 {h['gap_count']}（最长 {h['gap_max_s']}s）"
+              f" / 旧句重现 {h['reappear_count']}  (段 {h['segments']})")
+        sq = m["sample_quantization"]
+        print(f"  采样量化差 原文 p50 {sq['src'].get('p50_ms', '-')}ms"
+              f" / 译文 p50 {sq['dst'].get('p50_ms', '-')}ms（不是 UI 延迟）")
+        if "scroll_probe" in m:
+            sp = m["scroll_probe"]
+            print(f"  上翻探针：视口取值 {sp['after_values']}  被抢回底部 {sp['pulled_back']}")
+
+    if args.realtime_stem:
+        f = next((x for x in fixtures if x.stem == args.realtime_stem), None)
+        if f is None:
+            print(f"找不到实时回放素材：{args.realtime_stem}", file=sys.stderr)
+            return 2
+        reset(app)
+        frames = ROOT / "docs/quality/ui_baseline/shots" / f"{args.label}_{f.stem}_frames"
+        rt = replay_realtime(app, load_script(f), args.realtime_at, args.realtime_dur, frames)
+        results[f"{f.stem}::realtime"] = rt
+        print(f"\n=== 实时回放 {f.stem}  {args.realtime_at}s 起 {args.realtime_dur}s")
+        for ch, name in (("src", "原文"), ("dst", "译文")):
+            lat = rt["paint_latency"][ch]
+            print(f"  {name} 事件→首次绘制 p50 {lat.get('p50_ms', '-')}ms"
+                  f"  max {lat.get('max_ms', '-')}ms  (n={lat['n']})")
+        print(f"  绘制次数 {rt['paints']}  帧 {rt['frames']}")
+        sheet = contact_sheet(frames, frames.parent / f"{frames.name}_sheet.png")
+        if sheet:
+            print(f"  拼图 {sheet}")
 
     path = out / f"{args.label}.json"
     path.write_text(json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8")

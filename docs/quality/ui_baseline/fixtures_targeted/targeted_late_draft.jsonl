@@ -1,0 +1,6 @@
+{"t": 0.4, "kind": "final", "seg_id": 1, "text": "各位同事，今天上午我们讨论三件事情。", "meta": {"rev": 1, "placeholder": true, "closed": true}}
+{"t": 1.0, "kind": "final", "seg_id": 1, "text": "各位同事，今天上午我们讨论四件事情。", "meta": {"rev": 2, "closed": true}}
+{"t": 1.5, "kind": "draft_translation", "seg_id": 1, "text": "Colleagues, we will discuss three things this morning.", "meta": {"rev": 2}}
+{"t": 2.7, "kind": "translation", "seg_id": 1, "text": "Colleagues, we will discuss four matters this morning.", "meta": {"rev": 3}}
+{"t": 3.1, "kind": "sealed", "seg_id": 1, "text": "", "meta": {}}
+{"t": 4.1, "kind": "draft_translation", "seg_id": 1, "text": "(late) three things this morning", "meta": {"rev": 1}}
