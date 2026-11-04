@@ -781,6 +781,42 @@ GUI 未接线。全量 382 passed / 2 xfailed（引用提交结果，收尾轮�
 并把"文字被改写"单列一类。
 
 全量 **446 passed / 2 xfailed**；界面回归 34 pass / 1 skip。
+
+### P3-A 收尾：投递后的清理也按登记归属（复核阻断项）
+
+`settle_after` 修好了，但投递链末尾还留着无条件 `drop_event()`：
+10ms、20ms 各投一次相同 partial，第二次"模型未变"把第一次仍等 50ms 刷新的登记删掉，
+主面板延迟样本从 1 条变 0 条；字幕条投递当下"还没显示"也会提前取消来源。
+
+改法：`note_event` 的 token 现在按**视图**存成 `owned` 字典，
+`drop_event(..., token)` 只撤"本次新建且仍归自己管"的那条；重复 partial 没有 token → 一条不撤。
+**字幕条是否隐藏不在投递当下判断**：等刷新完成后，在 `summarize_dispatch` 里给
+`unconsumed_events` 标 `still_visible`，不再悄悄删。
+两条经过完整投递链的反例（`tests/test_ui_replay_chain.py`）钉住：
+相同 partial 保住最早来源、新行首次刷新后字幕条仍拿到来源。
+
+### P3-B：英文字幕条末行裁切（B 的第一刀）
+
+英文 fixture **t=62.60s** 出现首个 `clip=True`（344 字译文、8 行）。
+现场：`overlay_height=267` → `_manual_h=True`，`history_lines=1` → `_shown=1`，
+译文标签停在 **152px**（实际要 312px），窗口 267 而内容要 436。
+
+两处根因：① `_trim_rows()` 的 `while _shown > 1 and ...` 短路，
+`_content_height()` 没人调（它才是给标签重新钉高度的地方）；
+② `_fit_height()` 见 `_manual_h` 直接 return，窗口不肯长高。
+
+改法（`overlay.py`）：`_fit_height` 先算 `need`（顺带刷标签），手动高度当**下限**，
+内容变长就跟着长、变短回到用户高度；`FIT_CLIP_FIX`（`EB_UI_FIT_CLIP=0` 关）作回滚开关。
+另在 `SubtitleRow.fit_height` 里先松开 `setFixedHeight` 留下的 min/max 高度，
+否则 `heightForWidth()` 被旧高度钉住，译文变短后窗口缩不回去。
+
+证据（`docs/quality/STAGE3_REVIEW_B_CLIP.md`）：同一时刻帧图改前半截字 → 改后末行完整；
+英文全素材裁切率 **1.5% → 0%**，越界/遮挡 0%，中英块数、停留、改写次数与采样量化差不变；
+真定时器逐次更新 p50 中文 62.5ms / 英文 10.0ms，与改前同量级。
+残留：窗口缩到 **720px** 时该句需要的高度超过 `max_h*1.4`，仍越界 100%——
+属"长句独占整窗"（目标 4），要动分块/展示策略，登记为后续项。
+
+全量 **454 passed / 2 xfailed**；界面回归 34 pass / 1 skip。
 ## 一条方法论
 
 这五天反复验证的同一件事：

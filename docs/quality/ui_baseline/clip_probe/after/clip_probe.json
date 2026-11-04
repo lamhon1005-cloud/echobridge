@@ -1,0 +1,118 @@
+{
+ "fixture": "docs\\quality\\ui_baseline\\fixtures\\en_aliyun_baidu.jsonl",
+ "at": 62.6,
+ "fix_on": true,
+ "clip_moment": {
+  "tag": "t62.60",
+  "window": [
+   1536,
+   436
+  ],
+  "content_width": 1490,
+  "max_h": 336,
+  "manual_h": true,
+  "shown": 1,
+  "visible_rows": 1,
+  "rows": [
+   {
+    "seg": 57,
+    "row_h": 370,
+    "src_h": 41,
+    "src_need": 41,
+    "dst_h": 312,
+    "dst_need": 312,
+    "dst_lines": 8,
+    "dst_chars": 344,
+    "dst_tail": "在香港，人们对香港非常乐观，因为\n我认为他们看到了创新。",
+    "clipped": false,
+    "outside": false,
+    "overlap_buttons": false
+   }
+  ],
+  "content_height_after_refresh": 436,
+  "clip_rate": 0.0,
+  "outside_rate": 0.0,
+  "overlap_rate": 0.0
+ },
+ "long_sentence": {
+  "chars": 344,
+  "lines": 8,
+  "tail": "在香港，人们对香港非常乐观，因为\n我认为他们看到了创新。",
+  "clipped": false,
+  "outside": false
+ },
+ "resize": {
+  "720": {
+   "tag": "w720",
+   "window": [
+    720,
+    470
+   ],
+   "content_width": 674,
+   "max_h": 336,
+   "manual_h": true,
+   "shown": 1,
+   "visible_rows": 1,
+   "rows": [
+    {
+     "seg": 57,
+     "row_h": 721,
+     "src_h": 41,
+     "src_need": 41,
+     "dst_h": 663,
+     "dst_need": 663,
+     "dst_lines": 17,
+     "dst_chars": 353,
+     "dst_tail": "在香港，人们对香港非常乐观，因\n为我认为他们看到了创新。",
+     "clipped": false,
+     "outside": true,
+     "overlap_buttons": false
+    }
+   ],
+   "content_height_after_refresh": 787,
+   "clip_rate": 0.0,
+   "outside_rate": 1.0,
+   "overlap_rate": 0.0
+  },
+  "1536": {
+   "tag": "w1536",
+   "window": [
+    1536,
+    436
+   ],
+   "content_width": 1490,
+   "max_h": 336,
+   "manual_h": true,
+   "shown": 1,
+   "visible_rows": 1,
+   "rows": [
+    {
+     "seg": 57,
+     "row_h": 370,
+     "src_h": 41,
+     "src_need": 41,
+     "dst_h": 312,
+     "dst_need": 312,
+     "dst_lines": 8,
+     "dst_chars": 344,
+     "dst_tail": "在香港，人们对香港非常乐观，因为\n我认为他们看到了创新。",
+     "clipped": false,
+     "outside": false,
+     "overlap_buttons": false
+    }
+   ],
+   "content_height_after_refresh": 436,
+   "clip_rate": 0.0,
+   "outside_rate": 0.0,
+   "overlap_rate": 0.0
+  }
+ },
+ "late_translation": {
+  "seg": 57,
+  "text_unchanged": true,
+  "clip_before": 0.0,
+  "clip_after": 0.0,
+  "outside_before": 0.0,
+  "outside_after": 0.0
+ }
+}

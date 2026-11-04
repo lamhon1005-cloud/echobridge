@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication
 from PySide6.QtWidgets import (
@@ -24,6 +26,10 @@ from ..config import AppConfig
 from ..events import Event
 from .textflow import BLOCK_SENTENCES, align_blocks, wrap_lines
 from .theme import overlay_qss
+
+#: 手动高度下"内容长高时把窗口跟着长高"。默认开；`EB_UI_FIT_CLIP=0` 回到旧行为
+#: （用户设过高度就硬钉住，多出来的行直接裁掉）——这是本次改动的回滚开关。
+FIT_CLIP_FIX = os.environ.get("EB_UI_FIT_CLIP", "1") != "0"
 
 
 class SubtitleRow(QWidget):
@@ -78,6 +84,12 @@ class SubtitleRow(QWidget):
         if self._fit_key == key:
             return self.height()
         self._fit_key = key
+        # 先松开上一次钉死的高度：`setFixedHeight()` 会把 QLabel 的
+        # `heightForWidth()` 下限也钉住，译文变短时量到的还是旧高度，
+        # 窗口就永远缩不回去（迟到译文/下一句会被一条空白窗口顶着）。
+        for lab in (self.src, self.dst):
+            lab.setMinimumHeight(0)
+            lab.setMaximumHeight(16777215)
         h = 0
         if self.src.isVisible() and self.src.text():
             self.src.setFixedHeight(max(1, self.src.heightForWidth(width)))
@@ -590,13 +602,23 @@ class Overlay(QWidget):
         return total
 
     def _fit_height(self) -> None:
-        if self._manual_h:
-            # 用户拖过高度：保持他定的尺寸，内容多就裁（顶部对齐，裁句尾）
-            return
-        need = self._content_height()
         # 只剩一句时放宽上限：这时没有"更旧的行"可淘汰，硬压下去
         # 就等于把当前正在说的这句从中间截断——正是要避免的事。
         limit = self.max_h if len(self._visible_ids) > 1 else int(self.max_h * 1.4)
+        if self._manual_h and not FIT_CLIP_FIX:
+            # 旧行为：用户设过高度就硬钉住，多出来的行直接裁掉。
+            return
+        # **必须先算 need**：`_content_height()` 顺带把每行标签钉到当前文本的高度。
+        # 手动模式 + 只剩一行时，`_trim_rows()` 的 while 条件短路，别处不会调它，
+        # 标签就停在上一版的矮高度（实测 152px，实际要 312px），末行直接没了。
+        need = self._content_height()
+        if self._manual_h:
+            # 用户高度当**下限**：内容变长时窗口跟着长高，绝不裁句尾；
+            # 内容变短（迟到译文被替换）再回到用户定的高度。
+            target = max(self.overlay_h, min(need, limit))
+            if self.height() != target:
+                self.resize(self.width(), target)
+            return
         h = max(64, min(need, limit))
         if self.height() != h:
             self.resize(self.width(), h)

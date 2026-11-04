@@ -799,8 +799,17 @@ class PaintProbe(QObject):
         if tok is not None:
             self._tok_key.pop(tok, None)
 
-    def drop_event(self, view: str, seg: int, ch: str, why: str) -> None:
+    def drop_event(self, view: str, seg: int, ch: str, why: str, token: int) -> None:
+        """撤销登记。**必须给本次投递的 token**。
+
+        重复 partial 不会产生新 token，也就不该撤销任何东西——第一次那条登记仍要
+        等 50ms 刷新。旧版无条件 `pop` 会把别人的登记一起删掉，事件来源就丢了。
+        """
         key = (view, int(seg), ch)
+        if self._tok_of.get(key) != token:
+            self.skipped.append({"view": view, "seg": seg, "ch": ch,
+                                 "reason": "not_owned_by_this_dispatch"})
+            return
         self.pending_event.pop(key, None)
         self._forget(key)
         self.skipped.append({"view": view, "seg": seg, "ch": ch, "reason": why})
@@ -988,8 +997,11 @@ def summarize_dispatch(probe: PaintProbe, still_visible=None) -> dict:
         rows[key[0]][key[2]].append(ms)
 
     unclosed = [d.as_dict(probe.base) for d in probe.all if d.state == "open"]
+    unconsumed = probe.unconsumed()
     if still_visible is not None:
         for rec in unclosed:
+            rec["still_visible"] = bool(still_visible(rec["view"], rec["seg"]))
+        for rec in unconsumed:
             rec["still_visible"] = bool(still_visible(rec["view"], rec["seg"]))
 
     return {
@@ -1002,7 +1014,7 @@ def summarize_dispatch(probe: PaintProbe, still_visible=None) -> dict:
         "stale_count": len(probe.stale),
         "skipped": probe.skipped[:10],
         "skipped_count": len(probe.skipped),
-        "unconsumed_events": probe.unconsumed()[:10],
+        "unconsumed_events": unconsumed[:10],
         "unclosed": unclosed[:10],
         "dispatch_table": [d.as_dict(probe.base) for d in probe.all],
     }
@@ -1225,21 +1237,23 @@ def replay_realtime(app, script: list[dict], at: float, dur: float,
         # **事件时刻必须先落账，再 apply_event**：译文走立即重排，`apply_event` 里就会
         # 调 `set_target`；反过来做的话，钩子先跑、拿不到事件时刻，只能记成"无来源更新"，
         # 事件时刻还会残留下来污染下一次（上一版 −2616ms 就是这么来的）。
-        tokens = [
-            tok for view in ("panel", "overlay")
-            if (tok := probe.note_event(view, seg, ch, now)) is not None
-        ]
+        owned: dict[str, int] = {}
+        for view in ("panel", "overlay"):
+            tok = probe.note_event(view, seg, ch, now)
+            if tok is not None:
+                owned[view] = tok
         panel.apply_event(ev)
         overlay.apply_event(ev)
         # partial 走 50ms 批处理，这一刻没写是正常的；其它事件是立即重排，
         # 一块都没写就说明"这次事件没有可见变化"。**只结案自己建的登记**。
-        probe.settle_after(tokens, immediate=e["kind"] != "partial")
-        # 模型里没变 / 字幕条根本不显示这一段 → 撤销登记，别让它变成"无来源"
-        for view in ("panel", "overlay"):
+        probe.settle_after(list(owned.values()), immediate=e["kind"] != "partial")
+        # 只撤销**本次自己新建**、且模型确实没变的那条。
+        # 重复 partial 没有 token → 一条都不撤，最早的起点继续等刷新。
+        for view, tok in owned.items():
             if _view_text(app, view, seg, ch) == before[view]:
-                probe.drop_event(view, seg, ch, "model_unchanged")
-            elif view == "overlay" and not _overlay_shows(app, seg):
-                probe.drop_event(view, seg, ch, "not_in_overlay")
+                probe.drop_event(view, seg, ch, "model_unchanged", tok)
+        # **不在这里判断字幕条是否显示**：投递当下第一次刷新还没跑，"尚未显示"
+        # 本来就是正常状态。显示与否等刷新完成后，在汇总里按可见性标注。
         dispatched.append({
             "t_ms": round((now - start) * 1000, 2),
             "kind": e["kind"], "seg": seg, "chars": len(e.get("text", "")),
@@ -1392,7 +1406,9 @@ def make_app():
     from echobridge.ui.overlay import Overlay
     from echobridge.ui.panel import ControlPanel
 
-    qapp = QApplication(sys.argv)
+    # 测试里可能已经有 QApplication（别的用例先建了），复用它；
+    # 否则 Qt 会抛 "Please destroy the QApplication singleton" 。
+    qapp = QApplication.instance() or QApplication(sys.argv)
     loaded = []
     for path in _FONT_FILES:
         if not Path(path).exists():
