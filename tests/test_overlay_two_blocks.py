@@ -1,8 +1,13 @@
 """P3-B 第三步：两展示块（`history_lines=2`）在真实控件上的行为。
 
 这里是**单变量对照**，不是新产品行为：
-- 产品默认值仍是 `history_lines=1`，本文件只是用 `AppConfig` 把配置改掉再建控件；
+- 代码缺省 `history_lines=3`、仓库当前保存配置 `1`，两者本轮都不改（也不必相等）；
+  本文件只是用 `AppConfig` 把配置改掉再建控件，验的是"配成 N 就是 N 块"；
 - 不新增开关、不改事件契约、不改分块。
+
+用词：**展示块** = 字幕条上一个显示单元（`SubtitleRow`，内部可折成多行文字），
+**UI 行** = `seg_id`，**视觉文本行** = 展示块内部被 `\n` 分开的文字行。
+本文件说"两块"指两个**展示块**，不说"两句"。
 
 三条要钉住的事：
 1. 高度够时两块真的同屏（旧句留在上面，读者有对照）；
@@ -86,8 +91,12 @@ def test_two_blocks_stay_visible_when_height_allows(qapp):
     ov.close()
 
 
-def test_default_is_still_one_block(qapp):
-    """产品默认值不动：不传 history 时只留一块。"""
+def test_configured_history_one_shows_single_block(qapp):
+    """配成 1 就只有一块（与仓库当前保存配置一致）。
+
+    注意别写成"产品默认值 1"：`AppConfig()` 的缺省值是 **3**，
+    `config.json` 里存的是 **1**，两者不必相等，本轮都没改。
+    """
     ov = _board(qapp, history=1, height=400)
     _say(ov, qapp, 1, "final", SHORT_A, rev=1, closed=True)
     _say(ov, qapp, 2, "final", SHORT_B, rev=1, closed=True)

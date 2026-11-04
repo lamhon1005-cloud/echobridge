@@ -133,11 +133,16 @@ def _bucket_stats(hits: dict[str, list[int]]) -> dict:
 
 
 def multi_block(snapshots: list[dict], ticks: list[float]) -> dict:
-    """字幕条上「同时有几块」——两块策略能不能稳住就看这个。
+    """字幕条上「同时有几个展示块」。
 
-    逐拍数：可见段数、配置想要几块（`want`）、预算裁完实留几块（`shown`）。
-    `trim_ratio` 是"想要 2 块、被高度预算裁到 1 块"的拍占比：
-    这就是"高度不够时历史块先退出"的实际发生频率。
+    用词：**展示块** = `SubtitleRow`（内部可折成多行文字）；**UI 行** = `seg_id`。
+    逐拍数：可见展示块数、配置想要几块（`want`）、预算裁完实留几块（`shown`）、
+    这一拍实际存在几块（`avail`）。
+
+    `trim_ratio` = "实际有 ≥2 块可用、却被高度预算退到 1 块"的拍占比。
+    **`1 - trim_ratio` 不是"第二块保留率"**：它的补集里还包含"本来只有一块可用"的拍，
+    那些拍没有第二块可留，却会被算进这 100%。要真正的保留率，
+    分母必须限定为 `avail >= 2` 的拍。
     """
     per_tick: dict[float, set[int]] = {}
     want_shown: dict[float, tuple[int, int, int]] = {}
@@ -272,6 +277,8 @@ def summarize(snapshots: list[dict], ticks: list[float], events: list[dict]) -> 
 
         for k in keys:
             pts = series[k]
+            # 展示槽位存续区间：同一 `(视图, 段, 块号)` 首末快照之差。
+            # **不是有效阅读时间**——期间块里的文字可能被改写、槽位也可能被复用。
             dwell.append(pts[-1]["t"] - pts[0]["t"])
             for prev, cur in zip(pts, pts[1:]):
                 for ch in ("src", "dst"):
@@ -1688,10 +1695,10 @@ def main() -> int:
               f" 最长 {h['overlap_max_s']}s）/ 无缝替换 {h['replace_count']}"
               f" / 空拍 {h['gap_count']}（最长 {h['gap_max_s']}s）"
               f" / 旧句重现 {h['reappear_count']}  (段 {h['segments']})")
-        print(f"  同屏块数：最多 {mb['max_simultaneous']} 块"
+        print(f"  同屏展示块：最多 {mb['max_simultaneous']} 块"
               f"  两块的拍 {mb['ticks_2plus']}/{mb['n']}（{mb['two_block_ratio']:.1%}"
               f"，合计 {mb['co_visible_total_s']}s）"
-              f"  想要 {mb['want_blocks']} 块  被预算裁 {mb['trim_ticks']} 拍"
+              f"  想要 {mb['want_blocks']} 块  被预算淘汰 {mb['trim_ticks']} 拍"
               f"（{mb['trim_ratio']:.1%}）")
         sq = m["sample_quantization"]
         print(f"  采样量化差 原文 p50 {sq['src'].get('p50_ms', '-')}ms"
