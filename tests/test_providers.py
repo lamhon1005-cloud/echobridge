@@ -488,6 +488,7 @@ def test_targets_depend_on_translation_source():
     assert "ja" in caps.targets_of("azure_translate", "passthrough")
     assert caps.targets_of("baidu", "passthrough") == ()
     assert "en" in caps.targets_of("baidu", "llm")
+    assert "llm" not in {provider for _, provider in caps.mt_choices()}
     assert caps.can_interp("azure_translate", "passthrough") is True
     assert caps.can_interp("baidu", "passthrough") is False
 

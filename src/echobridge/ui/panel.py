@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from .. import bench
 from .. import capabilities as caps
-from ..config import AppConfig
+from ..config import AppConfig, MtConfig
 from ..events import Event
 from .engines import ENGINE_CHOICES, engine_label
 from .textflow import BLOCK_SENTENCES, align_blocks
@@ -241,6 +241,8 @@ class ControlPanel(QWidget):
 
     def __init__(self, cfg: AppConfig) -> None:
         super().__init__()
+        if cfg.mt.provider == "llm":
+            cfg.mt.provider = MtConfig.provider
         self.cfg = cfg
         self.running = False
         # 一个字幕段（seg_id）在界面上可能占好几个块：原文太长时按「每块最多 N 行」
@@ -1076,8 +1078,6 @@ class ControlPanel(QWidget):
             return "未接翻译引擎", False
         if p == "baidu":
             return "百度翻译", bool(self.cfg.fanyi.ready())
-        if p == "llm":
-            return "大模型翻译", bool((self.cfg.mt.api_key or "").strip())
         return p, True
 
     def _on_action(self) -> None:

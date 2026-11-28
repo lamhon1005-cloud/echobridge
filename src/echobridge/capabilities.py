@@ -415,6 +415,7 @@ MT_CAPS: dict[str, MtCap] = {
     "llm": MtCap(
         key="llm",
         short="大模型翻译",
+        ui=False,
         targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru"),
     ),
     "tencent_mt": MtCap(

@@ -415,12 +415,6 @@ class SettingsDialog(QDialog):
         self.cmb_mt.currentIndexChanged.connect(self._refresh_visibility)
         form.addRow("引擎", self.cmb_mt)
 
-        self.ed_base = QLineEdit()
-        self.ed_base.setPlaceholderText("https://api.deepseek.com/v1")
-        self.ed_model = QLineEdit()
-        self.ed_model.setPlaceholderText("deepseek-chat")
-        self.ed_llmkey = QLineEdit()
-        self.ed_llmkey.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_fy_appid = QLineEdit()
         self.ed_fy_secret = QLineEdit()
         self.ed_fy_secret.setEchoMode(QLineEdit.EchoMode.Password)
@@ -435,20 +429,10 @@ class SettingsDialog(QDialog):
         form.addRow("", self.lab_fy)
         self.fy_rows = [self.ed_fy_appid, self.ed_fy_secret, self.lab_fy]
 
-        self.lab_llm = QLabel("任何 OpenAI 兼容接口都行：DeepSeek / 通义 / 月之暗面 / 本地 vLLM")
-        self.lab_llm.setObjectName("sub")
-        self.lab_llm.setWordWrap(True)
-        form.addRow("Base URL", self.ed_base)
-        form.addRow("模型", self.ed_model)
-        form.addRow("API Key", self.ed_llmkey)
-        form.addRow("", self.lab_llm)
         lay.addLayout(form)
         self.form_mt = form
-        self.mt_rows = [self.ed_base, self.ed_model, self.ed_llmkey, self.lab_llm]
 
         # ---- 腾讯云 TokenHub · HY-MT3 专用翻译模型 ----
-        # 和上面那条共用 prompt 实现，只是 key / 端点 / 模型名各存一份，
-        # 用户原来的 DeepSeek key 不会被覆盖。
         self.ed_tc_key = QLineEdit()
         self.ed_tc_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_tc_key.setPlaceholderText("sk-…（TokenHub 控制台 → API Key 管理）")
@@ -607,20 +591,16 @@ class SettingsDialog(QDialog):
         mode = QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password
         self.ed_apikey.setEchoMode(mode)
         self.ed_secret.setEchoMode(mode)
-        self.ed_llmkey.setEchoMode(mode)
 
     def _load(self) -> None:
-        b, m = self.cfg.baidu, self.cfg.mt
+        b = self.cfg.baidu
         self.ed_appid.setText(b.app_id)
         self.ed_apikey.setText(b.api_key)
         self.ed_secret.setText(b.secret_key)
 
         self._fill_fields()
 
-        self._select(self.cmb_mt, m.provider)
-        self.ed_base.setText(m.base_url)
-        self.ed_model.setText(m.model)
-        self.ed_llmkey.setText(m.api_key)
+        self._select(self.cmb_mt, self.cfg.mt.provider)
         self.ed_fy_appid.setText(self.cfg.fanyi.app_id)
         self.ed_fy_secret.setText(self.cfg.fanyi.secret_key)
 
@@ -820,11 +800,6 @@ class SettingsDialog(QDialog):
                 lab.setVisible(want)
 
         mt = self.cmb_mt.currentData()
-        for w in self.mt_rows:
-            w.setVisible(mt == "llm")
-            lab = self.form_mt.labelForField(w)
-            if lab is not None:
-                lab.setVisible(mt == "llm")
         for w in self.tc_rows:
             w.setVisible(mt == "tencent_mt")
             lab = self.form_mt.labelForField(w)
@@ -839,7 +814,7 @@ class SettingsDialog(QDialog):
         # 识别器自带译文时翻译层是空转的：这一块必须置灰并说明，
         # 否则用户会以为这里的引擎生效，改了半天没反应。
         asr_has_mt = caps.has_builtin_translation(asr)
-        for w in (self.cmb_mt, *self.mt_rows, *self.tc_rows, *self.fy_rows):
+        for w in (self.cmb_mt, *self.tc_rows, *self.fy_rows):
             w.setEnabled(not asr_has_mt)
         if asr_has_mt:
             self.lab_mt.setText(
@@ -946,27 +921,7 @@ class SettingsDialog(QDialog):
 
     def _test_mt(self) -> None:
         provider = self.cmb_mt.currentData()
-        if provider == "llm":
-            import httpx
-
-            key = self.ed_llmkey.text().strip()
-            base = self.ed_base.text().strip().rstrip("/")
-            if not key:
-                self.lab_mt.setText("先填 API Key")
-                return
-            self.lab_mt.setText("测试中…")
-            QApplication_process()
-            try:
-                r = httpx.post(
-                    f"{base}/chat/completions",
-                    headers={"Authorization": f"Bearer {key}"},
-                    json={"model": self.ed_model.text().strip(), "messages": [{"role": "user", "content": "ping"}], "max_tokens": 5},
-                    timeout=15,
-                )
-                self.lab_mt.setText("✓ 通过" if r.status_code == 200 else f"✗ HTTP {r.status_code}: {r.text[:120]}")
-            except Exception as e:
-                self.lab_mt.setText(f"✗ {type(e).__name__}: {e}")
-        elif provider == "tencent_mt":
+        if provider == "tencent_mt":
             import httpx
 
             key = self.ed_tc_key.text().strip()
@@ -1065,9 +1020,6 @@ class SettingsDialog(QDialog):
         ]
 
         cfg.mt.provider = self.cmb_mt.currentData()
-        cfg.mt.base_url = self.ed_base.text().strip() or cfg.mt.base_url
-        cfg.mt.model = self.ed_model.text().strip() or cfg.mt.model
-        cfg.mt.api_key = self.ed_llmkey.text().strip()
         cfg.tencent.api_key = self.ed_tc_key.text().strip()
         cfg.tencent.model = self.ed_tc_model.text().strip() or TencentMtConfig.model
         cfg.tencent.base_url = (
@@ -1189,7 +1141,7 @@ class SettingsDialog(QDialog):
                 self,
                 "缺少翻译账号",
                 "百度翻译需要 fanyi-api.baidu.com 的独立账号（APPID + 密钥），\n"
-                "不能用语音账号代替。也可以先切到「大模型翻译」或「不翻译」。",
+                "请填写百度翻译开放平台的凭证。",
             )
             return
         if needs_baidu and not self.cfg.baidu.ready():
