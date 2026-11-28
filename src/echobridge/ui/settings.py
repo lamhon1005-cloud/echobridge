@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import capabilities as caps
-from ..config import AppConfig
+from ..config import TencentMtConfig, AppConfig
 from .engines import ENGINE_CHOICES
 from .google_options import (
     DEFAULT_LOCATION,
@@ -446,14 +446,14 @@ class SettingsDialog(QDialog):
         self.form_mt = form
         self.mt_rows = [self.ed_base, self.ed_model, self.ed_llmkey, self.lab_llm]
 
-        # ---- 腾讯云 TokenHub · Hy-MT2 专用翻译模型 ----
+        # ---- 腾讯云 TokenHub · HY-MT3 专用翻译模型 ----
         # 和上面那条共用 prompt 实现，只是 key / 端点 / 模型名各存一份，
         # 用户原来的 DeepSeek key 不会被覆盖。
         self.ed_tc_key = QLineEdit()
         self.ed_tc_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_tc_key.setPlaceholderText("sk-…（TokenHub 控制台 → API Key 管理）")
         self.ed_tc_model = QLineEdit()
-        self.ed_tc_model.setPlaceholderText("hy-mt2-pro")
+        self.ed_tc_model.setPlaceholderText(TencentMtConfig.model)
         self.ed_tc_base = QLineEdit()
         self.ed_tc_base.setPlaceholderText("https://tokenhub.tencentmaas.com/v1")
         self.lab_tc = QLabel(
@@ -973,7 +973,7 @@ class SettingsDialog(QDialog):
             base = (
                 self.ed_tc_base.text().strip() or "https://tokenhub.tencentmaas.com/v1"
             ).rstrip("/")
-            model = self.ed_tc_model.text().strip() or "hy-mt2-pro"
+            model = self.ed_tc_model.text().strip() or TencentMtConfig.model
             if not key:
                 self.lab_mt.setText("先填腾讯 API Key")
                 return
@@ -1069,7 +1069,7 @@ class SettingsDialog(QDialog):
         cfg.mt.model = self.ed_model.text().strip() or cfg.mt.model
         cfg.mt.api_key = self.ed_llmkey.text().strip()
         cfg.tencent.api_key = self.ed_tc_key.text().strip()
-        cfg.tencent.model = self.ed_tc_model.text().strip() or "hy-mt2-pro"
+        cfg.tencent.model = self.ed_tc_model.text().strip() or TencentMtConfig.model
         cfg.tencent.base_url = (
             self.ed_tc_base.text().strip() or "https://tokenhub.tencentmaas.com/v1"
         )
@@ -1123,7 +1123,7 @@ class SettingsDialog(QDialog):
                 "腾讯混元翻译配置不完整",
                 "需要 TokenHub 的 API Key（sk- 开头）。\n\n"
                 "console.cloud.tencent.com → TokenHub → API Key 管理 → 新建。\n"
-                "模型填 hy-mt2-pro（同系列的 hy-mt2 / 1.8b 在这条网关上不存在）。",
+                f"默认模型为 {TencentMtConfig.model}。",
             )
             return
         if self.cfg.asr.provider == "qwen_translate" and not self.cfg.dashscope.ready():

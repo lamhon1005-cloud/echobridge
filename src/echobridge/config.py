@@ -269,21 +269,11 @@ class DashScopeConfig:
 
 @dataclass
 class TencentMtConfig:
-    """腾讯云 TokenHub · Hy-MT2 专用翻译模型。
-
-    和 `mt` 那条分开：`mt` 是通用大模型（DeepSeek / 通义 / 本地 vLLM 都能接，
-    靠 base_url + model 换供应商），这里是**专做翻译的模型**，模型名和端点都由
-    TokenHub 定死，填错就 404。用户的 DeepSeek key 也能留着不被覆盖。
-
-    请求实现复用 `mt/llm.py`——实测现有 prompt 对这台模型完全适用
-    （半句不补全、双向都准、带两轮上下文后术语一致）。
-    """
+    """腾讯云 TokenHub 专用翻译模型的独立配置。"""
 
     api_key: str = ""
     base_url: str = "https://tokenhub.tencentmaas.com/v1"
-    # 2026-10-31 实测：只有 hy-mt2-pro 能用；
-    # hy-mt2 / hy-mt2-1.8b 报 400004（模型不存在），hy-mt2-plus 报 429（繁忙）
-    model: str = "hy-mt2-pro"
+    model: str = "hy-mt3-pro"
 
     def ready(self) -> bool:
         return bool(self.api_key.strip())
@@ -436,6 +426,8 @@ class AppConfig:
                     if isinstance(v, str) and ("key" in k or "secret" in k or "app_id" in k):
                         v = v.strip()
                     setattr(target, k, v)
+        if (cfg.tencent.model or "").strip() == "hy-mt2-pro":
+            cfg.tencent.model = TencentMtConfig.model
         if cfg.mode not in ("asr", "interp"):
             cfg.mode = "interp"
         return cfg

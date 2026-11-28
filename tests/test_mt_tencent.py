@@ -1,4 +1,4 @@
-"""腾讯混元翻译（hy-mt2-pro）接入测试：不联网，只验接线是否正确。
+"""腾讯混元翻译（hy-mt3-pro）接入测试：不联网，只验接线是否正确。
 
 请求层复用 `mt/llm.py`，所以这里不重复测 prompt；真正要锁的是：
   1. 能力表里有它、界面能选到
@@ -27,6 +27,16 @@ def _cfg(**kw) -> AppConfig:
     return cfg
 
 
+@pytest.mark.parametrize("saved, expected", [
+    ({}, "hy-mt3-pro"),
+    ({"model": "hy-mt2-pro"}, "hy-mt3-pro"),
+    ({"model": "custom"}, "custom"),
+])
+def test_saved_tencent_model(saved, expected):
+    cfg = AppConfig.from_dict({"tencent": saved})
+    assert cfg.tencent.model == expected
+
+
 # ------------------------------------------------------------------ 能力表
 def test_capability_is_listed() -> None:
     assert "tencent_mt" in caps.MT_CAPS
@@ -48,12 +58,12 @@ def test_short_summary_fits_dropdown() -> None:
 
 # ------------------------------------------------------------------ 工厂
 def test_build_uses_tencent_section() -> None:
-    cfg = _cfg(api_key="sk-test", model="hy-mt2-pro", base_url="https://example.com/v1")
+    cfg = _cfg(api_key="sk-test", model="hy-mt3-pro", base_url="https://example.com/v1")
     t = build_translator(cfg)
     assert isinstance(t, TencentMtTranslator)
     assert t.name == "tencent_mt"
     assert t.cfg.api_key == "sk-test"
-    assert t.cfg.model == "hy-mt2-pro"
+    assert t.cfg.model == "hy-mt3-pro"
     assert t.cfg.base_url == "https://example.com/v1"
     # 翻译方向跟主配置走，不是 tencent 自己的一份
     assert t.cfg.target_lang == "en"

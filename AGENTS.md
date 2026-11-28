@@ -174,7 +174,7 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 | `sherpa_online` | 本地 | 无 | 中文会叠字，只适合当草稿引擎 |
 | `azure_mai` / `ensemble` / `null` | — | — | `ui=False`，只在 config/命令行可切 |
 
-翻译层：`passthrough`（不翻）/ `llm`（OpenAI 兼容）/ `baidu` / `tencent_mt`（只有 `hy-mt2-pro` 可用，端点只有 `tokenhub.tencentmaas.com/v1`）。
+翻译层：`passthrough`（不翻）/ `llm`（OpenAI 兼容）/ `baidu` / `tencent_mt`（默认 `hy-mt3-pro`，端点只有 `tokenhub.tencentmaas.com/v1`）。
 
 **自带译文的引擎（`translation="builtin"`）绕过翻译层**，面板的翻译下拉置灰。
 `qwen_translate` / `azure_translate` 属此类。

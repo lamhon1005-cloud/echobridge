@@ -109,7 +109,7 @@ def _bootstrap() -> None:
 
     register_mt("passthrough", "echobridge.mt.base", "build")
     register_mt("llm", "echobridge.mt.llm", "build")
-    # 腾讯云 TokenHub 的 Hy-MT2 专用翻译模型（OpenAI 兼容，复用 llm 的实现）
+    # 腾讯云 TokenHub 的 HY-MT3 专用翻译模型（OpenAI 兼容，复用 llm 的实现）
     register_mt("tencent_mt", "echobridge.mt.tencent", "build")
     register_mt("baidu", "echobridge.mt.baidu", "build")
 

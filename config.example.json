@@ -88,7 +88,7 @@
   "tencent": {
     "api_key": "",
     "base_url": "https://tokenhub.tencentmaas.com/v1",
-    "model": "hy-mt2-pro"
+    "model": "hy-mt3-pro"
   },
   "fanyi": {
     "app_id": "",
