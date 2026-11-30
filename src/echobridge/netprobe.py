@@ -2,20 +2,21 @@
 
 命令行 `ping-google` 和设置页的「测速」按钮共用这里的实现，避免两处逻辑跑偏。
 
-只测 TCP+TLS 握手，**不含模型推理**。chirp_3 首条 3 秒以上是模型在算，
+只测 gRPC 安全通道握手，**不含模型推理**。chirp_3 首条 3 秒以上是模型在算，
 跟节点远近无关；但这个数字决定 area 该填哪里，而且换代理后会变，所以值得随手测。
 """
 
 from __future__ import annotations
 
-import socket
-import ssl
+import os
+import sys
+from urllib.request import getproxies, proxy_bypass
 import statistics
 import time
 
 # 与 ui/google_options.py 的 LOCATIONS 保持一致
 REGIONS: list[str] = [
-    "global", "us", "eu",
+    "global", "us", "eu", "us-central1",
     "asia-northeast1", "asia-southeast1", "asia-south1",
     "asia-southeast2", "australia-southeast1",
 ]
@@ -23,6 +24,17 @@ REGIONS: list[str] = [
 
 def host_of(location: str) -> str:
     return "speech.googleapis.com" if location == "global" else f"{location}-speech.googleapis.com"
+
+
+def grpc_proxy_options(host: str) -> list[tuple[str, str]]:
+    """gRPC reads proxy environment variables but misses Windows Internet Settings."""
+    if sys.platform != "win32" or any(name in os.environ for name in
+                                     ("grpc_proxy", "https_proxy", "http_proxy")):
+        return []
+    proxy = getproxies().get("https", "")
+    if proxy.startswith("http://") and not proxy_bypass(host):
+        return [("grpc.http_proxy", proxy)]
+    return []
 
 
 def probe_endpoint(
@@ -34,10 +46,12 @@ def probe_endpoint(
     for _ in range(max(1, times)):
         t0 = time.perf_counter()
         try:
-            with socket.create_connection((host, 443), timeout=timeout) as sock:
-                ctx = ssl.create_default_context()
-                with ctx.wrap_socket(sock, server_hostname=host):
-                    samples.append((time.perf_counter() - t0) * 1000.0)
+            import grpc
+
+            with grpc.secure_channel(f"{host}:443", grpc.ssl_channel_credentials(),
+                                     options=grpc_proxy_options(host)) as channel:
+                grpc.channel_ready_future(channel).result(timeout=timeout)
+                samples.append((time.perf_counter() - t0) * 1000.0)
         except Exception as e:
             return None, f"{type(e).__name__}: {str(e)[:50]}"
     if not samples:

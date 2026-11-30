@@ -218,9 +218,10 @@ def test_qwen_display_falls_back_to_latest_item():
     seg 1，`_join_seg(3)` 是空的，`accept()` 跟着返回空字符串，界面就冻住了。
     """
     from echobridge.asr.qwen_livetranslate import QwenTranslateAsr, _Item
-    from echobridge.config import AppConfig
+    from echobridge.config import DashScopeConfig
 
-    asr = QwenTranslateAsr(AppConfig.load().dashscope)      # 构造不建连，warmup 才建
+    # 同上：构造只校验参数，不建连；用假 Key 免得单测依赖本机账号
+    asr = QwenTranslateAsr(DashScopeConfig(api_key="sk-test"))      # 构造不建连，warmup 才建
     it = _Item("item_1", 1, 340.0)
     it.src = "Well, let me just set the record straight."
     asr._items["item_1"] = it
@@ -240,9 +241,9 @@ def test_qwen_take_final_claims_the_segment_that_holds_text():
     表现就是落句只有第一条，之后再也不刷新。
     """
     from echobridge.asr.qwen_livetranslate import QwenTranslateAsr, _Item
-    from echobridge.config import AppConfig
+    from echobridge.config import DashScopeConfig
 
-    asr = QwenTranslateAsr(AppConfig.load().dashscope)
+    asr = QwenTranslateAsr(DashScopeConfig(api_key="sk-test"))
     it = _Item("item_1", 1, 340.0)
     it.src = "Well, let me just set the record straight."
     it.dst = "好吧，让我把事实澄清一下。"
@@ -285,21 +286,14 @@ def test_english_fake_period_still_held():
     assert got[0].endswith("the. And there are more."), f"英文半句被切开了：{got}"
 
 
-def test_azure_policies_are_local_sentence():
-    """Azure 两个模型走"本地补标点"那套。
-
-    `TranslationRecognizer` / `SpeechRecognizer` 的中间结果一律不带标点、全小写，
-    final 也不给（`RequestPunctuationBoundary` 设了不报错但无效）；
-    服务端断句还很慢——32.5 秒音频只给 3 条 final，第一条在 20.11 秒。
-    不切勤一点，界面上就是一整块 500 字符。
-    """
-    for key in ("azure_speech", "azure_translate"):
-        pol = caps.subtitle_policy(key)
-        assert pol == caps.AZURE_SENTENCE, key
-        assert pol.cloud_punct is False, key
-        assert pol.cased is False, key
-        assert pol.min_silence_ms == 300
-        assert pol.max_segment_s == 4.5
+def test_azure_translate_uses_sdk_turns_and_speech_keeps_local_boundaries():
+    pol = caps.subtitle_policy("azure_speech")
+    assert pol is caps.AZURE_SENTENCE
+    assert not pol.cloud_punct and not pol.cased
+    assert pol.min_silence_ms == 300 and pol.max_segment_s == 4.5
+    integrated = caps.subtitle_policy("azure_translate")
+    assert integrated is caps.AZURE_TRANSLATE_SENTENCE
+    assert integrated.cloud_punct and not integrated.phrase_mode and not integrated.punct_end
 
 
 def test_azure_does_not_touch_the_other_three():
@@ -332,9 +326,14 @@ def test_overlong_closed_sentence_gets_split():
 # ---------------------------------------------------------------- Azure 译文
 def _azure_translate(source="en", target="zh"):
     from echobridge.asr.azure_translate import AzureTranslateAsr
-    from echobridge.config import AppConfig
+    from echobridge.config import AzureConfig
 
-    az = AppConfig.load().azure
+    # 不读本机 config.json：单测不该依赖"这台机器上恰好填了密钥"，
+    # 换台机器或清空账号就会红一片。这里只验句界与译文归属，构造用假凭证。
+    az = AzureConfig(
+        endpoint="https://eastasia.api.cognitive.microsoft.com",
+        api_key="test-key", region="eastasia", language=source,
+    )
     return AzureTranslateAsr(az, source=source, target=target, on_error=lambda m: None)
 
 
@@ -364,6 +363,7 @@ def test_azure_pick_translation_tolerates_key_mismatch():
     assert asr._pick_translation({"zh-Hans": "你好"}) == "你好"     # 键对得上
     assert asr._pick_translation({"zh-CN": "你好"}) == "你好"       # 键对不上，取第一个
     assert asr._pick_translation({"en": ""}) == ""                  # 空值不误取
+    assert asr._pick_translation({"en-US": "source text"}) == ""
     assert asr._pick_translation(None) == ""
     assert asr._pick_translation({}) == ""
 
@@ -376,13 +376,14 @@ def test_google_policy_disables_punct_end():
     （`But let me just set.` / `set the record.` / `set the record straight.`），
     照它落句 = 32.5 秒切出 63 段、11 行碎字幕。
 
-    但句界仍然要有人管：8 秒太长（一段连续讲话并成两三句一块），
-    改成 6 秒硬切 + `cut_is_boundary`（这一刀算句界，当场封行）。
+    6 秒后中英文都可等待自然停顿，在有限时间内结束本地音频段。
     """
     pol = caps.subtitle_policy("google")
     assert pol == caps.GOOGLE_CHUNK
     assert pol.punct_end is False
-    assert pol.min_silence_ms == 300
+    assert pol.min_silence_ms == 800
+    assert pol.min_silence_ms_cjk == 620
+    assert pol.pause_window_s == 14.0
     assert pol.max_segment_s == 6.0
     assert pol.cut_is_boundary is True
     assert pol.cut_grace_ms == 250
@@ -397,7 +398,7 @@ def test_punct_end_is_off_only_where_the_period_is_not_a_sentence_end():
       句界改用它的 `definite` 分句（`take_sentence_flag`）。
     其余引擎的 final 就是"一句说完了"，必须保留标点收口。
     """
-    for key in ("volc", "aliyun", "baidu", "qwen_translate", "azure_speech", "azure_translate"):
+    for key in ("volc", "aliyun", "baidu", "qwen_translate", "azure_speech"):
         assert caps.subtitle_policy(key).punct_end is True, key
     assert caps.subtitle_policy("google").punct_end is False, "片段级 final，每片都补句号"
     assert caps.CLOUD_SENTENCE.punct_end is True
@@ -414,15 +415,15 @@ def test_cut_is_boundary_only_for_engines_without_cloud_punctuation():
     （Azure 实测四刀并成一块）。火山/阿里/Qwen 有云端断句，这一刀只是
     "太长了先交一版"，绝不能封行——否则一句话会被劈成两行。
     """
-    for key in ("baidu", "azure_speech", "azure_translate", "google"):
+    for key in ("baidu", "azure_speech", "google"):
         assert caps.subtitle_policy(key).cut_is_boundary is True, key
-    for key in ("volc", "aliyun", "qwen_translate"):
+    for key in ("volc", "aliyun", "qwen_translate", "azure_translate"):
         assert caps.subtitle_policy(key).cut_is_boundary is False, key
 
 
 def test_cut_grace_is_bounded():
     """硬切宽限必须是小值：它是"等识别器追上"，不是"多攒一点再切"。"""
-    for key in ("baidu", "azure_speech", "azure_translate", "google"):
+    for key in ("baidu", "azure_speech", "google"):
         pol = caps.subtitle_policy(key)
         assert 0 < pol.cut_grace_ms <= 500, key
     assert caps.subtitle_policy("volc").cut_grace_ms == 0
@@ -554,3 +555,89 @@ def test_late_final_does_not_undo_a_hard_cut():
     rid, full, _ = r.commit(2, "for next year.")
     assert rid == 2, "硬切被迟到定稿撤销了"
     assert full == "for next year."
+
+def test_awaiting_google_stream_survives_until_the_actual_request_finishes():
+    from types import SimpleNamespace
+    from echobridge.config import AppConfig
+    from echobridge.engine import Engine
+
+    eng = Engine(AppConfig(), lambda ev: None)
+    active = {4}
+    eng._asr = SimpleNamespace(pending_final_ids=active.copy)
+    eng._awaiting[4] = (SimpleNamespace(id=4), 1.0, 1.0)
+    eng._sweep_awaiting(13.0)
+    assert 4 in eng._awaiting and 4 not in eng._settled_awaiting
+    active.clear()
+    eng._sweep_awaiting(13.1)
+    assert 4 not in eng._awaiting
+
+
+# ---------------------------------------------------------------- 2026-11-27：本地整段识别
+def test_rumble_local_engine_caps_the_segment():
+    """本地 Rumble 是**整段**解码：段长直接等于出字延迟，必须比全局兜底收得更紧。
+
+    12 秒在成片素材上就是主路径——那条医学视频的句间停顿只有约 −55 dB，压在
+    VAD 的 `floor_db` 上，最长连续静音 380ms，一个句尾都判不出来，25/26 段全靠
+    12 秒硬切。2026-11-28 在 i3-12100 上与本地 HY-MT3 同跑复测（各 75 秒素材）：
+    英文 7.5 秒档落句 948ms、6.0 秒档 787ms；中文 12 秒档 1650ms、6.0 秒档 1043ms。
+
+    **中文现在跟着一起收**（曾经的结论是"不许收"，那时还没有 `cut_at_pause`）：
+    到点先等一个 200ms 短停顿再切，实测 6 秒档的断点落在"就是说。"、"不是。"
+    这种短语边界上，没有劈开词。所以两档都是 6.0。
+    """
+    pol = caps.subtitle_policy("rumble2_flash")
+    assert pol is caps.RUMBLE_SENTENCE
+    assert pol.max_segment_s == 6.0
+    assert pol.max_segment_s_cjk == 6.0
+    # 中英这一刀都必须"等软停顿"再切：中文落在词中间会出"全。/覆盖的"，
+    # 英文落在词中间会让下一段从 "onary artery" 起头、模型接成 "Cardio-artery"。
+    assert pol.cut_at_pause is True
+    assert pol.cut_at_pause_latin is True
+    # 模型自带标点与句首大写：和云端断句那条线一致，别顺手改成 LOCAL_SENTENCE
+    assert pol.cloud_punct is True
+    assert pol.cased is True
+    assert pol.punct_end is True
+    # 7.5 秒这一刀常落在半句上，后面还有话：硬切不算句界（封行就把一句劈成两块）
+    assert pol.cut_is_boundary is False
+    # 另一台本地引擎有自己的一份（同一套数值，但对象独立，便于按模型单独调）
+    other = caps.subtitle_policy("qwen3_asr")
+    assert other is caps.QWEN_ASR_SENTENCE
+    assert other is not pol
+    assert (other.max_segment_s, other.max_segment_s_cjk) == (7.5, float("inf"))
+
+
+class _DummyAsr:
+    """替掉真识别器：只验段上限怎么算，不加载模型、不建连接。"""
+
+    independent_segments = True
+
+    def warmup(self) -> None:
+        pass
+
+    def bind_final_sink(self, cb) -> None:
+        self.sink = cb
+
+    def pending_final_ids(self):
+        return set()
+
+
+@pytest.mark.parametrize("lang,expect", [("en", 6.0), ("zh", 6.0), ("ja", 6.0)])
+def test_rumble_cap_applies_to_every_language(monkeypatch, lang, expect):
+    """同一个引擎、同一份配置，语种不同也统一收 6 秒（中文靠 `cut_at_pause` 保词界）。"""
+    import echobridge.engine as eng_mod
+    from echobridge.config import AppConfig
+    from echobridge.engine import Engine
+
+    monkeypatch.setattr(eng_mod, "build_asr", lambda *a, **k: _DummyAsr())
+    cfg = AppConfig()
+    cfg.asr.provider = "rumble2_flash"
+    cfg.mode = "asr"
+    cfg.mt.source_lang = lang
+    cfg.mt.target_lang = "zh" if lang == "en" else "en"
+    assert cfg.vad.max_segment_s == 12.0
+    assert cfg.vad.max_segment_s != expect  # 全局兜底仍是 12 秒，收的是策略那一层
+    eng = Engine(cfg, lambda _ev: None)
+    eng.prepare()
+    assert eng.max_segment_s == expect
+
+

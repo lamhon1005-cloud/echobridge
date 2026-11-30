@@ -12,15 +12,16 @@ from __future__ import annotations
 
 # (值, 界面文案)
 MODELS: list[tuple[str, str]] = [
-    ("chirp_3", "Chirp 3 · 最准（隐患），但首条 3.5–8 秒，几乎无中间结果"),
-    ("long", "Long · 快（约 1 秒）+ 中间结果多，但把「隐患」听成「引患」"),
-    ("short", "Short · 短语音命令模型，说一句就结束，长音频会丢内容"),
-    ("chirp_2", "Chirp 2 · 官方有，中文实测不可用"),
+    ("chirp_3", "Chirp 3 · 中间结果较少，首句可能较慢"),
+    ("long", "Long · 连续讲话，中间结果较多"),
+    ("short", "Short · 短句与指令，普通话快讲易漏词"),
+    ("chirp_2", "Chirp 2 · 区域模型，可选美国中部"),
     ("telephony", "Telephony · 电话音质（8kHz）专用"),
 ]
 
 LOCATIONS: list[tuple[str, str]] = [
     ("us", "us · 美国（chirp_3 实测可用）"),
+    ("us-central1", "us-central1 · 美国中部（Chirp 2）"),
     ("global", "global · 全球端点（long / short 可用）"),
     ("eu", "eu · 欧洲（chirp_3 可用，比 us 慢约 1 秒）"),
     ("asia-northeast1", "asia-northeast1 · 东京"),
@@ -46,8 +47,8 @@ MATRIX: dict[tuple[str, str], tuple[bool, str]] = {
     ("chirp_3", "us"): (True, "中文可用，首条 3.5–8 秒，几乎无中间结果"),
     ("chirp_3", "eu"): (True, "中文可用，比 us 再慢约 1 秒"),
     ("long", "global"): (True, "中文可用，约 1 秒；但「隐患」会变「引患」"),
-    ("short", "global"): (True, "中文可用，约 0.7 秒；但它是短语音模型，超过一句就丢内容"),
-    ("short", "us"): (True, "中文可用，约 1.3 秒；但它是短语音模型，超过一句就丢内容"),
+    ("short", "global"): (True, "中文可用，适合短句与指令"),
+    ("short", "us"): (True, "中文可用，适合短句与指令"),
     ("chirp_2", "global"): (False, "400：global 没有 chirp_2 这个模型"),
     ("chirp_2", "us"): (False, "400：us 没有 chirp_2 这个模型"),
     # 这条很关键：别让「测速第一名 global」被误当成 chirp_3 能用
@@ -82,8 +83,17 @@ def label_of(value: str, table: list[tuple[str, str]]) -> str:
     return value
 
 
-def check(model: str, location: str) -> tuple[bool | None, str]:
+def check(model: str, location: str, language: str = "zh") -> tuple[bool | None, str]:
     """返回 (是否可用, 文案)。None = 没实测过，不做判断。"""
+    if model == "short" and location == "global" and language == "zh":
+        return True, "适合短句。普通话快讲若出现识别缺口，会额外送识别复核，计入 Google 用量。连续同传可选 Long"
+    if model == "telephony" and location == "global":
+        if language == "zh":
+            return False, "当前项目实测 global 电话模型不支持普通话"
+        if language == "en":
+            return True, "英文电话模型可用"
+    if model == "chirp_2" and location == "us-central1" and language in ("en", "zh"):
+        return True, "当前项目实测支持中英文流式识别"
     hit = MATRIX.get((model, location))
     if hit is None:
         return None, "这个组合没实测过，可以试，报错会显示具体原因"
@@ -93,6 +103,10 @@ def check(model: str, location: str) -> tuple[bool | None, str]:
 
 def suggest(model: str, location: str) -> str:
     """组合不通时给一句能直接照做的建议。"""
-    if model.startswith("chirp"):
+    if model == "telephony":
+        return "普通话可选 Long 或 Short，区域选 global"
+    if model == "chirp_2":
+        return "Chirp 2 可选择 us-central1（美国中部）"
+    if model == "chirp_3":
         return "chirp 系列只在 us / eu 有，把区域改成 us 试试"
     return "long / short 只在 global 有中文，把区域改成 global 试试"

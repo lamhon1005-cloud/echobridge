@@ -1,0 +1,137 @@
+{
+  "rows": 13,
+  "rows_measurable": 13,
+  "rows_born_by_final": 0,
+  "rows_with_draft_shown": 9,
+  "rows_with_final_mt_shown": 13,
+  "rows_mt_unpaired": 0,
+  "l4_not_applicable": {
+    "born_by_final": 0,
+    "no_onset": 0
+  },
+  "l4_failed": {
+    "no_translation": 0,
+    "no_readable": 0
+  },
+  "placeholder_only": 0,
+  "clock_ok": true,
+  "clock_reason": "",
+  "clock_slope": 1.0,
+  "clock_samples": 5029,
+  "dropped_frames": 0,
+  "lag_max_ms": 39.4,
+  "errors": [],
+  "metrics": {
+    "L1_first_char_ms": {
+      "n": 13,
+      "eligible": 13,
+      "p50": 320.6,
+      "p90": 792.1,
+      "p95": 848.2,
+      "max": 920.6,
+      "mean": 498.9
+    },
+    "L2_stable_ms": {
+      "n": 13,
+      "eligible": 13,
+      "p50": 920.2,
+      "p90": 1472.4,
+      "p95": 2280.4,
+      "max": 3360.3,
+      "mean": 969.8
+    },
+    "L3_final_ms": {
+      "n": 13,
+      "eligible": 13,
+      "p50": -18.7,
+      "p90": 261.2,
+      "p95": 261.6,
+      "max": 261.8,
+      "mean": 109.9
+    },
+    "L3p_placeholder_ms": {
+      "n": 0,
+      "eligible": 13,
+      "failed": 13,
+      "p50": null
+    },
+    "L4_mt_first_ms": {
+      "n": 13,
+      "eligible": 13,
+      "p50": 2647.0,
+      "p90": 5417.1,
+      "p95": 7681.8,
+      "max": 10324.4,
+      "mean": 3215.0,
+      "failed": 0
+    },
+    "L5_mt_final_ms": {
+      "n": 13,
+      "eligible": 13,
+      "p50": 1291.8,
+      "p90": 1866.2,
+      "p95": 2294.5,
+      "max": 2872.1,
+      "mean": 1305.8
+    },
+    "L6_paint_after_partial_ms": {
+      "n": 0,
+      "eligible": 13,
+      "failed": 13,
+      "p50": null
+    },
+    "L6_paint_after_mt_ms": {
+      "n": 0,
+      "eligible": 13,
+      "failed": 13,
+      "p50": null
+    },
+    "L3_minus_engine_ms": {
+      "n": 13,
+      "eligible": 13,
+      "p50": -18.7,
+      "p90": 0.2,
+      "p95": 0.2,
+      "max": 0.3,
+      "mean": -10.5
+    },
+    "R1_prefix_stable": {
+      "n": 13,
+      "eligible": 13,
+      "p50": 0.8,
+      "p90": 0.8,
+      "p95": 0.9,
+      "max": 1.0,
+      "mean": 0.7,
+      "rewritten": 80,
+      "compared": 293
+    },
+    "R2_final_rewrites": {
+      "n": 4,
+      "eligible": 4,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p95": 0.0,
+      "max": 0,
+      "mean": 0.0
+    }
+  },
+  "mt": {
+    "jobs": 107,
+    "drafts": 89,
+    "errors": 0,
+    "wait_p50": 35.3,
+    "wait_p95": 563.3,
+    "call_p50": 443.7,
+    "call_p95": 1544.7
+  },
+  "provider": "baidu",
+  "mt_provider": "baidu",
+  "src": "en",
+  "dst": "zh",
+  "clip": "en.wav",
+  "pacing": "realtime",
+  "round": 1,
+  "evidence_ok": true,
+  "log_records": 0
+}

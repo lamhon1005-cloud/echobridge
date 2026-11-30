@@ -1,0 +1,162 @@
+{
+  "corpus": "F:\\Agentwork\\itour rea\\echobridge\\test video\\stage5_tts",
+  "kind": "tts_clean_speech",
+  "results": {
+    "volc": {
+      "zh": {
+        "unit": "char",
+        "errors": 6,
+        "ref_len": 320,
+        "hyp_len": 319,
+        "rate": 0.0187,
+        "status": "ok",
+        "finals": 25,
+        "chars": 354,
+        "log": "zh_volc.log",
+        "events": "zh_volc.events.jsonl"
+      },
+      "en": {
+        "unit": "word",
+        "errors": 23,
+        "ref_len": 186,
+        "hyp_len": 195,
+        "rate": 0.1237,
+        "status": "ok",
+        "finals": 75,
+        "chars": 1144,
+        "log": "en_volc.log",
+        "events": "en_volc.events.jsonl"
+      }
+    },
+    "aliyun": {
+      "zh": {
+        "unit": "char",
+        "errors": 42,
+        "ref_len": 320,
+        "hyp_len": 341,
+        "rate": 0.1313,
+        "status": "ok",
+        "finals": 18,
+        "chars": 371,
+        "log": "zh_aliyun.log",
+        "events": "zh_aliyun.events.jsonl"
+      },
+      "en": {
+        "unit": "word",
+        "errors": 27,
+        "ref_len": 186,
+        "hyp_len": 196,
+        "rate": 0.1452,
+        "status": "ok",
+        "finals": 80,
+        "chars": 1148,
+        "log": "en_aliyun.log",
+        "events": "en_aliyun.events.jsonl"
+      }
+    },
+    "baidu": {
+      "zh": {
+        "unit": "char",
+        "errors": 29,
+        "ref_len": 320,
+        "hyp_len": 326,
+        "rate": 0.0906,
+        "status": "ok",
+        "finals": 12,
+        "chars": 329,
+        "log": "zh_baidu.log",
+        "events": "zh_baidu.events.jsonl"
+      },
+      "en": {
+        "unit": "word",
+        "errors": 34,
+        "ref_len": 186,
+        "hyp_len": 181,
+        "rate": 0.1828,
+        "status": "ok",
+        "finals": 18,
+        "chars": 1240,
+        "log": "en_baidu.log",
+        "events": "en_baidu.events.jsonl"
+      }
+    },
+    "google": {
+      "zh": {
+        "unit": "char",
+        "errors": 28,
+        "ref_len": 320,
+        "hyp_len": 313,
+        "rate": 0.0875,
+        "status": "ok",
+        "finals": 14,
+        "chars": 351,
+        "log": "zh_google.log",
+        "events": "zh_google.events.jsonl"
+      },
+      "en": {
+        "unit": "word",
+        "errors": 71,
+        "ref_len": 186,
+        "hyp_len": 252,
+        "rate": 0.3817,
+        "status": "ok",
+        "finals": 23,
+        "chars": 1471,
+        "log": "en_google.log",
+        "events": "en_google.events.jsonl"
+      }
+    },
+    "azure_translate": {
+      "zh": {
+        "unit": "char",
+        "errors": 68,
+        "ref_len": 320,
+        "hyp_len": 281,
+        "rate": 0.2125,
+        "status": "ok",
+        "finals": 28,
+        "chars": 303,
+        "log": "zh_azure_translate.log",
+        "events": "zh_azure_translate.events.jsonl"
+      },
+      "en": {
+        "unit": "word",
+        "errors": 56,
+        "ref_len": 186,
+        "hyp_len": 181,
+        "rate": 0.3011,
+        "status": "ok",
+        "finals": 41,
+        "chars": 1076,
+        "log": "en_azure_translate.log",
+        "events": "en_azure_translate.events.jsonl"
+      }
+    },
+    "qwen_translate": {
+      "zh": {
+        "unit": "char",
+        "errors": 48,
+        "ref_len": 320,
+        "hyp_len": 345,
+        "rate": 0.15,
+        "status": "ok",
+        "finals": 12,
+        "chars": 347,
+        "log": "zh_qwen_translate.log",
+        "events": "zh_qwen_translate.events.jsonl"
+      },
+      "en": {
+        "unit": "word",
+        "errors": 102,
+        "ref_len": 186,
+        "hyp_len": 277,
+        "rate": 0.5484,
+        "status": "ok",
+        "finals": 45,
+        "chars": 1641,
+        "log": "en_qwen_translate.log",
+        "events": "en_qwen_translate.events.jsonl"
+      }
+    }
+  }
+}

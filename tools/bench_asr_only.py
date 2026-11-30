@@ -35,7 +35,6 @@ LABEL = {
     "azure_translate": "Azure 翻译识别（只取原文）",
     "aliyun": "阿里 NLS 实时",
     "volc": "火山流式 2.0",
-    "sherpa_online": "本地 sherpa-onnx",
     "baidu": "百度实时",
     "google": "Google STT",
 }
@@ -212,7 +211,7 @@ def run_round(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("audio", nargs="?", default="samples/speech_en.mp3")
-    ap.add_argument("--providers", default="azure_speech,azure_translate,aliyun,volc,sherpa_online")
+    ap.add_argument("--providers", default="azure_speech,azure_translate,aliyun,volc")
     ap.add_argument("--lang", default="en", help="en / zh")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--block-ms", type=int, default=20)

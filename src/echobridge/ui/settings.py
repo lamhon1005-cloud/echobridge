@@ -1,4 +1,4 @@
-"""设置面板：换供应商、换密钥、换输出设备，全在这一页。
+"""设置面板：通过左侧目录编辑模型参数、服务凭证与字幕条。
 
 设计约束：
   - 密钥默认遮蔽，点「显示」才明文；保存后写入本地 config.json，不上传任何地方。
@@ -8,13 +8,18 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QThread, Signal
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import asdict, replace
+
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -24,12 +29,17 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QStackedWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from .. import capabilities as caps
-from ..config import TencentMtConfig, AppConfig
+from ..config import TencentMtConfig, AppConfig, LOCAL_MT_FILES, LOCAL_MT_MODELS, LocalMtConfig
+from .background import run_background
 from .engines import ENGINE_CHOICES
 from .google_options import (
     DEFAULT_LOCATION,
@@ -40,25 +50,10 @@ from .google_options import (
     suggest as google_suggest,
 )
 from .preview import SubtitlePreview
-from .theme import PANEL_QSS, style_all_combos
+from .theme import BG, PANEL_QSS, style_all_combos
 
 # 引擎/语种都由 capabilities 派生，这里不再手写第二份清单
 MT_CHOICES = caps.mt_choices()
-
-
-class _PingWorker(QThread):
-    """后台测各节点握手延迟。网络慢时一个节点能拖 5 秒，放主线程会冻界面。"""
-
-    rows_ready = Signal(list)
-
-    def run(self) -> None:  # noqa: D102
-        from ..netprobe import probe_all
-
-        try:
-            rows = probe_all(times=3)
-        except Exception:
-            rows = []
-        self.rows_ready.emit(rows)
 
 
 class SettingsDialog(QDialog):
@@ -67,18 +62,19 @@ class SettingsDialog(QDialog):
     def __init__(self, cfg: AppConfig, parent=None) -> None:
         super().__init__(parent)
         self.cfg = cfg
+        self._checking: set[QPushButton] = set()
         self.setObjectName("root")
         self.setWindowTitle("设置 · EchoBridge")
         self.setStyleSheet(PANEL_QSS)
         # 顶层窗口的 QSS 背景在部分平台不生效，直接上调色板更稳
         pal = self.palette()
-        pal.setColor(QPalette.ColorRole.Window, QColor("#f6f8fb"))
+        pal.setColor(QPalette.ColorRole.Window, QColor(BG))
         self.setPalette(pal)
         self.setAutoFillBackground(True)
         # 有平台会把无边框/工具窗口的默认透明度带进来，设置页必须是不透明的
         self.setWindowOpacity(1.0)
         self.setMinimumWidth(680)
-        self.resize(700, 780)
+        self.resize(860, 640)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
@@ -87,27 +83,36 @@ class SettingsDialog(QDialog):
         title = QLabel("设置")
         title.setObjectName("title")
         root.addWidget(title)
-        hint = QLabel("配置保存在本机 config.json，仅本程序读取；保存后立即生效。")
-        hint.setObjectName("sub")
-        root.addWidget(hint)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.viewport().setAutoFillBackground(False)
-        scroll.setStyleSheet("background: transparent; border: none;")
-        inner = QWidget()
-        inner.setObjectName("scrollBody")
-        body = QVBoxLayout(inner)
-        body.setContentsMargins(0, 4, 6, 4)
-        body.setSpacing(12)
-        body.addWidget(self._card_baidu())
-        body.addWidget(self._card_asr())
-        body.addWidget(self._card_mt())
-        body.addWidget(self._card_interim())
-        body.addWidget(self._card_overlay())
-        body.addStretch(1)
-        scroll.setWidget(inner)
-        root.addWidget(scroll, 1)
+        columns = QHBoxLayout()
+        columns.setSpacing(12)
+        root.addLayout(columns, 1)
+        self.navigation = QTreeWidget()
+        self.navigation.setAccessibleName("设置栏目")
+        self.navigation.setHeaderHidden(True)
+        self.navigation.setIndentation(14)
+        self.navigation.setFixedWidth(196)
+        self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.navigation.setStyleSheet("""
+            QTreeWidget { background: white; color: #53637a; border: 1px solid #dce4ef;
+                          border-radius: 10px; padding: 6px; }
+            QTreeWidget::item { min-height: 30px; padding-left: 3px; }
+            QTreeWidget::item:selected { background: #e6efff; color: #174ba8; border-radius: 5px; }
+        """)
+        columns.addWidget(self.navigation)
+        self.pages = QStackedWidget()
+        columns.addWidget(self.pages, 1)
+        self._page_widgets = {}
+        self._nav_items = {}
+        self._asr_editor = ""
+        self._mt_editor = ""
+        self._add_page("asr", self._card_asr())
+        self._add_page("mt", self._card_mt())
+        self._add_page("shared", self._card_local_shared())
+        self._add_page("qwen3_asr", self._card_local_qwen())
+        self._add_page("rumble2_flash", self._card_local_rumble())
+        self._add_page("local_mt", self._card_local_mt())
+        self._add_page("overlay", self._card_overlay())
+        self._build_navigation()
 
         footer = QHBoxLayout()
         self.status = QLabel("")
@@ -123,11 +128,90 @@ class SettingsDialog(QDialog):
         root.addLayout(footer)
 
         self._load()
+        self.navigation.currentItemChanged.connect(self._open_page)
+        asr = self.cfg.asr.provider
+        initial = ("asr", asr) if asr not in caps.LOCAL_ASR else (asr, "")
+        if self.cfg.mt.provider == "llamacpp":
+            initial = ("local_mt", self.cfg.local_mt.model)
+        item = self._nav_items.get(initial, self._nav_items[("shared", "")])
+        if item.parent():
+            item.parent().setExpanded(True)
+        self.navigation.setCurrentItem(item)
         # 下拉弹层是独立窗口，全局 QSS 里的 QComboBox QAbstractItemView 匹配不到，
         # 必须逐个把样式挂到 view 上，否则还是系统的半透明浮层
         style_all_combos(self)
 
     # ------------------------------------------------------------------ 卡片
+    def _add_page(self, key, card):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        inner.setObjectName("scrollBody")
+        layout = QVBoxLayout(inner)
+        layout.setContentsMargins(0, 0, 4, 0)
+        layout.addWidget(card)
+        layout.addStretch()
+        scroll.setWidget(inner)
+        self.pages.addWidget(scroll)
+        self._page_widgets[key] = scroll
+
+    def _nav_item(self, parent, label, page, model=""):
+        item = QTreeWidgetItem(parent, [label])
+        item.setData(0, Qt.ItemDataRole.UserRole, (page, model))
+        item.setToolTip(0, label)
+        self._nav_items[page, model] = item
+        return item
+
+    def _build_navigation(self):
+        def group(label, expanded=False):
+            head = QTreeWidgetItem(self.navigation, [label])
+            head.setFlags(head.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+            head.setExpanded(expanded)
+            return head
+
+        recognition = group("本地识别", True)
+        for key in ("qwen3_asr", "rumble2_flash"):
+            self._nav_item(recognition, caps.label_of(key).removeprefix("本地 ").removeprefix("本机离线 "), key)
+        self._translation_group = group("本地翻译", True)
+        for tag in dict.fromkeys((*LOCAL_MT_MODELS, *self.cfg.local_mt.profiles, self.cfg.local_mt.model)):
+            if tag:
+                self._add_translation_tag(tag)
+        cloud_asr = group("云端识别")
+        for _, key in ENGINE_CHOICES:
+            if key not in caps.LOCAL_ASR:
+                self._nav_item(cloud_asr, caps.ASR_CAPS[key].short, "asr", key)
+        cloud_mt = group("云端翻译")
+        for _, key in MT_CHOICES:
+            if key not in ("llamacpp", "passthrough"):
+                self._nav_item(cloud_mt, caps.MT_CAPS[key].short, "mt", key)
+        self._nav_item(self.navigation, "本地运行设置", "shared")
+        self._nav_item(self.navigation, "字幕条", "overlay")
+
+    def _add_translation_tag(self, tag):
+        self._nav_item(self._translation_group, tag, "local_mt", tag)
+        if self.cmb_local_mt_model.findText(tag) < 0:
+            self.cmb_local_mt_model.addItem(tag)
+
+    def _open_page(self, item, previous=None):
+        route = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        if not route:
+            return
+        page, model = route
+        view = self._page_widgets[page]
+        if page == "asr":
+            self._asr_editor = model
+            self._refresh_visibility()
+        elif page == "mt":
+            self._mt_editor = model
+            self.lab_mt.clear()
+            self._refresh_visibility()
+        elif page == "local_mt":
+            self._edit_profile(model)
+        if model:
+            view.findChild(QLabel, "cardTitle").setText(item.text(0))
+        self.pages.setCurrentWidget(view)
+        view.verticalScrollBar().setValue(0)
+
     def _card(self, title: str, desc: str = "") -> tuple[QFrame, QVBoxLayout]:
         f = QFrame()
         f.setObjectName("card")
@@ -149,53 +233,42 @@ class SettingsDialog(QDialog):
             lay.addWidget(d)
         return f, lay
 
-    def _card_baidu(self) -> QFrame:
-        card, lay = self._card(
-            "账号与密钥 · 百度智能云",
-            "语音识别用这一套账号。申请地址 console.bce.baidu.com → 语音技术 → 创建应用，"
-            "个人实名认证后有免费额度。填完点「测试」验证。",
-        )
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        form.setSpacing(8)
+    def _add_baidu_fields(self, form: QFormLayout) -> None:
         self.ed_appid = QLineEdit()
         self.ed_apikey = QLineEdit()
         self.ed_secret = QLineEdit()
         for e in (self.ed_apikey, self.ed_secret):
             e.setEchoMode(QLineEdit.EchoMode.Password)
-        self.chk_show = QCheckBox("显示密钥")
-        self.chk_show.toggled.connect(self._toggle_secret)
+        self.chk_show_baidu = QCheckBox("显示密钥")
+        self.chk_show_baidu.toggled.connect(self._toggle_baidu_secret)
         form.addRow("AppID", self.ed_appid)
         form.addRow("API Key", self.ed_apikey)
         form.addRow("Secret Key", self.ed_secret)
-        form.addRow("", self.chk_show)
-        lay.addLayout(form)
 
-        row = QHBoxLayout()
+        actions = QWidget()
+        row = QHBoxLayout(actions)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.chk_show_baidu)
         self.lab_baidu = QLabel("未测试")
         self.lab_baidu.setObjectName("sub")
-        btn = QPushButton("测试账号")
-        btn.clicked.connect(self._test_baidu)
-        row.addWidget(btn)
+        self.lab_baidu.setWordWrap(True)
+        self.btn_baidu_test = QPushButton("测试账号")
+        self.btn_baidu_test.clicked.connect(self._test_baidu)
+        row.addWidget(self.btn_baidu_test)
         row.addWidget(self.lab_baidu, 1)
-        lay.addLayout(row)
-        return card
+        form.addRow("", actions)
+
+        hint = QLabel("在百度智能云控制台的「语音技术」中创建应用。Secret Key 用于测试账号。")
+        hint.setObjectName("sub")
+        hint.setWordWrap(True)
+        form.addRow("", hint)
+        self.baidu_rows = [self.ed_appid, self.ed_apikey, self.ed_secret, actions, hint]
 
     def _card_asr(self) -> QFrame:
-        card, lay = self._card(
-            "语音识别",
-            "这里只放账号和密钥——引擎在首页就能直接换。\n"
-            "全部为流式引擎（边说边出字）；识别语言由引擎能力决定，在首页选。",
-        )
+        card, lay = self._card("云端识别")
         form = QFormLayout()
         form.setSpacing(8)
-        self.cmb_asr = QComboBox()
-        # 和首页共用一份清单，语种与百度模型号都来自 capabilities
-        for label, val in ENGINE_CHOICES:
-            self.cmb_asr.addItem(label, val)
-        self.cmb_asr.currentIndexChanged.connect(self._refresh_visibility)
-        form.addRow("引擎", self.cmb_asr)
-        self.form_asr = form
+        self._add_baidu_fields(form)
 
         self.ed_az_ep = QLineEdit()
         self.ed_az_ep.setPlaceholderText("https://<resource>.services.ai.azure.com")
@@ -325,7 +398,8 @@ class SettingsDialog(QDialog):
         self.ed_g_tok = QLineEdit()
         self.ed_g_tok.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_g_tok.setPlaceholderText("或直接填 access token（1 小时过期）")
-        form.addRow("Google 服务账号", self.ed_g_sa)
+        google_file = self._path_field(self.ed_g_sa, directory=False)
+        form.addRow("Google 服务账号", google_file)
         form.addRow("Google Token", self.ed_g_tok)
 
         # 模型与区域：v2 是区域化服务，哪个模型在哪个区域有中文，差别很大。
@@ -354,9 +428,8 @@ class SettingsDialog(QDialog):
         self.cmb_g_model.currentIndexChanged.connect(self._sync_google_hint)
         self.cmb_g_area.currentIndexChanged.connect(self._sync_google_hint)
         self._ping_rows: list = []
-        self._ping: _PingWorker | None = None
         self.g_rows = [
-            self.ed_g_sa, self.ed_g_tok,
+            google_file, self.ed_g_tok,
             self.cmb_g_model, area_box, self.lab_google,
         ]
 
@@ -365,62 +438,39 @@ class SettingsDialog(QDialog):
         self.lab_ensemble.setWordWrap(True)
         form.addRow("并行成员", self.lab_ensemble)
 
-        self.lab_model = QLabel("")
-        self.lab_model.setObjectName("sub")
-        self.lab_model.setWordWrap(True)
-        form.addRow("离线模型", self.lab_model)
         self.form_asr = form
         lay.addLayout(form)
         return card
 
-    def _card_interim(self) -> QFrame:
-        card, lay = self._card(
-            "同传模式（边说边译）",
-            "打开后，句子还没说完就先把译文草稿推上屏幕，落句时再用定稿替换——"
-            "这是同传跟不跟得上的关键。关掉的话译文要等整句落定，字幕会明显滞后半句。",
-        )
-        self.chk_interim = QCheckBox("启用边说边译")
-        self.chk_interim.toggled.connect(self._sync_interim_hint)
-        lay.addWidget(self.chk_interim)
+    def _path_field(self, edit: QLineEdit, *, directory: bool,
+                    filters: str = "JSON (*.json)") -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(edit, 1)
+        browse = QPushButton("浏览…")
+        layout.addWidget(browse)
 
-        form = QFormLayout()
-        form.setSpacing(8)
-        self.spn_after = QDoubleSpinBox()
-        self.spn_after.setRange(0.2, 3.0)
-        self.spn_after.setSingleStep(0.1)
-        self.spn_after.setSuffix(" 秒")
-        self.spn_after.setToolTip("开口后多久开始送第一次草稿翻译。太短会翻到半截词，0.5–0.8 比较稳。")
-        self.spn_interval = QDoubleSpinBox()
-        self.spn_interval.setRange(0.2, 2.0)
-        self.spn_interval.setSingleStep(0.05)
-        self.spn_interval.setSuffix(" 秒")
-        self.spn_interval.setToolTip("两次草稿之间最小间隔。太密会打爆翻译接口且译文跳变。")
-        form.addRow("开口后开始", self.spn_after)
-        form.addRow("草稿间隔", self.spn_interval)
-        lay.addLayout(form)
+        def select_path() -> None:
+            if directory:
+                path = QFileDialog.getExistingDirectory(self, "选择离线模型文件夹", edit.text())
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, "选择模型文件", edit.text(), filters)
+            if path:
+                edit.setText(path)
 
-        self.lab_interim = QLabel("")
-        self.lab_interim.setObjectName("sub")
-        self.lab_interim.setWordWrap(True)
-        lay.addWidget(self.lab_interim)
-        return card
+        browse.clicked.connect(select_path)
+        return row
 
     def _card_mt(self) -> QFrame:
-        card, lay = self._card("翻译", "大模型支持上下文、能把半句直译；百度翻译更快更便宜，但逐句独立。")
+        card, lay = self._card("云端翻译")
         form = QFormLayout()
         form.setSpacing(8)
-        self.cmb_mt = QComboBox()
-        for label, val in MT_CHOICES:
-            self.cmb_mt.addItem(label, val)
-        self.cmb_mt.currentIndexChanged.connect(self._refresh_visibility)
-        form.addRow("引擎", self.cmb_mt)
-
         self.ed_fy_appid = QLineEdit()
         self.ed_fy_secret = QLineEdit()
         self.ed_fy_secret.setEchoMode(QLineEdit.EchoMode.Password)
         self.lab_fy = QLabel(
-            "百度翻译是独立平台：去 fanyi-api.baidu.com 注册，拿它自己的 APPID 与密钥。"
-            "与上面的语音账号不通用。"
+            "请在 fanyi-api.baidu.com 获取百度翻译专用的 AppID 和密钥。"
         )
         self.lab_fy.setObjectName("sub")
         self.lab_fy.setWordWrap(True)
@@ -440,17 +490,21 @@ class SettingsDialog(QDialog):
         self.ed_tc_model.setPlaceholderText(TencentMtConfig.model)
         self.ed_tc_base = QLineEdit()
         self.ed_tc_base.setPlaceholderText("https://tokenhub.tencentmaas.com/v1")
-        self.lab_tc = QLabel(
-            "专用翻译模型（33 语种，8K 上下文），按 token 计费。"
-            "实测半句不补全、延迟约 1 秒，比通用大模型更适合逐句同传。"
-        )
+        self.chk_tc_stream = QCheckBox("逐步显示腾讯译文（流式）")
+        self.chk_tc_stream.setToolTip("中途返回的译文在能确认对应句子时先上屏。实际速度取决于接口响应。")
+        self.lab_tc = QLabel("混元专用翻译模型，按 Token 计费。")
         self.lab_tc.setObjectName("sub")
         self.lab_tc.setWordWrap(True)
         form.addRow("腾讯 API Key", self.ed_tc_key)
         form.addRow("腾讯模型", self.ed_tc_model)
         form.addRow("腾讯端点", self.ed_tc_base)
+        form.addRow("", self.chk_tc_stream)
         form.addRow("", self.lab_tc)
-        self.tc_rows = [self.ed_tc_key, self.ed_tc_model, self.ed_tc_base, self.lab_tc]
+        self.tc_rows = [self.ed_tc_key, self.ed_tc_model, self.ed_tc_base, self.chk_tc_stream, self.lab_tc]
+
+        self.ed_deepseek_key = QLineEdit()
+        self.ed_deepseek_key.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("DeepSeek API Key", self.ed_deepseek_key)
 
         row = QHBoxLayout()
         self.lab_mt = QLabel("")
@@ -458,10 +512,172 @@ class SettingsDialog(QDialog):
         self.lab_mt.setWordWrap(True)
         btn = QPushButton("测试翻译")
         btn.clicked.connect(self._test_mt)
+        self.btn_mt_test = btn
         row.addWidget(btn)
         row.addWidget(self.lab_mt, 1)
         lay.addLayout(row)
         return card
+
+    @staticmethod
+    def _integer(form, label, maximum, default_text=None, minimum=0):
+        box = QSpinBox()
+        box.setRange(minimum, maximum)
+        if default_text:
+            box.setSpecialValueText(default_text)
+        form.addRow(label, box)
+        return box
+
+    def _local_form(self, title):
+        card, layout = self._card(title)
+        form = QFormLayout()
+        form.setSpacing(10)
+        layout.addLayout(form)
+        return card, form
+
+    @staticmethod
+    def _model_docs(form, url):
+        link = QLabel(f'<a href="{url}">模型文档</a>')
+        link.setOpenExternalLinks(True)
+        form.addRow(link)
+
+    def _card_local_qwen(self):
+        card, form = self._local_form("Qwen3-ASR 1.7B")
+        hint = QLabel("Qwen3-ASR 走 llama.cpp（GGUF + mmproj），文件放在「识别部署目录 / llamacpp-ab」。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        self.ed_qwen_model = QLineEdit()
+        self.ed_qwen_model.setPlaceholderText("Qwen3-ASR-1.7B-Q8_0.gguf")
+        form.addRow("模型文件", self._path_field(self.ed_qwen_model, directory=False,
+                                            filters="GGUF (*.gguf);;所有文件 (*)"))
+        self.ed_qwen_mmproj = QLineEdit()
+        self.ed_qwen_mmproj.setPlaceholderText("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf")
+        form.addRow("音频投影 mmproj", self._path_field(self.ed_qwen_mmproj, directory=False,
+                                                     filters="GGUF (*.gguf);;所有文件 (*)"))
+        self.qwen_threads = self._integer(form, "CPU 线程", 256, "llama.cpp 默认")
+        self._model_docs(form, "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF")
+        return card
+
+    def _card_local_rumble(self):
+        card, form = self._local_form("Rumble-2-Flash")
+        hint = QLabel("Rumble 走 llama.cpp（GGUF + mmproj），文件放在「识别部署目录 / llamacpp-ab」。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        self.ed_rumble_model = QLineEdit()
+        self.ed_rumble_model.setPlaceholderText("Rumble-2-Flash-AD-Q5_K_M.gguf")
+        form.addRow("模型文件", self._path_field(self.ed_rumble_model, directory=False,
+                                            filters="GGUF (*.gguf);;所有文件 (*)"))
+        self.ed_rumble_mmproj = QLineEdit()
+        self.ed_rumble_mmproj.setPlaceholderText("mmproj-Rumble-2-Flash-Q8_0.gguf")
+        form.addRow("音频投影 mmproj", self._path_field(self.ed_rumble_mmproj, directory=False,
+                                                     filters="GGUF (*.gguf);;所有文件 (*)"))
+        self.rumble_threads = self._integer(form, "CPU 线程", 256, "llama.cpp 默认")
+        self.rumble_english_silence = self._integer(form, "英文句末静音", 5000, "跟随全局设置")
+        self.rumble_english_silence.setSuffix(" ms")
+        self.rumble_english_silence.setSingleStep(50)
+        self.rumble_english_silence.setToolTip("英文停顿达到此时长后开始识别。调低会更快出字幕，也更容易在句中断开。")
+        self._model_docs(form, "https://huggingface.co/Reson8/Rumble-2-Flash")
+        return card
+
+    def _card_local_shared(self):
+        card, form = self._local_form("本地运行设置")
+        self.ed_local_root = QLineEdit()
+        form.addRow("识别部署目录", self._path_field(self.ed_local_root, directory=True))
+        self.local_parallel = QComboBox()
+        self.local_parallel.addItem("1 · 识别与翻译依次运行", False)
+        self.local_parallel.addItem("2 · 允许识别与翻译同时运行", True)
+        form.addRow("本地推理并发", self.local_parallel)
+        self.ed_llama_bin = QLineEdit()
+        self.ed_llama_bin.setPlaceholderText("<识别部署目录>/llamacpp-ab/llama-bin/llama-server.exe")
+        form.addRow("llama-server 路径",
+                    self._path_field(self.ed_llama_bin, directory=False,
+                                     filters="llama-server (llama-server.exe);;所有文件 (*)"))
+        self.cmb_local_mt_model = QComboBox()
+        self.cmb_local_mt_model.setEditable(True)
+        self.cmb_local_mt_model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.cmb_local_mt_model.addItems(LOCAL_MT_MODELS)
+        form.addRow("首页本地翻译模型", self.cmb_local_mt_model)
+        return card
+
+    def _card_local_mt(self):
+        card, form = self._local_form("本地翻译")
+        hint = QLabel("HY-MT3 走 llama.cpp（GGUF）。标签只是参数档案，模型文件在下面一行指定。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        self.ed_mt_gguf = QLineEdit()
+        self.ed_mt_gguf.setToolTip("相对路径按「识别部署目录」解析；也可以填绝对路径。")
+        form.addRow("模型文件", self._path_field(self.ed_mt_gguf, directory=False,
+                                            filters="GGUF (*.gguf);;所有文件 (*)"))
+        self.profile_note = QLabel()
+        self.profile_note.setWordWrap(True)
+        self.profile_note.setOpenExternalLinks(True)
+        self.mt_threads = self._integer(form, "翻译 CPU 线程", 256, "llama.cpp 默认")
+        self.mt_ctx = self._integer(form, "上下文长度", 262144, "llama.cpp 默认")
+        self.mt_predict = self._integer(form, "最大输出 token 数", 65536, minimum=1)
+        self.mt_temperature = QDoubleSpinBox()
+        self.mt_temperature.setRange(0.0, 2.0)
+        self.mt_temperature.setSingleStep(0.1)
+        form.addRow("采样温度", self.mt_temperature)
+        self.mt_k = self._integer(form, "候选词数 top_k", 65536, "关闭")
+        self.mt_p = QDoubleSpinBox()
+        self.mt_penalty = QDoubleSpinBox()
+        for label, box, maximum in (("累计概率 top_p", self.mt_p, 1.0),
+                                    ("重复惩罚", self.mt_penalty, 10.0)):
+            box.setRange(0.0, maximum)
+            box.setSingleStep(0.05)
+            form.addRow(label, box)
+        self.mt_temperature.setToolTip("较低值倾向于稳定措辞。模型卡推荐 0.7；调成 0 为贪心解码。")
+        self.mt_ctx.setToolTip("上下文容纳提示、术语、前文及译文。较大的窗口需要更多内存。")
+        self.mt_predict.setToolTip("每次译文的生成上限。过低会截断长句。")
+        self.mt_p.setToolTip("累计概率阈值。调低会收窄候选词范围；0 表示不过滤。")
+        self.mt_k.setToolTip("每一步保留的候选词数。0 表示不限制。")
+        self.mt_penalty.setToolTip("增大可抑制重复；请留意原文中有意义的重复。")
+        form.addRow(self.profile_note)
+        self.btn_local_mt_test = QPushButton("测试翻译")
+        self.btn_local_mt_test.clicked.connect(lambda: self._test_mt(local=True))
+        self.lab_local_mt = QLabel()
+        self.lab_local_mt.setWordWrap(True)
+        form.addRow(self.btn_local_mt_test, self.lab_local_mt)
+        return card
+
+    def _store_profile(self):
+        if not self._editing_tag:
+            return
+        params = self._draft_local_mt.parameters(self._editing_tag)
+        for name, box in self._profile_boxes.items():
+            setattr(params, name, box.value())
+        self._draft_local_mt.profiles[self._editing_tag] = asdict(params)
+        path = self.ed_mt_gguf.text().strip()
+        if path:
+            self._draft_local_mt.files[self._editing_tag] = path
+        else:
+            self._draft_local_mt.files.pop(self._editing_tag, None)
+
+    def _edit_profile(self, tag):
+        if not tag or tag == self._editing_tag:
+            return
+        self._store_profile()
+        self._editing_tag = tag
+        self.lab_local_mt.clear()
+        params = self._draft_local_mt.parameters(tag)
+        for name, box in self._profile_boxes.items():
+            box.setValue(getattr(params, name))
+        self.ed_mt_gguf.setText(str(self._draft_local_mt.files.get(tag, "")))
+        self.ed_mt_gguf.setPlaceholderText(LOCAL_MT_FILES.get(tag, "模型文件（GGUF）"))
+        if tag in LOCAL_MT_MODELS:
+            # “实时”看的是参数量，不是档位顺序：1.8B 的两个量化档都能跟上
+            # 说话速度，7B 只能拿来回看/对照。
+            use = "本机实时字幕" if tag.startswith("hy-mt3:1.8b") else "离线复译和质量对照"
+            self.profile_note.setText(
+                f"建议用途：{use}。腾讯部署示例：上下文 8192、输出上限 4096、温度 0.7、"
+                "top_p 0.6、top_k 20、重复惩罚 1.05。"
+                '<a href="https://github.com/Tencent-Hunyuan/Hy-MT3#inference-and-deployment">官方说明</a>')
+        else:
+            self.profile_note.setText("自定义标签。模型文件与参数由本页决定。")
+
+    def _select_active_profile(self):
+        tag = self.cmb_local_mt_model.currentText().strip()
+        if tag and ("local_mt", tag) not in self._nav_items:
+            self._add_translation_tag(tag)
 
     def _make_slider(
         self,
@@ -504,42 +720,45 @@ class SettingsDialog(QDialog):
     def _card_overlay(self) -> QFrame:
         card, lay = self._card(
             "字幕条",
-            "悬浮字幕窗的外观。保存后立即生效，不用重新开始；"
-            "右键字幕条还能临时调字号和透明度。",
+            "字幕条靠左显示上一两句原文与译文。拖动边缘或四角：拉高就多显示几段，"
+            "压到最矮只剩一段；字号随窗格缩放。",
         )
         form = QFormLayout()
         form.setSpacing(10)
 
-        box, self.sld_ov_font = self._make_slider(14, 72, 30, " px")
-        box.setToolTip("译文那一行的大小。")
-        form.addRow("译文字号", box)
-
-        box, self.sld_ov_src = self._make_slider(0, 72, 0, " px", zero_text="自动")
-        box.setToolTip(
-            "原文（识别结果）的大小。\n"
-            "最左边 = 自动：识别模式与译文同大，同传模式取译文的 70%。\n"
-            "拖到具体值就固定，不受模式影响；字幕条右键也能单独调。"
-        )
-        form.addRow("原文字号", box)
-
-        box, self.sld_ov_width = self._make_slider(480, 3840, 1080, " px", step=20)
-        box.setToolTip("整条字幕的宽度。字越大，同一行能放的字越少。")
+        box, self.sld_ov_width = self._make_slider(320, 3840, 1080, " px", step=20)
+        box.setToolTip("整条字幕的宽度。也可直接拖动字幕条边缘。")
         form.addRow("宽度", box)
 
-        box, self.sld_ov_height = self._make_slider(0, 2160, 0, " px", zero_text="自动", step=20)
-        box.setToolTip("最左边 = 高度跟着内容走。拖动字幕条边框也会写进这里。")
+        box, self.sld_ov_height = self._make_slider(0, 2160, 0, " px", zero_text="随宽度", step=20)
+        box.setToolTip("最左边 = 高度随宽度缩放。拖动字幕条上下边缘可固定高度。")
         form.addRow("高度", box)
 
-        box, self.sld_ov_lines = self._make_slider(1, 8, 3, " 句")
-        box.setToolTip(
-            "字幕条上最多留几段原文（一段就是识别出的一句/一段话）。"
-            "超出或窗口高度不够时，先淘汰最旧的一段，不切半段。"
-        )
-        form.addRow("保留句数", box)
+        box, self.sld_ov_src_font = self._make_slider(50, 200, 100, " %", step=5)
+        self.sld_ov_src_font.setAccessibleName("原文字号")
+        form.addRow("原文字号", box)
+
+        box, self.sld_ov_font = self._make_slider(50, 200, 100, " %", step=5)
+        box.setToolTip("100% 为默认字号。字幕变长时保留字号，优先显示最近的段落。")
+        self.sld_ov_font.setAccessibleName("译文字号")
+        form.addRow("译文字号", box)
 
         box, self.sld_ov_opacity = self._make_slider(72, 100, 92, " %")
         box.setToolTip("底色不透明度。低于 72% 字会糊在画面里，所以下限卡住。")
         form.addRow("底色不透明度", box)
+
+        # 段数 / 段距：直接决定"一屏能看到几句"。最左 = 自动，
+        # 自动档下拖动字幕条高度就会增减段数。
+        box, self.sld_ov_rows = self._make_slider(0, 6, 0, " 段", zero_text="随高度")
+        box.setToolTip(
+            "字幕条显示几段（一段 = 一句原文 + 它的译文）。\n"
+            "最左边 = 随窗口高度自动：拉高就多显示几段，压到最矮只剩一段。"
+        )
+        form.addRow("显示段数", box)
+
+        box, self.sld_ov_gap = self._make_slider(0, 60, 0, " px", zero_text="随字号", step=2)
+        box.setToolTip("一段原文译文与下一段之间的距离。最左边 = 跟随字号自动。")
+        form.addRow("段间距", box)
 
         self.chk_ov_src = QCheckBox("同时显示原文（小字在译文上方）")
         self.chk_ov_src.setToolTip("只看译文时关掉，字幕会更紧凑。")
@@ -550,8 +769,8 @@ class SettingsDialog(QDialog):
         self.preview = SubtitlePreview()
         lay.addWidget(self.preview)
         for w in (
-            self.sld_ov_font, self.sld_ov_src, self.sld_ov_width,
-            self.sld_ov_height, self.sld_ov_opacity,
+            self.sld_ov_width, self.sld_ov_height, self.sld_ov_src_font, self.sld_ov_font,
+            self.sld_ov_opacity, self.sld_ov_rows, self.sld_ov_gap,
         ):
             w.valueChanged.connect(self._refresh_preview)
         self.chk_ov_src.toggled.connect(self._refresh_preview)
@@ -568,11 +787,14 @@ class SettingsDialog(QDialog):
 
     def _refresh_preview(self) -> None:
         self.preview.refresh(
-            int(self.sld_ov_font.value()),
             int(self.sld_ov_width.value()),
+            int(self.sld_ov_height.value()),
             self.sld_ov_opacity.value() / 100.0,
             self.chk_ov_src.isChecked(),
-            int(self.sld_ov_src.value()),
+            asr_only=self.cfg.mode == "asr", font_scale=self.sld_ov_font.value(),
+            source_scale=self.sld_ov_src_font.value(),
+            rows=int(self.sld_ov_rows.value()),
+            row_gap_px=int(self.sld_ov_gap.value()),
         )
 
     def _overlay_full_width(self) -> None:
@@ -587,7 +809,7 @@ class SettingsDialog(QDialog):
         self.lab_ov.setText(f"已设为 {self.sld_ov_width.value()} px（屏宽的 80%）")
 
     # ------------------------------------------------------------------ 行为
-    def _toggle_secret(self, on: bool) -> None:
+    def _toggle_baidu_secret(self, on: bool) -> None:
         mode = QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password
         self.ed_apikey.setEchoMode(mode)
         self.ed_secret.setEchoMode(mode)
@@ -600,7 +822,6 @@ class SettingsDialog(QDialog):
 
         self._fill_fields()
 
-        self._select(self.cmb_mt, self.cfg.mt.provider)
         self.ed_fy_appid.setText(self.cfg.fanyi.app_id)
         self.ed_fy_secret.setText(self.cfg.fanyi.secret_key)
 
@@ -618,7 +839,7 @@ class SettingsDialog(QDialog):
         area = self.cmb_g_area.currentData()
         if not model or not area:
             return
-        ok, note = google_check(model, area)
+        ok, note = google_check(model, area, self.cfg.mt.source_lang)
         if ok is True:
             text = f"✓ {note}"
         elif ok is False:
@@ -631,7 +852,7 @@ class SettingsDialog(QDialog):
             order = ranked(self._ping_rows)
             # 只报「当前模型能用的」节点里最快的——报全网最快没意义，
             # chirp_3 用不了亚太节点，那样的第一名只会误导。
-            usable = [(l, m) for l, m in order if google_check(model, l)[0] is not False]
+            usable = [(l, m) for l, m in order if google_check(model, l, self.cfg.mt.source_lang)[0] is not False]
             if usable:
                 # 报前三名而不是只报第一：单次握手噪声大，第一名未必稳定
                 top = "  ".join(f"{l} {m:.0f}" for l, m in usable[:3])
@@ -641,21 +862,21 @@ class SettingsDialog(QDialog):
                 )
         self.lab_google.setText(text)
 
-    def closeEvent(self, event) -> None:  # noqa: N802
-        # 测速线程还没跑完就销毁对话框，Qt 会因线程未结束而报错
-        if self._ping is not None and self._ping.isRunning():
-            self._ping.wait(4000)
-        super().closeEvent(event)
-
     def _ping_google(self) -> None:
-        if self._ping is not None and self._ping.isRunning():
+        if not self.btn_g_ping.isEnabled():
             return
         self.btn_g_ping.setEnabled(False)
         self.btn_g_ping.setText("测速中…")
-        self.lab_google.setText("正在测 8 个节点的握手延迟，通常 5–10 秒…")
-        self._ping = _PingWorker(self)
-        self._ping.rows_ready.connect(self._on_ping_done)
-        self._ping.start()
+        self.lab_google.setText("正在测各节点的握手延迟，通常 5–10 秒…")
+        def measure() -> list:
+            try:
+                from ..netprobe import probe_all
+
+                return probe_all(times=3)
+            except Exception:
+                return []
+
+        run_background(self, measure, self._on_ping_done)
 
     def _on_ping_done(self, rows) -> None:
         self.btn_g_ping.setEnabled(True)
@@ -669,23 +890,11 @@ class SettingsDialog(QDialog):
             return
         self._sync_google_hint()
         model = self.cmb_g_model.currentData()
-        usable = [(l, m) for l, m in order if google_check(model, l)[0] is not False]
+        usable = [(l, m) for l, m in order if google_check(model, l, self.cfg.mt.source_lang)[0] is not False]
         if not usable:
             self.lab_google.setText(
                 self.lab_google.text() + f"\n注意：没有一个可达节点能跑 {model}，得换模型"
             )
-
-    def _sync_interim_hint(self) -> None:
-        on = self.chk_interim.isChecked()
-        self.spn_after.setEnabled(on)
-        self.spn_interval.setEnabled(on)
-        if on:
-            self.lab_interim.setText(
-                "草稿译文会用浅色显示，落句后变深色。翻译接口按调用次数计费，"
-                "间隔调小会增加调用量。"
-            )
-        else:
-            self.lab_interim.setText("已关闭：译文要等整句落定才出现，字幕会滞后约半句到一句。")
 
     def _fill_fields(self) -> None:
         """把 config 里的值灌进控件。**只在打开设置页时调一次。**
@@ -693,9 +902,6 @@ class SettingsDialog(QDialog):
         原来这段和 `_refresh_visibility` 混在一起，结果是：改完密钥还没保存，
         随手切一下引擎下拉，所有输入框就被 config 里的旧值覆盖回去。
         """
-        a = self.cfg.asr
-        self._select(self.cmb_asr, a.provider)
-        self.lab_model.setText(str(a.resolved_model_dir()))
 
         az = self.cfg.azure
         self.ed_az_ep.setText(az.endpoint)
@@ -737,35 +943,50 @@ class SettingsDialog(QDialog):
         self.ed_tc_key.setText(self.cfg.tencent.api_key)
         self.ed_tc_model.setText(self.cfg.tencent.model)
         self.ed_tc_base.setText(self.cfg.tencent.base_url)
+        self.chk_tc_stream.setChecked(self.cfg.tencent.streaming)
+        self.ed_deepseek_key.setText(self.cfg.deepseek.api_key)
+        local = self.cfg.local_inference
+        self.ed_local_root.setText(self.cfg.asr.local_model_root)
+        self.local_parallel.setCurrentIndex(int(local.parallel))
+        self.qwen_threads.setValue(local.asr_threads if local.qwen_threads is None else local.qwen_threads)
+        self.rumble_threads.setValue(local.asr_threads if local.rumble_threads is None else local.rumble_threads)
+        self.rumble_english_silence.setValue(local.rumble_english_silence_ms)
+        self.ed_rumble_model.setText(local.llama_model)
+        self.ed_rumble_mmproj.setText(local.llama_mmproj)
+        self.ed_qwen_model.setText(local.llama_qwen_model)
+        self.ed_qwen_mmproj.setText(local.llama_qwen_mmproj)
+        self.ed_llama_bin.setText(local.llama_bin)
+        self._draft_local_mt = deepcopy(self.cfg.local_mt)
+        self._editing_tag = ""
+        self._profile_boxes = dict(threads=self.mt_threads, ctx=self.mt_ctx,
+                                   temperature=self.mt_temperature, num_predict=self.mt_predict,
+                                   top_k=self.mt_k, top_p=self.mt_p, repeat_penalty=self.mt_penalty)
+        self.cmb_local_mt_model.setCurrentText(self.cfg.local_mt.model)
+        self.cmb_local_mt_model.activated.connect(self._select_active_profile)
+        self.cmb_local_mt_model.lineEdit().editingFinished.connect(self._select_active_profile)
 
         ui = self.cfg.ui
-        self.sld_ov_font.setValue(int(ui.overlay_font_px))
-        self.sld_ov_src.setValue(int(getattr(ui, "overlay_src_px", 0) or 0))
+        self.sld_ov_src_font.setValue(ui.overlay_source_font_scale)
+        self.sld_ov_font.setValue(ui.overlay_font_scale)
         self.sld_ov_width.setValue(int(ui.overlay_width))
         self.sld_ov_height.setValue(int(getattr(ui, "overlay_height", 0) or 0))
-        self.sld_ov_lines.setValue(int(ui.history_lines))
         self.sld_ov_opacity.setValue(int(round(float(ui.overlay_opacity) * 100)))
+        self.sld_ov_rows.setValue(int(getattr(ui, "overlay_rows", 0) or 0))
+        self.sld_ov_gap.setValue(int(getattr(ui, "overlay_row_gap", 0) or 0))
         self.chk_ov_src.setChecked(bool(ui.show_source))
-
-        self.chk_interim.setChecked(bool(self.cfg.interim.enabled))
-        self.spn_after.setValue(float(self.cfg.interim.after_s))
-        self.spn_interval.setValue(float(self.cfg.interim.interval_s))
 
     def _refresh_visibility(self) -> None:
         """只决定「哪些行该显示」，绝不回写控件值。"""
-        asr = self.cmb_asr.currentData()
+        asr = self._asr_editor
         # 注意：这里不能用 w.isVisible() 回读——窗口还没 show 时它恒为 False，
         # 会把标签永久隐藏（踩过一次）。必须用"期望值"显式设置。
         members = self.cfg.asr.members or [
-            {"provider": "sherpa_online", "role": "draft"},
-            {"provider": "baidu", "role": "final"},
+            {"provider": "baidu", "role": "both"},
         ]
         self.lab_ensemble.setText(
             "、".join(f"{m.get('provider')}({m.get('role')})" for m in members)
         )
-        self._sync_interim_hint()
         for w, want in (
-            (self.lab_model, asr == "sherpa_online"),
             (self.lab_ensemble, asr == "ensemble"),
         ):
             w.setVisible(want)
@@ -773,6 +994,7 @@ class SettingsDialog(QDialog):
             if lab is not None:
                 lab.setVisible(want)
         for rows, targets in (
+            (self.baidu_rows, ("baidu",)),
             (self.ali_rows, ("aliyun",)),
             (self.volc_rows, ("volc",)),
             (self.g_rows, ("google",)),
@@ -799,7 +1021,7 @@ class SettingsDialog(QDialog):
             if lab is not None:
                 lab.setVisible(want)
 
-        mt = self.cmb_mt.currentData()
+        mt = self._mt_editor
         for w in self.tc_rows:
             w.setVisible(mt == "tencent_mt")
             lab = self.form_mt.labelForField(w)
@@ -810,158 +1032,148 @@ class SettingsDialog(QDialog):
             lab = self.form_mt.labelForField(w)
             if lab is not None:
                 lab.setVisible(mt == "baidu")
+        self.ed_deepseek_key.setVisible(mt == "deepseek")
+        self.form_mt.labelForField(self.ed_deepseek_key).setVisible(mt == "deepseek")
 
-        # 识别器自带译文时翻译层是空转的：这一块必须置灰并说明，
-        # 否则用户会以为这里的引擎生效，改了半天没反应。
-        asr_has_mt = caps.has_builtin_translation(asr)
-        for w in (self.cmb_mt, *self.tc_rows, *self.fy_rows):
-            w.setEnabled(not asr_has_mt)
-        if asr_has_mt:
-            self.lab_mt.setText(
-                "当前识别引擎自带译文，这里的翻译引擎不生效；"
-                "翻译方向请在主面板「工作模式」里直接选"
-            )
-        elif self.lab_mt.text().startswith("当前识别引擎自带译文"):
-            # 换回只识别的引擎时把这句旧提示清掉，否则一直挂着
-            self.lab_mt.setText("")
+    def _run_service_check(
+        self, button: QPushButton, label: QLabel, check: Callable[[], str],
+    ) -> None:
+        if button in self._checking or not button.isEnabled():
+            return
+        self._checking.add(button)
+        button.setEnabled(False)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setText("正在测试连接…")
 
+        def worker() -> str:
+            try:
+                return check()
+            except Exception as exc:
+                # 本地模型报的是"缺哪个 GGUF / 端口被谁占了"，云端报的是凭证与网络，
+                # 把原始信息带出来，别让用户对着一句笼统的"连接失败"猜。
+                detail = str(exc)[:200] or "请检查凭证、服务地址和网络。"
+                return f"连接失败（{type(exc).__name__}）：{detail}"
+
+        run_background(self, worker, lambda result: self._show_service_result(button, label, result))
+
+    def _show_service_result(self, button: QPushButton, label: QLabel, result: str) -> None:
+        self._checking.discard(button)
+        button.setEnabled(True)
+        if button is self.btn_mt_test:
+            if self._mt_editor != self._tested_mt:
+                label.clear()
+                return
+        if button is self.btn_local_mt_test and self._editing_tag != self._tested_tag:
+            label.clear()
+            return
+        label.setText(result)
 
     def _test_baidu(self) -> None:
-        import httpx
-
-        appid, key, secret = self.ed_appid.text().strip(), self.ed_apikey.text().strip(), self.ed_secret.text().strip()
+        appid = self.ed_appid.text().strip()
+        key = self.ed_apikey.text().strip()
+        secret = self.ed_secret.text().strip()
         if not (appid and key and secret):
-            self.lab_baidu.setText("三项都要填")
+            self.lab_baidu.setText("填写 AppID、API Key 和 Secret Key 后再测试。")
             return
-        self.lab_baidu.setText("测试中…")
-        QApplication_process()
-        try:
-            r = httpx.post(
+
+        def check() -> str:
+            import httpx
+
+            response = httpx.post(
                 "https://openapi.baidu.com/oauth/2.0/token",
                 params={"grant_type": "client_credentials", "client_id": key, "client_secret": secret},
                 timeout=10,
             )
-            obj = r.json()
-            if "access_token" in obj:
-                self.lab_baidu.setText(f"✓ 通过，token 有效期 {int(obj.get('expires_in', 0))/86400:.0f} 天")
-            else:
-                self.lab_baidu.setText(f"✗ {obj.get('error')}: {obj.get('error_description')}")
-        except Exception as e:
-            self.lab_baidu.setText(f"✗ {type(e).__name__}: {e}")
+            data = response.json()
+            if "access_token" in data:
+                days = int(data.get("expires_in", 0)) / 86400
+                return f"凭证有效，令牌有效期 {days:.0f} 天。"
+            return "凭证验证失败，请核对 API Key 和 Secret Key。"
+
+        self._run_service_check(self.btn_baidu_test, self.lab_baidu, check)
 
     def _test_qwen(self) -> None:
-        """握手一次，确认 Key / 地域 / 业务空间 ID 是配套的。
-
-        只发 session.update 就关，不推音频、不触发翻译——不消耗额度。
-        """
-        import json as _json
-        import time as _time
-
         key = self.ed_qw_key.text().strip()
         if not key:
-            self.lab_qw.setText("先填 API Key")
+            self.lab_qw.setText("先填写 API Key。")
             return
-        region = self.cmb_qw_region.currentData() or "beijing"
-        ws_id = self.ed_qw_ws.text().strip()
-        if ws_id:
-            host = (
-                f"{ws_id}.cn-beijing.maas.aliyuncs.com"
-                if region == "beijing"
-                else f"{ws_id}.ap-southeast-1.maas.aliyuncs.com"
-            )
-        else:
-            host = (
-                "dashscope.aliyuncs.com" if region == "beijing" else "dashscope-intl.aliyuncs.com"
-            )
-        url = (self.cfg.dashscope.url or "").strip() or (
-            f"wss://{host}/api-ws/v1/realtime"
-            f"?model={self.cfg.dashscope.model or 'qwen3.8-livetranslate-flash-realtime'}"
+        cfg = replace(
+            self.cfg.dashscope,
+            api_key=key,
+            region=self.cmb_qw_region.currentData() or "beijing",
+            workspace_id=self.ed_qw_ws.text().strip(),
+            url=self.ed_qw_url.text().strip(),
         )
-        self.lab_qw.setText("握手测试中…")
-        QApplication_process()
-        try:
+
+        def check() -> str:
+            import json
+            import time
+
             import websocket
 
-            ws = websocket.create_connection(url, header=[f"Authorization: Bearer {key}"], timeout=8)
+            ws = websocket.create_connection(
+                cfg.url.strip() or f"{cfg.endpoint()}?model={cfg.model}",
+                header=[f"Authorization: Bearer {key}"], timeout=8,
+            )
             try:
-                ws.send(
-                    _json.dumps(
-                        {
-                            "type": "session.update",
-                            "session": {
-                                "output_modalities": ["text"],
-                                "translation": {"language": "en"},
-                            },
-                        }
-                    )
-                )
-                deadline = _time.time() + 6
-                while _time.time() < deadline:
+                ws.send(json.dumps({
+                    "type": "session.update",
+                    "session": {"output_modalities": ["text"], "translation": {"language": "en"}},
+                }))
+                deadline = time.monotonic() + 6
+                while (remaining := deadline - time.monotonic()) > 0:
+                    ws.settimeout(remaining)
                     raw = ws.recv()
                     if not raw:
-                        continue
-                    text = raw if isinstance(raw, str) else raw.decode("utf-8", "ignore")
-                    obj = _json.loads(text)
-                    kind = obj.get("type")
+                        break
+                    kind = json.loads(raw).get("type")
                     if kind == "session.updated":
-                        self.lab_qw.setText("✓ 握手通过，模型可用")
-                        return
+                        return "连接成功，模型可用。"
                     if kind == "error":
-                        err = obj.get("error") or {}
-                        self.lab_qw.setText(f"✗ {err.get('code')}: {err.get('message')}")
-                        return
-                self.lab_qw.setText("△ 连上了但没等到 session.updated：确认该模型已开通")
+                        return "服务拒绝建立会话，请检查 API Key、地域和工作空间。"
+                return "已连接，尚未收到会话确认。请检查模型是否已开通。"
             finally:
-                try:
-                    ws.close()
-                except Exception:
-                    pass
-        except Exception as e:
-            self.lab_qw.setText(f"✗ {type(e).__name__}: {e}")
+                ws.close()
 
-    def _test_mt(self) -> None:
-        provider = self.cmb_mt.currentData()
-        if provider == "tencent_mt":
-            import httpx
+        self._run_service_check(self.btn_qw_test, self.lab_qw, check)
 
-            key = self.ed_tc_key.text().strip()
-            base = (
-                self.ed_tc_base.text().strip() or "https://tokenhub.tencentmaas.com/v1"
-            ).rstrip("/")
-            model = self.ed_tc_model.text().strip() or TencentMtConfig.model
-            if not key:
-                self.lab_mt.setText("先填腾讯 API Key")
-                return
-            self.lab_mt.setText("测试中…")
-            QApplication_process()
-            try:
-                # 起一次真翻译而不是 ping：只有真译过才知道 key 和模型是不是配套的
-                r = httpx.post(
-                    f"{base}/chat/completions",
-                    headers={"Authorization": f"Bearer {key}"},
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": "把文本译成英语，只输出译文。"},
-                            {"role": "user", "content": "今天上午我们讨论三件事。"},
-                        ],
-                        "temperature": 0.1,
-                        "max_tokens": 80,
-                    },
-                    timeout=25,
-                )
-                if r.status_code == 200:
-                    out = (r.json()["choices"][0]["message"]["content"] or "").strip()
-                    self.lab_mt.setText(f"✓ 通过：{out[:40]}")
-                else:
-                    self.lab_mt.setText(f"✗ HTTP {r.status_code}: {r.text[:110]}")
-            except Exception as e:
-                self.lab_mt.setText(f"✗ {type(e).__name__}: {e}")
-        elif provider == "baidu":
-            self.lab_mt.setText("百度翻译用「翻译 AppID / 翻译密钥」，与语音账号分开")
+    def _test_mt(self, *, local=False) -> None:
+        button = self.btn_local_mt_test if local else self.btn_mt_test
+        label = self.lab_local_mt if local else self.lab_mt
+        if button in self._checking:
+            return
+        provider = "llamacpp" if local else self._mt_editor
+        if local:
+            self._tested_tag = self._editing_tag
         else:
-            self.lab_mt.setText("当前不翻译")
+            self._tested_mt = provider
+        if provider == "baidu":
+            label.setText("百度翻译使用独立的翻译 AppID 和密钥。")
+            return
 
+        cfg = deepcopy(self.cfg)
+        self._collect(cfg)
+        cfg.mt.provider = provider
+        if local:
+            cfg.local_mt.model = self._editing_tag
+        cfg.mt.source_lang, cfg.mt.target_lang = "zh", "en"
+
+        def check() -> str:
+            from ..providers import get_mt
+
+            translator = get_mt(provider)(cfg)
+            try:
+                sample = "会议上午九点开始。"
+                if provider == "deepseek" or (provider == "tencent_mt" and cfg.tencent.streaming):
+                    result = translator.translate_stream(sample)
+                else:
+                    result = translator.translate(sample)
+            finally:
+                if close := getattr(translator, "close", None):
+                    close()
+            return f"连接成功 · {result[:90]}" if result else "服务已响应，翻译结果为空。"
+
+        self._run_service_check(button, label, check)
 
     # ------------------------------------------------------------------ 保存
     def _collect(self, cfg: AppConfig) -> None:
@@ -969,7 +1181,6 @@ class SettingsDialog(QDialog):
         cfg.baidu.api_key = self.ed_apikey.text().strip()
         cfg.baidu.secret_key = self.ed_secret.text().strip()
 
-        cfg.asr.provider = self.cmb_asr.currentData()
         # 百度的模型号（dev_pid）由语言决定，没有独立控件；
         # 中/英/粤三档的映射在 capabilities.BAIDU_PID 里。
         if cfg.asr.provider == "baidu":
@@ -979,18 +1190,15 @@ class SettingsDialog(QDialog):
         cfg.azure.endpoint = self.ed_az_ep.text().strip()
         cfg.azure.api_key = self.ed_az_key.text().strip()
         cfg.azure.deployment = self.ed_az_dep.text().strip()
-        cfg.ui.overlay_font_px = int(self.sld_ov_font.value())
-        cfg.ui.overlay_src_px = int(self.sld_ov_src.value())
+        cfg.ui.overlay_source_font_scale = self.sld_ov_src_font.value()
+        cfg.ui.overlay_font_scale = self.sld_ov_font.value()
         cfg.ui.overlay_width = int(self.sld_ov_width.value())
         cfg.ui.overlay_height = int(self.sld_ov_height.value())
-        cfg.ui.history_lines = int(self.sld_ov_lines.value())
         cfg.ui.overlay_opacity = max(0.72, min(1.0, self.sld_ov_opacity.value() / 100.0))
+        cfg.ui.overlay_rows = max(0, min(6, int(self.sld_ov_rows.value())))
+        cfg.ui.overlay_row_gap = max(0, min(160, int(self.sld_ov_gap.value())))
         cfg.ui.show_source = self.chk_ov_src.isChecked()
 
-        cfg.interim.enabled = self.chk_interim.isChecked()
-        cfg.interim.after_s = float(self.spn_after.value())
-        cfg.interim.interval_s = float(self.spn_interval.value())
-        cfg.interim.sane()
         cfg.aliyun.access_key_id = self.ed_ali_ak.text().strip()
         cfg.aliyun.access_key_secret = self.ed_ali_sk.text().strip()
         cfg.aliyun.app_key = self.ed_ali_app.text().strip()
@@ -1019,9 +1227,25 @@ class SettingsDialog(QDialog):
             if x.strip()
         ]
 
-        cfg.mt.provider = self.cmb_mt.currentData()
+        cfg.deepseek.api_key = self.ed_deepseek_key.text().strip()
+        cfg.asr.local_model_root = self.ed_local_root.text().strip() or cfg.asr.local_model_root
+        local = cfg.local_inference
+        local.parallel = self.local_parallel.currentData()
+        local.qwen_threads = self.qwen_threads.value()
+        local.rumble_threads = self.rumble_threads.value()
+        local.rumble_english_silence_ms = self.rumble_english_silence.value()
+        local.llama_bin = self.ed_llama_bin.text().strip()
+        local.llama_model = self.ed_rumble_model.text().strip()
+        local.llama_mmproj = self.ed_rumble_mmproj.text().strip()
+        local.llama_qwen_model = self.ed_qwen_model.text().strip()
+        local.llama_qwen_mmproj = self.ed_qwen_mmproj.text().strip()
+        self._store_profile()
+        cfg.local_mt.profiles = deepcopy(self._draft_local_mt.profiles)
+        cfg.local_mt.files = deepcopy(self._draft_local_mt.files)
+        cfg.local_mt.model = self.cmb_local_mt_model.currentText().strip() or LocalMtConfig.model
         cfg.tencent.api_key = self.ed_tc_key.text().strip()
         cfg.tencent.model = self.ed_tc_model.text().strip() or TencentMtConfig.model
+        cfg.tencent.streaming = self.chk_tc_stream.isChecked()
         cfg.tencent.base_url = (
             self.ed_tc_base.text().strip() or "https://tokenhub.tencentmaas.com/v1"
         )
@@ -1029,10 +1253,12 @@ class SettingsDialog(QDialog):
         cfg.fanyi.secret_key = self.ed_fy_secret.text().strip()
 
     def _save(self) -> None:
-        self._collect(self.cfg)
+        cfg = deepcopy(self.cfg)
+        self._collect(cfg)
+        external_mt = cfg.mode != "asr" and not caps.has_builtin_translation(cfg.asr.provider)
         # 简单自检：选了需要账号的路径却没填账号，直接拦下
-        if self.cfg.asr.provider == "aliyun" and not self.cfg.aliyun.ready():
-            ali = self.cfg.aliyun
+        if cfg.asr.provider == "aliyun" and not cfg.aliyun.ready():
+            ali = cfg.aliyun
             en = (ali.language or "").strip().lower().startswith("en")
             if not ali.resolved_app_key():
                 QMessageBox.warning(
@@ -1051,7 +1277,7 @@ class SettingsDialog(QDialog):
                     "或者直接填一个控制台生成的 Token。",
                 )
             return
-        if self.cfg.asr.provider == "volc" and not self.cfg.volc.ready():
+        if cfg.asr.provider == "volc" and not cfg.volc.ready():
             QMessageBox.warning(
                 self,
                 "火山引擎配置不完整",
@@ -1061,7 +1287,7 @@ class SettingsDialog(QDialog):
                 "控制台：console.volcengine.com → 智能语音技术 → 流式语音识别。",
             )
             return
-        if self.cfg.asr.provider == "google" and not self.cfg.google.ready():
+        if cfg.asr.provider == "google" and not cfg.google.ready():
             QMessageBox.warning(
                 self,
                 "Google 配置不完整",
@@ -1069,7 +1295,10 @@ class SettingsDialog(QDialog):
                 "服务账号：GCP 控制台 → IAM 与管理 → 服务账号 → 密钥 → 添加密钥（JSON）。",
             )
             return
-        if self.cfg.mt.provider == "tencent_mt" and not self.cfg.tencent.ready():
+        if external_mt and cfg.mt.provider == "deepseek" and not cfg.deepseek.resolved_key():
+            QMessageBox.warning(self, "DeepSeek 配置不完整", "请填写 DeepSeek API Key。")
+            return
+        if external_mt and cfg.mt.provider == "tencent_mt" and not cfg.tencent.ready():
             QMessageBox.warning(
                 self,
                 "腾讯混元翻译配置不完整",
@@ -1078,7 +1307,7 @@ class SettingsDialog(QDialog):
                 f"默认模型为 {TencentMtConfig.model}。",
             )
             return
-        if self.cfg.asr.provider == "qwen_translate" and not self.cfg.dashscope.ready():
+        if cfg.asr.provider == "qwen_translate" and not cfg.dashscope.ready():
             QMessageBox.warning(
                 self,
                 "Qwen 配置不完整",
@@ -1087,8 +1316,8 @@ class SettingsDialog(QDialog):
                 "业务空间 ID 可以留空（留空走通用域名）；填错了反而连不上。",
             )
             return
-        if self.cfg.asr.provider == "azure_translate":
-            if not (self.cfg.azure.api_key.strip() and self.cfg.azure.region.strip()):
+        if cfg.asr.provider == "azure_translate":
+            if not (cfg.azure.api_key.strip() and cfg.azure.region.strip()):
                 QMessageBox.warning(
                     self,
                     "Azure 配置不完整",
@@ -1096,8 +1325,8 @@ class SettingsDialog(QDialog):
                     "区域是门户「Keys and endpoint」页里的「位置」，例如 swedencentral。",
                 )
                 return
-            src = (self.cfg.azure.language or "zh").strip().lower()
-            dst = (self.cfg.mt.target_lang or "en").strip().lower()
+            src = (cfg.azure.language or "zh").strip().lower()
+            dst = (cfg.mt.target_lang or "en").strip().lower()
             if src == dst:
                 QMessageBox.warning(
                     self,
@@ -1107,8 +1336,8 @@ class SettingsDialog(QDialog):
                     "如果只想要中文字幕，改用「Azure 语音（只识别，流式）」。",
                 )
                 return
-        if self.cfg.asr.provider == "azure_speech" and not (
-            self.cfg.azure.api_key.strip() and self.cfg.azure.region.strip()
+        if cfg.asr.provider == "azure_speech" and not (
+            cfg.azure.api_key.strip() and cfg.azure.region.strip()
         ):
             QMessageBox.warning(
                 self,
@@ -1117,7 +1346,7 @@ class SettingsDialog(QDialog):
                 "区域就是门户「Keys and endpoint」页里的「位置」，例如 swedencentral。",
             )
             return
-        if self.cfg.asr.provider == "azure_mai" and not self.cfg.azure.ready():
+        if cfg.asr.provider == "azure_mai" and not cfg.azure.ready():
             QMessageBox.warning(
                 self,
                 "Azure 配置不完整",
@@ -1126,9 +1355,9 @@ class SettingsDialog(QDialog):
                 "部署名是 Foundry 里部署模型时起的名字。",
             )
             return
-        needs_baidu = self.cfg.asr.provider == "baidu" or self.cfg.mt.provider == "baidu"
-        fy_secret = self.cfg.fanyi.secret_key
-        if self.cfg.mt.provider == "baidu" and fy_secret and fy_secret == self.cfg.fanyi.app_id:
+        uses_baidu_mt = external_mt and cfg.mt.provider == "baidu"
+        fy_secret = cfg.fanyi.secret_key
+        if uses_baidu_mt and fy_secret and fy_secret == cfg.fanyi.app_id:
             QMessageBox.warning(
                 self,
                 "翻译密钥填错了",
@@ -1136,7 +1365,7 @@ class SettingsDialog(QDialog):
                 "百度翻译的密钥是 32 位十六进制字符串，在 fanyi-api.baidu.com → 管理控制台 → 我的应用 里。",
             )
             return
-        if self.cfg.mt.provider == "baidu" and not self.cfg.fanyi.ready():
+        if uses_baidu_mt and not cfg.fanyi.ready():
             QMessageBox.warning(
                 self,
                 "缺少翻译账号",
@@ -1144,14 +1373,15 @@ class SettingsDialog(QDialog):
                 "请填写百度翻译开放平台的凭证。",
             )
             return
-        if needs_baidu and not self.cfg.baidu.ready():
-            QMessageBox.warning(self, "缺少百度账号", "当前选择用到了百度接口，请先填写 AppID 与 API Key。")
+        if cfg.asr.provider == "baidu" and not cfg.baidu.ready():
+            QMessageBox.warning(self, "缺少百度语音账号", "请在「语音识别」中填写百度的 AppID 与 API Key。")
             return
         try:
-            self.cfg.save()
+            cfg.save()
         except Exception as e:
             QMessageBox.warning(self, "保存失败", str(e))
             return
+        vars(self.cfg).update(vars(cfg))
         self.saved.emit()
         self.accept()
 
@@ -1172,12 +1402,3 @@ def _parse_glossary(text: str) -> dict[str, str]:
         if k and v:
             out[k] = v
     return out
-
-
-def QApplication_process() -> None:
-    """测试按钮期间刷新一次界面，让"测试中…"真的显示出来。"""
-    from PySide6.QtWidgets import QApplication
-
-    app = QApplication.instance()
-    if app is not None:
-        app.processEvents()

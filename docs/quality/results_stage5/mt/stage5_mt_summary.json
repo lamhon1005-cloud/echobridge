@@ -1,0 +1,275 @@
+{
+  "providers": {
+    "baidu": {
+      "en>zh": {
+        "run_id": "s5-mt-baidu-en-zh",
+        "counts": {
+          "total": 60,
+          "ok": 59,
+          "empty": 0,
+          "timeout": 0,
+          "error": 1,
+          "ambiguous_excluded": 2
+        },
+        "latency_ms": {
+          "complete": {
+            "n": 58,
+            "p50": 536.5,
+            "p95": 3129.5,
+            "scope": "warm_calls_only",
+            "cold_start_excluded": true
+          },
+          "cold_start": {
+            "n": 1,
+            "status": "ok",
+            "value_ms": 6467.3,
+            "included_in_warm": false
+          }
+        },
+        "terms": {
+          "strict": {
+            "hit": 32,
+            "denom": 47,
+            "rate": 0.6809
+          },
+          "excluded": 0,
+          "missing": [
+            "FIN-E-003:net asset value→净资产值",
+            "FIN-E-006:operating margin→营业利润率",
+            "FIN-E-006:basis points→基点",
+            "FIN-E-011:Treasury→美国国债",
+            "MED-E-001:twice daily→每日两次",
+            "MED-E-006:safety signal→安全性信号",
+            "MED-E-009:standard care→标准治疗",
+            "MED-E-015:lots→批次",
+            "MED-E-015:sterility test→无菌检测",
+            "MED-E-016:hepatic impairment→肝功能不全",
+            "TECH-E-004:origin→源站",
+            "TECH-E-007:load balancer→负载均衡器",
+            "TECH-E-009:clock speed→时钟频率",
+            "TECH-E-016:throttled→限流",
+            "TECH-E-020:writes→写操作"
+          ]
+        },
+        "numbers": {
+          "value_present": {
+            "hit": 47,
+            "denom": 50,
+            "rate": 0.94
+          },
+          "note": "只查数值是否还在；角色错配/极性/归属不判",
+          "missing": [
+            "FIN-E-006:12%",
+            "FIN-E-006:$4.8 billion",
+            "FIN-E-006:150 basis points"
+          ]
+        },
+        "chrf": {
+          "n": 57,
+          "mean": 0.5437,
+          "note": "字符 n-gram 表面相似度，不是语义评分"
+        }
+      },
+      "zh>en": {
+        "run_id": "s5-mt-baidu-zh-en",
+        "counts": {
+          "total": 60,
+          "ok": 60,
+          "empty": 0,
+          "timeout": 0,
+          "error": 0,
+          "ambiguous_excluded": 1
+        },
+        "latency_ms": {
+          "complete": {
+            "n": 59,
+            "p50": 493.1,
+            "p95": 1718.6,
+            "scope": "warm_calls_only",
+            "cold_start_excluded": true
+          },
+          "cold_start": {
+            "n": 1,
+            "status": "ok",
+            "value_ms": 7207.5,
+            "included_in_warm": false
+          }
+        },
+        "terms": {
+          "strict": {
+            "hit": 34,
+            "denom": 49,
+            "rate": 0.6939
+          },
+          "excluded": 0,
+          "missing": [
+            "FIN-Z-008:营业利润率→operating margin",
+            "FIN-Z-013:前收盘价→prior close",
+            "FIN-Z-019:浮动利率→floating rate",
+            "MED-Z-005:肾功能→renal function",
+            "MED-Z-008:原始毒株→parent strain",
+            "MED-Z-009:标准治疗→standard care",
+            "MED-Z-011:美国食品药品监督管理局→FDA",
+            "MED-Z-012:糖化血红蛋白→HbA1c",
+            "MED-Z-015:无菌检测→sterility test",
+            "MED-Z-016:肝功能不全→hepatic impairment",
+            "TECH-Z-004:源站→origin",
+            "TECH-Z-008:静态数据→data at rest",
+            "TECH-Z-009:时钟频率→clock speed",
+            "TECH-Z-015:托管服务→hosted service",
+            "TECH-Z-016:限流→throttled"
+          ]
+        },
+        "numbers": {
+          "value_present": {
+            "hit": 47,
+            "denom": 47,
+            "rate": 1.0
+          },
+          "note": "只查数值是否还在；角色错配/极性/归属不判",
+          "missing": []
+        },
+        "chrf": {
+          "n": 59,
+          "mean": 0.7723,
+          "note": "字符 n-gram 表面相似度，不是语义评分"
+        }
+      }
+    },
+    "tencent_mt": {
+      "en>zh": {
+        "run_id": "s5-mt-tencent_mt-en-zh",
+        "counts": {
+          "total": 60,
+          "ok": 60,
+          "empty": 0,
+          "timeout": 0,
+          "error": 0,
+          "ambiguous_excluded": 2
+        },
+        "latency_ms": {
+          "complete": {
+            "n": 59,
+            "p50": 970.1,
+            "p95": 1123.9,
+            "scope": "warm_calls_only",
+            "cold_start_excluded": true
+          },
+          "cold_start": {
+            "n": 1,
+            "status": "ok",
+            "value_ms": 1157.4,
+            "included_in_warm": false
+          }
+        },
+        "terms": {
+          "strict": {
+            "hit": 40,
+            "denom": 47,
+            "rate": 0.8511
+          },
+          "excluded": 0,
+          "missing": [
+            "FIN-E-003:net asset value→净资产值",
+            "FIN-E-011:Treasury→美国国债",
+            "MED-E-003:randomized→随机分组",
+            "MED-E-015:lots→批次",
+            "MED-E-015:sterility test→无菌检测",
+            "TECH-E-010:endpoint→端点",
+            "TECH-E-020:writes→写操作"
+          ]
+        },
+        "numbers": {
+          "value_present": {
+            "hit": 49,
+            "denom": 50,
+            "rate": 0.98
+          },
+          "note": "只查数值是否还在；角色错配/极性/归属不判",
+          "missing": [
+            "MED-E-019:one abstention"
+          ]
+        },
+        "chrf": {
+          "n": 58,
+          "mean": 0.5466,
+          "note": "字符 n-gram 表面相似度，不是语义评分"
+        }
+      },
+      "zh>en": {
+        "run_id": "s5-mt-tencent_mt-zh-en",
+        "counts": {
+          "total": 60,
+          "ok": 55,
+          "empty": 0,
+          "timeout": 0,
+          "error": 5,
+          "ambiguous_excluded": 1
+        },
+        "latency_ms": {
+          "complete": {
+            "n": 55,
+            "p50": 956.5,
+            "p95": 1107.0,
+            "scope": "warm_calls_only",
+            "cold_start_excluded": true
+          },
+          "cold_start": {
+            "n": 1,
+            "status": "error",
+            "value_ms": 340.7,
+            "included_in_warm": false
+          }
+        },
+        "terms": {
+          "strict": {
+            "hit": 35,
+            "denom": 49,
+            "rate": 0.7143
+          },
+          "excluded": 0,
+          "missing": [
+            "FIN-Z-001:B 轮融资→Series B",
+            "FIN-Z-003:百分点→percentage points",
+            "FIN-Z-010:美国国债→Treasury",
+            "FIN-Z-013:前收盘价→prior close",
+            "FIN-Z-016:央行→central bank",
+            "FIN-Z-019:浮动利率→floating rate",
+            "MED-Z-005:肾功能→renal function",
+            "MED-Z-008:原始毒株→parent strain",
+            "MED-Z-009:标准治疗→standard care",
+            "MED-Z-011:美国食品药品监督管理局→FDA",
+            "TECH-Z-001:向后兼容→backward compatible",
+            "TECH-Z-009:时钟频率→clock speed",
+            "TECH-Z-013:密钥集→key set",
+            "TECH-Z-015:托管服务→hosted service"
+          ]
+        },
+        "numbers": {
+          "value_present": {
+            "hit": 40,
+            "denom": 47,
+            "rate": 0.8511
+          },
+          "note": "只查数值是否还在；角色错配/极性/归属不判",
+          "missing": [
+            "FIN-Z-001:12 亿美元",
+            "FIN-Z-001:18%",
+            "FIN-Z-003:9.1%",
+            "FIN-Z-003:2.3 个百分点",
+            "FIN-Z-004:6 亿美元",
+            "FIN-Z-004:2027 年",
+            "FIN-Z-016:3.5%"
+          ]
+        },
+        "chrf": {
+          "n": 54,
+          "mean": 0.766,
+          "note": "字符 n-gram 表面相似度，不是语义评分"
+        }
+      }
+    }
+  },
+  "dataset": "p4-eval-v1.0",
+  "n": 120
+}

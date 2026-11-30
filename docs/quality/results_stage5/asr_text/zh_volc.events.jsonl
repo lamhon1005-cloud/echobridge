@@ -1,0 +1,152 @@
+{"t": 3.369, "kind": "partial", "seg_id": 1, "text": "北极星资本", "meta": {"seg": 1}}
+{"t": 3.609, "kind": "partial", "seg_id": 1, "text": "北极星资本完成了。", "meta": {"seg": 1}}
+{"t": 3.609, "kind": "final", "seg_id": 1, "text": "北极星资本完成了。", "meta": {"rev": 1, "closed": true, "dur_s": 3.5, "finalize_ms": 0.0, "seg": 1}}
+{"t": 3.689, "kind": "partial", "seg_id": 2, "text": "b", "meta": {"seg": 2}}
+{"t": 3.849, "kind": "partial", "seg_id": 2, "text": "b 轮", "meta": {"seg": 2}}
+{"t": 3.989, "kind": "partial", "seg_id": 2, "text": "b 轮融资", "meta": {"seg": 2}}
+{"t": 4.709, "kind": "partial", "seg_id": 2, "text": "b 轮融资，估值12", "meta": {"seg": 2}}
+{"t": 5.389, "kind": "partial", "seg_id": 2, "text": "b 轮融资，估值12亿美元", "meta": {"seg": 2}}
+{"t": 5.749, "kind": "partial", "seg_id": 2, "text": "b 轮融资，估值12亿美元，同比", "meta": {"seg": 2}}
+{"t": 6.049, "kind": "partial", "seg_id": 2, "text": "b 轮融资，估值12亿美元，同比增长", "meta": {"seg": 2}}
+{"t": 6.089, "kind": "sealed", "seg_id": 1, "text": "北极星资本完成了。", "meta": {"rev": 1}}
+{"t": 7.149, "kind": "final", "seg_id": 2, "text": "b 轮融资，估值12亿美元，同比增长", "meta": {"rev": 1, "closed": false, "dur_s": 2.64, "finalize_ms": 880.7, "seg": 2}}
+{"t": 7.908, "kind": "final", "seg_id": 2, "text": "18%。", "meta": {"rev": 2, "closed": true, "dur_s": 2.64, "finalize_ms": 1639.5, "seg": 2}}
+{"t": 8.769, "kind": "partial", "seg_id": 3, "text": "如果", "meta": {"seg": 3}}
+{"t": 9.429, "kind": "partial", "seg_id": 3, "text": "如果毛利率", "meta": {"seg": 3}}
+{"t": 9.749, "kind": "partial", "seg_id": 3, "text": "如果毛利率低于", "meta": {"seg": 3}}
+{"t": 10.051, "kind": "partial", "seg_id": 3, "text": "如果毛利率低于百分之", "meta": {"seg": 3}}
+{"t": 10.129, "kind": "sealed", "seg_id": 2, "text": "18%。", "meta": {"rev": 2}}
+{"t": 10.389, "kind": "partial", "seg_id": 3, "text": "如果毛利率低于百分之", "meta": {"seg": 3}}
+{"t": 11.669, "kind": "partial", "seg_id": 3, "text": "如果毛利率低于30%，公司", "meta": {"seg": 3}}
+{"t": 11.97, "kind": "partial", "seg_id": 3, "text": "如果毛利率低于30%，公司就会", "meta": {"seg": 3}}
+{"t": 12.289, "kind": "partial", "seg_id": 3, "text": "如果毛利率低于30%，公司就会推迟", "meta": {"seg": 3}}
+{"t": 14.469, "kind": "partial", "seg_id": 3, "text": "如果毛利率低于30%，公司就会推迟在法兰克福的上市计划", "meta": {"seg": 3}}
+{"t": 14.569, "kind": "final", "seg_id": 3, "text": "如果毛利率低于30%，公司就会推迟在法兰克福的上市计划", "meta": {"rev": 1, "closed": false, "dur_s": 5.76, "finalize_ms": 880.7, "seg": 3}}
+{"t": 14.937, "kind": "final", "seg_id": 3, "text": "。", "meta": {"rev": 2, "closed": true, "dur_s": 5.76, "finalize_ms": 1249.0, "seg": 3}}
+{"t": 16.149, "kind": "partial", "seg_id": 4, "text": "该", "meta": {"seg": 4}}
+{"t": 18.189, "kind": "sealed", "seg_id": 3, "text": "。", "meta": {"rev": 2}}
+{"t": 18.749, "kind": "partial", "seg_id": 4, "text": "该基金", "meta": {"seg": 4}}
+{"t": 18.869, "kind": "partial", "seg_id": 4, "text": "该基金没有增加对房地产行业的", "meta": {"seg": 4}}
+{"t": 19.029, "kind": "partial", "seg_id": 4, "text": "该基金没有增加对房地产行业的敞口", "meta": {"seg": 4}}
+{"t": 19.629, "kind": "partial", "seg_id": 4, "text": "该基金没有增加对房地产行业的敞口，而是", "meta": {"seg": 4}}
+{"t": 20.029, "kind": "partial", "seg_id": 4, "text": "该基金没有增加对房地产行业的敞口，而是把", "meta": {"seg": 4}}
+{"t": 20.289, "kind": "partial", "seg_id": 4, "text": "该基金没有增加对房地产行业的敞口，而是把2.4", "meta": {"seg": 4}}
+{"t": 20.629, "kind": "partial", "seg_id": 4, "text": "该基金没有增加对房地产行业的敞口，而是把2.4亿元", "meta": {"seg": 4}}
+{"t": 22.209, "kind": "final", "seg_id": 4, "text": "该基金没有增加对房地产行业的敞口，而是把2.4亿元", "meta": {"rev": 1, "closed": false, "dur_s": 5.98, "finalize_ms": 881.0, "seg": 4}}
+{"t": 22.946, "kind": "final", "seg_id": 4, "text": "转投了医药。", "meta": {"rev": 2, "closed": true, "dur_s": 5.98, "finalize_ms": 1618.1, "seg": 4}}
+{"t": 23.789, "kind": "partial", "seg_id": 5, "text": "第", "meta": {"seg": 5}}
+{"t": 25.069, "kind": "partial", "seg_id": 5, "text": "第三季度营", "meta": {"seg": 5}}
+{"t": 25.189, "kind": "partial", "seg_id": 5, "text": "第三季度营收", "meta": {"seg": 5}}
+{"t": 25.489, "kind": "partial", "seg_id": 5, "text": "第三季度营收达到", "meta": {"seg": 5}}
+{"t": 25.769, "kind": "partial", "seg_id": 5, "text": "第三季度营收达到8.6", "meta": {"seg": 5}}
+{"t": 26.029, "kind": "partial", "seg_id": 5, "text": "第三季度营收达到8.6亿元", "meta": {"seg": 5}}
+{"t": 26.349, "kind": "sealed", "seg_id": 4, "text": "转投了医药。", "meta": {"rev": 2}}
+{"t": 27.009, "kind": "partial", "seg_id": 5, "text": "第三季度营收达到8.6亿元，环比", "meta": {"seg": 5}}
+{"t": 27.329, "kind": "partial", "seg_id": 5, "text": "第三季度营收达到8.6亿元，环比下降", "meta": {"seg": 5}}
+{"t": 27.609, "kind": "partial", "seg_id": 5, "text": "第三季度营收达到8.6亿元，环比下降百分之", "meta": {"seg": 5}}
+{"t": 28.909, "kind": "partial", "seg_id": 5, "text": "第三季度营收达到8.6亿元，环比下降4.2%", "meta": {"seg": 5}}
+{"t": 30.149, "kind": "partial", "seg_id": 5, "text": "第三季度营收达到8.6亿元，环比下降4.2%。但", "meta": {"seg": 5}}
+{"t": 30.269, "kind": "partial", "seg_id": 5, "text": "第三季度营收达到8.6亿元，环比下降4.2%，但净利润持", "meta": {"seg": 5}}
+{"t": 30.269, "kind": "final", "seg_id": 5, "text": "第三季度营收达到8.6亿元，环比下降4.2%，但净利润持", "meta": {"rev": 1, "closed": false, "dur_s": 6.4, "finalize_ms": 880.6, "seg": 5}}
+{"t": 31.977, "kind": "final", "seg_id": 5, "text": "平。", "meta": {"rev": 2, "closed": true, "dur_s": 6.4, "finalize_ms": 2588.9, "seg": 5}}
+{"t": 32.109, "kind": "partial", "seg_id": 6, "text": "管理", "meta": {"seg": 6}}
+{"t": 32.449, "kind": "partial", "seg_id": 6, "text": "管理层预计", "meta": {"seg": 6}}
+{"t": 33.449, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本", "meta": {"seg": 6}}
+{"t": 33.689, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本开支", "meta": {"seg": 6}}
+{"t": 34.349, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本开支约为", "meta": {"seg": 6}}
+{"t": 34.489, "kind": "sealed", "seg_id": 5, "text": "平。", "meta": {"rev": 2}}
+{"t": 34.709, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本开支约为15", "meta": {"seg": 6}}
+{"t": 35.009, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本开支约为15亿元", "meta": {"seg": 6}}
+{"t": 35.989, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本开支约为15亿元，其中", "meta": {"seg": 6}}
+{"t": 36.289, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本开支约为15亿元，其中三分之", "meta": {"seg": 6}}
+{"t": 36.569, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本开支约为15亿元，其中1/3", "meta": {"seg": 6}}
+{"t": 37.289, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本开支约为15亿元，其中1/3用于", "meta": {"seg": 6}}
+{"t": 37.53, "kind": "partial", "seg_id": 6, "text": "管理层预计明年资本开支约为15亿元，其中1/3用于数据中心", "meta": {"seg": 6}}
+{"t": 38.109, "kind": "final", "seg_id": 6, "text": "管理层预计明年资本开支约为15亿元，其中1/3用于数据中心", "meta": {"rev": 1, "closed": false, "dur_s": 6.2, "finalize_ms": 880.9, "seg": 6}}
+{"t": 38.506, "kind": "final", "seg_id": 6, "text": "。", "meta": {"rev": 2, "closed": true, "dur_s": 6.2, "finalize_ms": 1277.8, "seg": 6}}
+{"t": 39.769, "kind": "partial", "seg_id": 7, "text": "这", "meta": {"seg": 7}}
+{"t": 39.969, "kind": "partial", "seg_id": 7, "text": "这笔", "meta": {"seg": 7}}
+{"t": 40.569, "kind": "sealed", "seg_id": 6, "text": "。", "meta": {"rev": 2}}
+{"t": 41.309, "kind": "partial", "seg_id": 7, "text": "这笔交易仍需通过", "meta": {"seg": 7}}
+{"t": 41.629, "kind": "partial", "seg_id": 7, "text": "这笔交易仍需通过反", "meta": {"seg": 7}}
+{"t": 43.009, "kind": "partial", "seg_id": 7, "text": "这笔交易仍需通过反垄断审查", "meta": {"seg": 7}}
+{"t": 43.569, "kind": "partial", "seg_id": 7, "text": "这笔交易仍需通过反垄断审查最", "meta": {"seg": 7}}
+{"t": 43.949, "kind": "partial", "seg_id": 7, "text": "这笔交易仍需通过反垄断审查，最迟在2027", "meta": {"seg": 7}}
+{"t": 44.249, "kind": "partial", "seg_id": 7, "text": "这笔交易仍需通过反垄断审查，最迟在2027年", "meta": {"seg": 7}}
+{"t": 44.549, "kind": "partial", "seg_id": 7, "text": "这笔交易仍需通过反垄断审查，最迟在2027年3月", "meta": {"seg": 7}}
+{"t": 44.909, "kind": "partial", "seg_id": 7, "text": "这笔交易仍需通过反垄断审查，最迟在2027年3月完成", "meta": {"seg": 7}}
+{"t": 45.229, "kind": "final", "seg_id": 7, "text": "这笔交易仍需通过反垄断审查，最迟在2027年3月完成", "meta": {"rev": 1, "closed": false, "dur_s": 5.46, "finalize_ms": 880.8, "seg": 7}}
+{"t": 46.143, "kind": "final", "seg_id": 7, "text": "。", "meta": {"rev": 2, "closed": true, "dur_s": 5.46, "finalize_ms": 1794.8, "seg": 7}}
+{"t": 46.889, "kind": "partial", "seg_id": 8, "text": "患者", "meta": {"seg": 8}}
+{"t": 48.689, "kind": "sealed", "seg_id": 7, "text": "。", "meta": {"rev": 2}}
+{"t": 48.769, "kind": "partial", "seg_id": 8, "text": "患者每天服用20毫", "meta": {"seg": 8}}
+{"t": 48.909, "kind": "partial", "seg_id": 8, "text": "患者每天服用20毫克", "meta": {"seg": 8}}
+{"t": 49.429, "kind": "partial", "seg_id": 8, "text": "患者每天服用20毫克连续", "meta": {"seg": 8}}
+{"t": 49.709, "kind": "partial", "seg_id": 8, "text": "患者每天服用20毫克，连续12", "meta": {"seg": 8}}
+{"t": 50.069, "kind": "partial", "seg_id": 8, "text": "患者每天服用20毫克，连续12周后", "meta": {"seg": 8}}
+{"t": 52.089, "kind": "final", "seg_id": 8, "text": "患者每天服用20毫克，连续12周后", "meta": {"rev": 1, "closed": false, "dur_s": 5.2, "finalize_ms": 880.5, "seg": 8}}
+{"t": 52.826, "kind": "final", "seg_id": 8, "text": "复查低密度脂蛋白。", "meta": {"rev": 2, "closed": true, "dur_s": 5.2, "finalize_ms": 1617.7, "seg": 8}}
+{"t": 53.769, "kind": "partial", "seg_id": 9, "text": "该", "meta": {"seg": 9}}
+{"t": 54.009, "kind": "partial", "seg_id": 9, "text": "该疗法", "meta": {"seg": 9}}
+{"t": 54.289, "kind": "partial", "seg_id": 9, "text": "该疗法没有", "meta": {"seg": 9}}
+{"t": 54.729, "kind": "sealed", "seg_id": 8, "text": "复查低密度脂蛋白。", "meta": {"rev": 2}}
+{"t": 55.009, "kind": "partial", "seg_id": 9, "text": "该疗法没有显著", "meta": {"seg": 9}}
+{"t": 55.289, "kind": "partial", "seg_id": 9, "text": "该疗法没有显著降低死亡", "meta": {"seg": 9}}
+{"t": 55.609, "kind": "partial", "seg_id": 9, "text": "该疗法没有显著降低死亡率", "meta": {"seg": 9}}
+{"t": 56.329, "kind": "partial", "seg_id": 9, "text": "该疗法没有显著降低死亡率，但", "meta": {"seg": 9}}
+{"t": 58.189, "kind": "partial", "seg_id": 9, "text": "该疗法没有显著降低死亡率，但把住院时间缩短了", "meta": {"seg": 9}}
+{"t": 58.809, "kind": "final", "seg_id": 9, "text": "该疗法没有显著降低死亡率，但把住院时间缩短了", "meta": {"rev": 1, "closed": false, "dur_s": 5.08, "finalize_ms": 880.4, "seg": 9}}
+{"t": 59.158, "kind": "final", "seg_id": 9, "text": "1.8天。", "meta": {"rev": 2, "closed": true, "dur_s": 5.08, "finalize_ms": 1229.5, "seg": 9}}
+{"t": 60.369, "kind": "partial", "seg_id": 10, "text": "只有", "meta": {"seg": 10}}
+{"t": 60.789, "kind": "sealed", "seg_id": 9, "text": "1.8天。", "meta": {"rev": 2}}
+{"t": 61.029, "kind": "partial", "seg_id": 10, "text": "只有在", "meta": {"seg": 10}}
+{"t": 61.329, "kind": "partial", "seg_id": 10, "text": "只有在肾功能", "meta": {"seg": 10}}
+{"t": 61.629, "kind": "partial", "seg_id": 10, "text": "只有在肾功能正常", "meta": {"seg": 10}}
+{"t": 62.269, "kind": "partial", "seg_id": 10, "text": "只有在肾功能正常且年龄", "meta": {"seg": 10}}
+{"t": 62.949, "kind": "partial", "seg_id": 10, "text": "只有在肾功能正常且年龄不超过", "meta": {"seg": 10}}
+{"t": 65.089, "kind": "partial", "seg_id": 10, "text": "只有在肾功能正常且年龄不超过75岁的患者", "meta": {"seg": 10}}
+{"t": 65.51, "kind": "partial", "seg_id": 10, "text": "只有在肾功能正常且年龄不超过75岁的患者中才推荐使用", "meta": {"seg": 10}}
+{"t": 65.849, "kind": "partial", "seg_id": 10, "text": "只有在肾功能正常且年龄不超过75岁的患者中才推荐使用这个", "meta": {"seg": 10}}
+{"t": 66.449, "kind": "partial", "seg_id": 10, "text": "只有在肾功能正常且年龄不超过75岁的患者中才推荐使用这个剂量", "meta": {"seg": 10}}
+{"t": 66.549, "kind": "final", "seg_id": 10, "text": "只有在肾功能正常且年龄不超过75岁的患者中才推荐使用这个剂量", "meta": {"rev": 1, "closed": false, "dur_s": 6.1, "finalize_ms": 880.9, "seg": 10}}
+{"t": 66.898, "kind": "final", "seg_id": 10, "text": "。", "meta": {"rev": 2, "closed": true, "dur_s": 6.1, "finalize_ms": 1229.2, "seg": 10}}
+{"t": 68.369, "kind": "partial", "seg_id": 11, "text": "影像", "meta": {"seg": 11}}
+{"t": 68.729, "kind": "partial", "seg_id": 11, "text": "影像显示", "meta": {"seg": 11}}
+{"t": 68.849, "kind": "sealed", "seg_id": 10, "text": "。", "meta": {"rev": 2}}
+{"t": 69.349, "kind": "partial", "seg_id": 11, "text": "影像显示病", "meta": {"seg": 11}}
+{"t": 69.709, "kind": "partial", "seg_id": 11, "text": "影像显示病灶从", "meta": {"seg": 11}}
+{"t": 70.069, "kind": "partial", "seg_id": 11, "text": "影像显示病灶从3.2", "meta": {"seg": 11}}
+{"t": 70.309, "kind": "partial", "seg_id": 11, "text": "影像显示病灶从3.2厘米", "meta": {"seg": 11}}
+{"t": 71.329, "kind": "partial", "seg_id": 11, "text": "影像显示病灶从3.2厘米缩小到", "meta": {"seg": 11}}
+{"t": 71.569, "kind": "partial", "seg_id": 11, "text": "影像显示病灶从3.2厘米缩小到1.9", "meta": {"seg": 11}}
+{"t": 72.089, "kind": "partial", "seg_id": 11, "text": "影像显示，病灶从3.2厘米缩小到1.9厘米", "meta": {"seg": 11}}
+{"t": 72.87, "kind": "partial", "seg_id": 11, "text": "影像显示，病灶从3.2厘米缩小到1.9厘米，未", "meta": {"seg": 11}}
+{"t": 74.009, "kind": "final", "seg_id": 11, "text": "影像显示，病灶从3.2厘米缩小到1.9厘米，未", "meta": {"rev": 1, "closed": false, "dur_s": 5.8, "finalize_ms": 880.5, "seg": 11}}
+{"t": 74.424, "kind": "final", "seg_id": 11, "text": "见新的转移灶。", "meta": {"rev": 2, "closed": true, "dur_s": 5.8, "finalize_ms": 1295.7, "seg": 11}}
+{"t": 75.949, "kind": "partial", "seg_id": 12, "text": "新的", "meta": {"seg": 12}}
+{"t": 76.309, "kind": "partial", "seg_id": 12, "text": "新的推理", "meta": {"seg": 12}}
+{"t": 76.51, "kind": "partial", "seg_id": 12, "text": "新的推理新片", "meta": {"seg": 12}}
+{"t": 76.909, "kind": "partial", "seg_id": 12, "text": "新的推理新片把", "meta": {"seg": 12}}
+{"t": 76.969, "kind": "sealed", "seg_id": 11, "text": "见新的转移灶。", "meta": {"rev": 2}}
+{"t": 77.189, "kind": "partial", "seg_id": 12, "text": "新的推理，新片把功", "meta": {"seg": 12}}
+{"t": 77.549, "kind": "partial", "seg_id": 12, "text": "新的推理，新片把功耗", "meta": {"seg": 12}}
+{"t": 77.829, "kind": "partial", "seg_id": 12, "text": "新的推理新片把功耗降低了", "meta": {"seg": 12}}
+{"t": 78.209, "kind": "partial", "seg_id": 12, "text": "新的推理新片把功耗降低了百分之", "meta": {"seg": 12}}
+{"t": 79.39, "kind": "partial", "seg_id": 12, "text": "新的推理新片把功耗降低了35%", "meta": {"seg": 12}}
+{"t": 79.889, "kind": "partial", "seg_id": 12, "text": "新的推理新片把功耗降低了35%，单卡", "meta": {"seg": 12}}
+{"t": 80.269, "kind": "partial", "seg_id": 12, "text": "新的推理新片把功耗降低了35%，单卡吞吐", "meta": {"seg": 12}}
+{"t": 80.469, "kind": "partial", "seg_id": 12, "text": "新的推理新片把功耗降低了35%，单卡吞吐提升", "meta": {"seg": 12}}
+{"t": 80.729, "kind": "partial", "seg_id": 12, "text": "新的推理新片把功耗降低了35%，单卡吞吐提升到", "meta": {"seg": 12}}
+{"t": 82.009, "kind": "partial", "seg_id": 12, "text": "新的推理新片把功耗降低了35%，单卡吞吐提升到每秒1,200", "meta": {"seg": 12}}
+{"t": 82.729, "kind": "final", "seg_id": 12, "text": "新的推理新片把功耗降低了35%，单卡吞吐提升到每秒1,200", "meta": {"rev": 1, "closed": false, "dur_s": 7.06, "finalize_ms": 880.8, "seg": 12}}
+{"t": 84.196, "kind": "final", "seg_id": 12, "text": "个 TOKEN。", "meta": {"rev": 2, "closed": true, "dur_s": 7.06, "finalize_ms": 2348.0, "seg": 12}}
+{"t": 84.429, "kind": "partial", "seg_id": 13, "text": "如果", "meta": {"seg": 13}}
+{"t": 84.929, "kind": "partial", "seg_id": 13, "text": "如果延迟", "meta": {"seg": 13}}
+{"t": 85.309, "kind": "partial", "seg_id": 13, "text": "如果延迟超过", "meta": {"seg": 13}}
+{"t": 85.569, "kind": "partial", "seg_id": 13, "text": "如果延迟超过200", "meta": {"seg": 13}}
+{"t": 87.109, "kind": "sealed", "seg_id": 12, "text": "个 TOKEN。", "meta": {"rev": 2}}
+{"t": 87.529, "kind": "partial", "seg_id": 13, "text": "如果延迟超过200毫米", "meta": {"seg": 13}}
+{"t": 88.209, "kind": "partial", "seg_id": 13, "text": "如果延迟超过200毫米，系统会自动回退到", "meta": {"seg": 13}}
+{"t": 89.229, "kind": "final", "seg_id": 13, "text": "如果延迟超过200毫米，系统会自动回退到", "meta": {"rev": 1, "closed": false, "dur_s": 4.86, "finalize_ms": 880.7, "seg": 13}}
+{"t": 89.602, "kind": "final", "seg_id": 13, "text": "上一版模型。", "meta": {"rev": 2, "closed": true, "dur_s": 4.86, "finalize_ms": 1253.4, "seg": 13}}
+{"t": 91.201, "kind": "sealed", "seg_id": 13, "text": "上一版模型。", "meta": {"rev": 2}}

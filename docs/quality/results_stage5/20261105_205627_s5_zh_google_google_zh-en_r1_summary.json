@@ -1,0 +1,134 @@
+{
+  "rows": 18,
+  "rows_measurable": 16,
+  "rows_born_by_final": 2,
+  "rows_with_draft_shown": 8,
+  "rows_with_final_mt_shown": 14,
+  "rows_mt_unpaired": 0,
+  "l4_not_applicable": {
+    "born_by_final": 2,
+    "no_onset": 0
+  },
+  "l4_failed": {
+    "no_translation": 3,
+    "no_readable": 0
+  },
+  "placeholder_only": 0,
+  "clock_ok": true,
+  "clock_reason": "",
+  "clock_slope": 1.0,
+  "clock_samples": 6000,
+  "dropped_frames": 0,
+  "lag_max_ms": 27.8,
+  "errors": [
+    "mt:百度翻译请求失败：ReadTimeout: The read operation timed out",
+    "mt:百度翻译请求失败：ConnectError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1032)",
+    "mt:百度翻译请求失败：ConnectTimeout: _ssl.c:1015: The handshake operation timed out",
+    "mt:百度翻译请求失败：ConnectTimeout: _ssl.c:1015: The handshake operation timed out",
+    "mt:百度翻译请求失败：ConnectTimeout: _ssl.c:1015: The handshake operation timed out"
+  ],
+  "metrics": {
+    "L1_first_char_ms": {
+      "n": 16,
+      "eligible": 16,
+      "p50": 90.4,
+      "p90": 751.0,
+      "p95": 765.6,
+      "max": 779.8,
+      "mean": 212.0
+    },
+    "L2_stable_ms": {
+      "n": 16,
+      "eligible": 16,
+      "p50": 399.9,
+      "p90": 1310.3,
+      "p95": 1499.5,
+      "max": 1977.6,
+      "mean": 569.4
+    },
+    "L3_final_ms": {
+      "n": 18,
+      "eligible": 18,
+      "p50": -19.6,
+      "p90": -19.1,
+      "p95": 253.7,
+      "max": 1799.8,
+      "mean": 81.3
+    },
+    "L3p_placeholder_ms": {
+      "n": 0,
+      "eligible": 18,
+      "failed": 18,
+      "p50": null
+    },
+    "L4_mt_first_ms": {
+      "n": 13,
+      "eligible": 16,
+      "p50": 3400.1,
+      "p90": 29945.1,
+      "p95": 34231.3,
+      "max": 38512.3,
+      "mean": 10810.4,
+      "failed": 3
+    },
+    "L5_mt_final_ms": {
+      "n": 14,
+      "eligible": 14,
+      "p50": 2427.4,
+      "p90": 21746.3,
+      "p95": 26275.6,
+      "max": 30952.5,
+      "mean": 8211.8
+    },
+    "L6_paint_after_partial_ms": {
+      "n": 0,
+      "eligible": 17,
+      "failed": 17,
+      "p50": null
+    },
+    "L6_paint_after_mt_ms": {
+      "n": 0,
+      "eligible": 14,
+      "failed": 14,
+      "p50": null
+    },
+    "L3_minus_engine_ms": {
+      "n": 18,
+      "eligible": 18,
+      "p50": -19.6,
+      "p90": -19.1,
+      "p95": -13.2,
+      "max": 20.2,
+      "mean": -17.5
+    },
+    "R1_prefix_stable": {
+      "n": 17,
+      "eligible": 17,
+      "p50": 0.8,
+      "p90": 1.0,
+      "p95": 1.0,
+      "max": 1.0,
+      "mean": 0.8,
+      "rewritten": 77,
+      "compared": 474
+    }
+  },
+  "mt": {
+    "jobs": 81,
+    "drafts": 63,
+    "errors": 5,
+    "wait_p50": 231.9,
+    "wait_p95": 16654.6,
+    "call_p50": 530.7,
+    "call_p95": 5943.1
+  },
+  "provider": "google",
+  "mt_provider": "baidu",
+  "src": "zh",
+  "dst": "en",
+  "clip": "zh-fin-120s.wav",
+  "pacing": "realtime",
+  "round": 1,
+  "evidence_ok": true,
+  "log_records": 0
+}

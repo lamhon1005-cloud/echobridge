@@ -66,8 +66,19 @@ def test_google_defaults_are_v2():
     assert cfg.google.area == "us"
 
 
-def test_passthrough_is_default_mt():
+def test_local_mt_is_default_mt():
+    """出厂默认是「本地识别 + 本地翻译」：不填账号、不联网也能出字幕。
+
+    以前这里是 passthrough（什么都不翻），用户装好程序看到的第一屏是
+    "只有原文、没有译文"，还得先摸进设置页选一家。
+    """
     cfg = AppConfig()
+    assert cfg.mt.provider == "llamacpp"
+    assert cfg.asr.provider == "rumble2_flash"
+    assert cfg.local_mt.model.startswith("hy-mt3:")
+
+    # 显式选 passthrough 时仍然是原样返回，别被默认值带跑
+    cfg.mt.provider = "passthrough"
     tr = build_translator(cfg)
     assert tr.name == "passthrough"
     assert tr.translate("hola") == "hola"
@@ -96,8 +107,8 @@ def test_fanyi_rejects_appid_pasted_as_secret():
     from echobridge.mt.baidu import BaiduTranslator
 
     cfg = AppConfig()
-    cfg.fanyi.app_id = "20261028002708347"
-    cfg.fanyi.secret_key = "20261028002708347"  # 典型误填：把 APPID 复制了两遍
+    cfg.fanyi.app_id = "20261028000000000"
+    cfg.fanyi.secret_key = "20261028000000000"  # 典型误填：把 APPID 复制了两遍
     with pytest.raises(TranslationError) as ei:
         BaiduTranslator(cfg.mt, cfg.fanyi)
     assert "AppID" in str(ei.value)
@@ -182,10 +193,23 @@ def test_baidu_multidialect_requires_user_field():
 def test_registry_has_builtins():
     from echobridge import providers
 
-    assert {"sherpa_online", "baidu", "null"} <= set(providers.list_asr())
+    assert {"rumble2_flash", "baidu", "null"} <= set(providers.list_asr())
     assert {"passthrough", "llm", "baidu"} <= set(providers.list_mt())
-    # 分段引擎已从工程移除：只剩流式
+    assert "sherpa_online" not in providers.list_asr()
+    assert "gemini" not in providers.list_mt()
     assert not {"baidu_short", "azure_fast", "mai_batch"} & set(providers.list_asr())
+
+
+def test_retired_models_migrate_without_enabling_a_cloud_service():
+    raw = {"asr": {"provider": "sherpa_online"}, "mt": {"provider": "gemini"},
+           "gemini": {"api_key": "old-key"}}
+    cfg = AppConfig.from_dict(raw)
+    assert (cfg.asr.provider, cfg.mt.provider) == ("rumble2_flash", "passthrough")
+    assert "gemini" not in cfg.to_dict()
+    raw["asr"] = {"provider": "ensemble", "members": [{"provider": "sherpa_online"}]}
+    assert AppConfig.from_dict(raw).asr.provider == "rumble2_flash"
+    raw["asr"]["members"].append({"provider": "baidu", "role": "final"})
+    assert AppConfig.from_dict(raw).asr.members == [{"provider": "baidu", "role": "both"}]
 
 
 def test_register_duplicate_rejected():

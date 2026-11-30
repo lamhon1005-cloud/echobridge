@@ -1,0 +1,140 @@
+{
+  "rows": 15,
+  "rows_measurable": 10,
+  "rows_born_by_final": 5,
+  "rows_with_draft_shown": 10,
+  "rows_with_final_mt_shown": 15,
+  "rows_mt_unpaired": 0,
+  "l4_not_applicable": {
+    "born_by_final": 5,
+    "no_onset": 0
+  },
+  "l4_failed": {
+    "no_translation": 0,
+    "no_readable": 0
+  },
+  "placeholder_only": 0,
+  "clock_ok": true,
+  "clock_reason": "",
+  "clock_slope": 1.0,
+  "clock_samples": 6000,
+  "dropped_frames": 0,
+  "lag_max_ms": 43.3,
+  "errors": [
+    "mt:百度翻译错误 30000: text translate mt error"
+  ],
+  "metrics": {
+    "L1_first_char_ms": {
+      "n": 10,
+      "eligible": 10,
+      "p50": 980.1,
+      "p90": 1720.6,
+      "p95": 2530.6,
+      "max": 3340.6,
+      "mean": 1088.5
+    },
+    "L2_stable_ms": {
+      "n": 9,
+      "eligible": 10,
+      "p50": 1840.6,
+      "p90": 3584.3,
+      "p95": 3592.4,
+      "max": 3600.6,
+      "mean": 1911.1
+    },
+    "L3_final_ms": {
+      "n": 15,
+      "eligible": 15,
+      "p50": -18.9,
+      "p90": -18.6,
+      "p95": 742.6,
+      "max": 2518.4,
+      "mean": 150.2
+    },
+    "L3p_placeholder_ms": {
+      "n": 0,
+      "eligible": 15,
+      "failed": 15,
+      "p50": null
+    },
+    "L4_mt_first_ms": {
+      "n": 10,
+      "eligible": 10,
+      "p50": 2647.3,
+      "p90": 4227.0,
+      "p95": 5492.6,
+      "max": 6758.1,
+      "mean": 3132.5,
+      "failed": 0
+    },
+    "L5_mt_final_ms": {
+      "n": 15,
+      "eligible": 15,
+      "p50": 1059.8,
+      "p90": 1815.3,
+      "p95": 2462.4,
+      "max": 3534.9,
+      "mean": 1221.3
+    },
+    "L6_paint_after_partial_ms": {
+      "n": 0,
+      "eligible": 10,
+      "failed": 10,
+      "p50": null
+    },
+    "L6_paint_after_mt_ms": {
+      "n": 0,
+      "eligible": 15,
+      "failed": 15,
+      "p50": null
+    },
+    "L3_minus_engine_ms": {
+      "n": 15,
+      "eligible": 15,
+      "p50": -18.9,
+      "p90": -18.6,
+      "p95": -6.9,
+      "max": 20.3,
+      "mean": -16.3
+    },
+    "R1_prefix_stable": {
+      "n": 10,
+      "eligible": 10,
+      "p50": 0.9,
+      "p90": 1.0,
+      "p95": 1.0,
+      "max": 1.0,
+      "mean": 0.9,
+      "rewritten": 19,
+      "compared": 173
+    },
+    "R2_final_rewrites": {
+      "n": 1,
+      "eligible": 1,
+      "p50": 1.0,
+      "p90": 1.0,
+      "p95": 1.0,
+      "max": 1,
+      "mean": 1.0
+    }
+  },
+  "mt": {
+    "jobs": 109,
+    "drafts": 93,
+    "errors": 1,
+    "wait_p50": 0.1,
+    "wait_p95": 562.3,
+    "call_p50": 471.3,
+    "call_p95": 1506.9
+  },
+  "provider": "volc",
+  "mt_provider": "baidu",
+  "src": "zh",
+  "dst": "en",
+  "clip": "zh-fin-120s.wav",
+  "clip_dur": 120.0,
+  "pacing": "realtime",
+  "round": 1,
+  "evidence_ok": true,
+  "log_records": 0
+}

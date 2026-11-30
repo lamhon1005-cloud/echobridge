@@ -27,11 +27,23 @@ def _engine(**interim) -> Engine:
     cfg = AppConfig()
     cfg.interim = InterimConfig(**interim) if interim else InterimConfig()
     cfg.interim.sane()
+    # 本文件验的是草稿节流/去重本身，与「出厂默认用哪家翻译」无关。
+    # 钉成非本地引擎：llamacpp 有「草稿给定稿让路」的分支，会改掉队列内容。
+    cfg.mt.provider = "baidu"
     eng = Engine(cfg, lambda e: None)
     eng._provisional_on = True
     eng._mtq = queue.Queue(maxsize=12)
     # _enqueue_mt 见到 passthrough/None 会直接返回，这里给个假翻译器
     eng._mt = types.SimpleNamespace(name="baidu")
+    # 本文件只验队列结构与去重，不跑真正的 start()/feeder 线程：
+    # 入队后立刻手动转交一步，让定稿落到 `_mtq`（`_mtq` 满时停在 `_feeder_held`）。
+    real_enqueue = eng._enqueue_mt
+
+    def enqueue(*args, **kwargs):
+        real_enqueue(*args, **kwargs)
+        eng._feeder_step()
+
+    eng._enqueue_mt = enqueue
     return eng
 
 
@@ -82,21 +94,22 @@ def test_final_is_never_dropped_when_queue_is_full():
 
     eng._enqueue_mt(99, "这句的定稿")
 
-    items = list(eng._mtq.queue)
-    assert any(it[0] == 99 and it[2] is False for it in items), "定稿必须进队"
-    assert eng._mtq.qsize() == 12, "挤掉一条草稿即可，不该清空队列"
+    # B 版：定稿进 inbox（此处 `_mtq` 满，转交停在 held），已接纳的草稿一条不挤
+    assert eng._mtq.qsize() == 12, "不该挤掉已入队的草稿"
+    assert eng._feeder_held is not None and eng._feeder_held[0] == 99
+    assert len(eng._mt_inbox) == 0
 
 
-def test_final_drops_a_draft_not_another_final():
-    """队列里全是定稿时，宁可丢最旧的一条也不能把新定稿扔了。"""
+def test_final_is_not_dropped_when_queue_is_all_finals():
+    """队列里全是定稿时，新定稿也进 inbox，不挤掉任何已接纳定稿。"""
     eng = _engine()
     for i in range(12):
         eng._mtq.put_nowait((i + 1, f"定稿{i}", False, 0.0))
 
     eng._enqueue_mt(99, "最新定稿")
 
-    items = list(eng._mtq.queue)
-    assert any(it[0] == 99 for it in items)
+    assert eng._mtq.qsize() == 12, "已接纳的定稿不能被挤掉"
+    assert eng._feeder_held is not None and eng._feeder_held[0] == 99
 
 
 def test_draft_overwrites_same_segment():

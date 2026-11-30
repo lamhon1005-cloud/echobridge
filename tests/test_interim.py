@@ -16,6 +16,7 @@ import pytest
 
 from echobridge.config import AppConfig, InterimConfig
 from echobridge.engine import Engine, stable_prefix
+from echobridge.events import Event
 
 
 # ------------------------------------------------------------------ 稳定前缀
@@ -54,6 +55,9 @@ def _engine(**interim):
     cfg = AppConfig()
     cfg.interim = InterimConfig(**interim) if interim else InterimConfig()
     cfg.interim.sane()
+    # 本文件验的是草稿节流/去重本身，与「出厂默认用哪家翻译」无关。
+    # 钉成非本地引擎：llamacpp 有「草稿给定稿让路」的分支，会改掉队列内容。
+    cfg.mt.provider = "baidu"
     eng = Engine(cfg, lambda e: None)
     eng._provisional_on = True
     eng._mtq = queue.Queue(maxsize=12)
@@ -83,6 +87,19 @@ def test_throttled_by_interval():
     assert "后面" in eng._mtq.queue[0][1]   # stable_prefix 会去掉最后一个字
 
 
+def test_busy_local_mt_retries_the_same_spoken_prefix():
+    eng = _engine(interval_s=0.45)
+    eng.cfg.mt.provider = "llamacpp"
+    eng.cfg.mt.source_lang = "en"
+    seg = _seg(text="We can hear the speaker clearly")
+    eng._mt_busy = True
+    eng._maybe_provisional(seg, now=1.0)
+    assert eng._mtq.empty()
+    eng._mt_busy = False
+    eng._maybe_provisional(seg, now=1.5)
+    assert eng._mtq.get_nowait()[1] == "We can hear the speaker"
+
+
 def test_not_before_after_s():
     eng = _engine(after_s=0.8)
     seg = _seg(text="这段话才刚刚开始说", t_onset=0.0)
@@ -90,6 +107,26 @@ def test_not_before_after_s():
     assert eng._mtq.empty()
     eng._maybe_provisional(seg, now=0.9)
     assert not eng._mtq.empty()
+
+
+def test_live_caption_worker_coalesces_and_does_not_resend_a_confirmed_sentence():
+    eng = _engine()
+    eng._live_caption_done = False
+    eng._mt = types.SimpleNamespace(streaming=True)
+    eng._offer_live_caption(Event("partial", 1, "Previous sentence. They asked about dosage", meta={"vid": 1}))
+    current = Event("final", 1, "Previous sentence. They asked about dosage.", meta={"vid": 3, "rev": 2})
+    eng._offer_live_caption(current)
+    eng._offer_live_caption(Event("final", 1, "Previous sentence.", meta={"vid": 2, "rev": 1}))
+    requests = []
+
+    def read(job, stream_id):
+        requests.append((job.index, job.source, job.final, stream_id))
+        eng._offer_live_caption(current)
+        eng._live_caption_done = True
+
+    eng._read_live_caption = read
+    eng._live_caption_loop()
+    assert requests == [(1, "They asked about dosage.", True, 1)]
 
 
 def test_requires_growth():
@@ -182,3 +219,59 @@ def test_draft_metric_appears_in_snapshot():
     t.t_first_draft_mt = 10.8
     s = t.snapshot()
     assert s["译文首字_ms"] == pytest.approx(800.0, abs=1.0)
+
+
+def test_asr_partial_translation_uses_row_id_not_seg_id():
+    """一体引擎的中间译文要挂在**行号**上；段号 != 行号时不许直接 emit。"""
+    from echobridge.engine import Engine
+    from echobridge.subtitle import RowAssembler
+
+    class _FakeAsr:
+        provides_translation = True
+        last_decode_ms = 1.0
+
+        def accept(self, _block):
+            return "The valve stays"
+
+        def take_partial_translation(self):
+            return "阀门保持"
+
+    events = []
+    eng = Engine(AppConfig(), events.append)
+    eng._asr = _FakeAsr()
+    # 造一行由段 1、段 2 拼成：行号 1，段号 2
+    eng._rows = RowAssembler()
+    eng._rows.preview(1, "The valve")
+    eng._rows.preview(2, "The valve stays")
+    eng._seg = type(
+        "S", (), {"id": 2, "text": "The valve stays", "t_onset": 0.0,
+                  "last_emit_t": 0.0, "last_shown": "", "shown": 0,
+                  "shown_t": 0.0, "reveal_carry": 0.0, "last_draft_mt": "",
+                  "t_last_audio": 0.0}
+    )()
+    eng._feed(np.zeros(320, dtype="float32"), 0.0, 0.0)
+
+    drafts = [e for e in events if e.kind == "draft_translation"]
+    assert drafts, "应发出中间译文事件"
+    assert drafts[0].seg_id == 1, "必须挂在行号上（行 1），不是段号 2"
+
+def test_google_offers_complete_prefix_of_sparse_english_draft():
+    eng = _engine()
+    eng.cfg.asr.provider = "google"
+    eng.cfg.mt.source_lang = "en"
+    eng._live_caption_done = False
+    eng._offer_live_caption(Event("partial", 1, "We have finished the discussion, which is", meta={"vid": 1}))
+    assert eng._live_caption_job.source == "We have finished the discussion"
+    assert eng._live_caption_job.row == 1
+
+
+def test_google_sends_two_stable_words_before_an_unfinished_tail():
+    eng = _engine()
+    eng.cfg.asr.provider = "google"
+    eng.cfg.mt.source_lang = "en"
+    eng._live_caption_done = False
+    eng._offer_live_caption(Event("partial", 1, "Think about the", meta={"vid": 1}))
+    assert eng._live_caption_job is None
+    eng._offer_live_caption(Event("partial", 1, "Let's talk about the", meta={"vid": 2}))
+    assert eng._live_caption_job.source == "Let's talk"
+    assert not eng._live_caption_job.final

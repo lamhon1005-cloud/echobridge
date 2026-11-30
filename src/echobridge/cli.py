@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from .config import AppConfig, HOME
+from .drain import stop_and_wait, timeout_note
 from .events import Event
 
 
@@ -68,21 +69,9 @@ def cmd_doctor(_args) -> int:
 
     # ---- 识别 ----
     _p(f"[识别] provider={cfg.asr.provider}")
-    if cfg.asr.provider == "sherpa_online":
-        d = cfg.asr.resolved_model_dir()
-        enc = list(d.glob("encoder*.onnx")) if d.exists() else []
-        dec = list(d.glob("decoder*.onnx")) if d.exists() else []
-        joi = list(d.glob("joiner*.onnx")) if d.exists() else []
-        if not (enc and dec and joi and (d / "tokens.txt").exists()):
-            _p(f"      ✗ 模型不完整：{d}\n        先跑 tools/fetch_model.py")
-            ok = False
-        else:
-            size = sum(p.stat().st_size for p in enc + dec + joi) / 1e6
-            _p(f"      ✓ 本地模型就绪（{size:.0f} MB）  {d.name}")
-    elif cfg.asr.provider == "ensemble":
+    if cfg.asr.provider == "ensemble":
         members = cfg.asr.members or [
-            {"provider": "sherpa_online", "role": "draft"},
-            {"provider": "baidu", "role": "final"},
+            {"provider": "baidu", "role": "both"},
         ]
         desc = "、".join(f"{m.get('provider')}({m.get('role')})" for m in members)
         _p(f"      ✓ 多引擎并行：{desc}")
@@ -152,7 +141,7 @@ def cmd_doctor(_args) -> int:
                 f"  dev_pid={cfg.asr.dev_pid}  语言={cfg.mt.source_lang}"
             )
         else:
-            _p("      ✗ 百度账号未填：界面「设置 → 账号与密钥」")
+            _p("      ✗ 百度语音账号未填：请到「设置 → 语音识别」选择「百度实时」")
             ok = False
     else:
         _p("      · 识别已关闭（只跑管线）")
@@ -165,6 +154,15 @@ def cmd_doctor(_args) -> int:
         else:
             _p("      ✗ 未填 mt.api_key")
             ok = False
+    elif cfg.mt.provider == "deepseek":
+        if cfg.deepseek.resolved_key():
+            _p("      ✓ DeepSeek Flash 文字翻译已配置（非思考模式）")
+        else:
+            _p("      ✗ 请填写 DeepSeek API Key")
+            ok = False
+    elif cfg.mt.provider == "llamacpp":
+        gguf = cfg.local_mt.files.get(cfg.local_mt.model, "")
+        _p(f"      本地翻译（llama.cpp）  model={cfg.local_mt.model}  gguf={gguf or '未配置'}")
     elif cfg.mt.provider == "baidu":
         eff = cfg.fanyi.effective_mode()
         if cfg.fanyi.ready() and (eff == "bearer" or cfg.fanyi.shape_ok()):
@@ -266,7 +264,11 @@ def cmd_transcribe(args) -> int:
         time.sleep(0.02)
     # 云端在收到足够静音后还要再花 ~0.5s 处理，留够时间才能量到真实落句
     time.sleep(max(2.0, tail_s))
-    eng.stop()
+    # 宿主总预算：从发起停止起算，覆盖 close/排空/收尾。超时不假装成功：
+    # 显式打印 drain_timeout，退出码非 0（与 run_provider 一致）。
+    drain = stop_and_wait(eng, 12.0)
+    if not drain["drain_ok"]:
+        _p(timeout_note(drain))
     elapsed = time.perf_counter() - t0
 
     # ---- 跑完再打印时间轴，避免控制台 IO 拖慢引擎 ----
@@ -278,7 +280,7 @@ def cmd_transcribe(args) -> int:
             # 占位是先顶上的一条（真 final 还没回来），会随后被原地改写
             mark = "■草稿" if ev.meta.get("placeholder") else "■"
             _p(f"  {ts:7.2f}s  {mark} #{ev.seg_id} {ev.text}   {ev.meta}")
-        elif ev.kind in ("translation", "draft_translation"):
+        elif ev.kind in ("translation", "draft_translation") and ev.text:
             tag = "译" if ev.kind == "translation" else "译·临时"
             _p(f"  {ts:7.2f}s  {tag} #{ev.seg_id} {ev.text}")
         elif ev.kind == "metric":
@@ -298,7 +300,7 @@ def cmd_transcribe(args) -> int:
             vals = [m[key] for m in metrics if key in m]
             if vals:
                 _p(f"  {key:8s} p50={st.median(vals):7.1f}  max={max(vals):7.1f}  n={len(vals)}")
-    return 0
+    return 0 if drain["drain_ok"] else 3
 
 
 def cmd_run(args) -> int:
@@ -477,7 +479,7 @@ def cmd_probe_engine(args) -> int:
 
 
 def cmd_ping_google(args) -> int:
-    """测各区域端点的 TCP+TLS 握手往返，用来决定 area 该填哪里。
+    """测各区域端点的 gRPC 安全通道握手往返，用来决定 area 该填哪里。
 
     测的是纯网络，不含模型推理时间。chirp_3 首条要 3 秒以上，那是模型本身
     在算，跟节点远近无关——两个数必须分开看，否则会误以为换个节点就能变快。
@@ -904,7 +906,7 @@ def main(argv: list[str] | None = None) -> int:
     pe = sub.add_parser("probe-engine", help="用一段音频实跑指定引擎，验收凭证")
     pe.add_argument("--provider", required=True,
                     choices=["aliyun", "volc", "google", "baidu", "qwen_translate",
-                             "azure_translate", "azure_speech", "sherpa_online"],
+                             "azure_translate", "azure_speech"],
                     help="要测的识别引擎")
     pe.add_argument("--wav", default="samples/speech_zh.mp3")
     pe.add_argument("--key", help="临时覆盖凭证（不改配置）")

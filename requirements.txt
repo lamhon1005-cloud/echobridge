@@ -2,7 +2,6 @@
 # 2026-11-02 曾残留 imageio-ffmpeg(84M) + yt-dlp(25M)，两个包源码零引用，11-03 清理。
 numpy>=1.26
 soundcard>=0.4.3
-sherpa-onnx>=1.10
 httpx>=0.27
 soundfile>=0.12
 PySide6-Essentials>=6.7

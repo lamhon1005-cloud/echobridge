@@ -89,8 +89,9 @@ def discover(package: str = "echobridge.plugins") -> list[str]:
 
 # ---------------------------------------------------------------- 内置供应商
 def _bootstrap() -> None:
-    register_asr("sherpa_online", "echobridge.asr.sherpa_online", "build")
     register_asr("baidu", "echobridge.asr.baidu_stream", "build")
+    register_asr("qwen3_asr", "echobridge.asr.local", "build")
+    register_asr("rumble2_flash", "echobridge.asr.local", "build")
     register_asr("null", "echobridge.asr.base", "build")
     register_asr("azure_mai", "echobridge.asr.azure_mai", "build")
     # Speech SDK 连续识别（原版 iTour 用的那条路），需要 region
@@ -111,6 +112,9 @@ def _bootstrap() -> None:
     register_mt("llm", "echobridge.mt.llm", "build")
     # 腾讯云 TokenHub 的 HY-MT3 专用翻译模型（OpenAI 兼容，复用 llm 的实现）
     register_mt("tencent_mt", "echobridge.mt.tencent", "build")
+    register_mt("deepseek", "echobridge.mt.deepseek", "build")
+    # 本地 Hy-MT3：llama.cpp 的 OpenAI 兼容端点（GGUF 由本进程拉起）
+    register_mt("llamacpp", "echobridge.mt.llama", "build")
     register_mt("baidu", "echobridge.mt.baidu", "build")
 
 

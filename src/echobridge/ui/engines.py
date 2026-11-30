@@ -33,7 +33,6 @@ CONSOLE_URL: dict[str, str] = {
     "azure_mai": "https://portal.azure.com/",
     "google": "https://console.cloud.google.com/",
     "qwen_translate": "https://bailian.console.aliyun.com/",
-    "sherpa_online": "",   # 本机模型，没有额度概念
 }
 
 CONSOLE_HINT: dict[str, str] = {
@@ -45,7 +44,6 @@ CONSOLE_HINT: dict[str, str] = {
     "azure_mai": "Azure 门户 → 成本管理",
     "google": "Google Cloud 控制台 → 结算",
     "qwen_translate": "百炼控制台 → 费用与账单（按 token 计费，音频输入约 7 token/秒）",
-    "sherpa_online": "",
 }
 
 

@@ -1,0 +1,367 @@
+[
+  {
+    "scenario": "full",
+    "queued_rows": [
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "queue_size": 12,
+    "calls": 13,
+    "states": {
+      "published": 13,
+      "failed": 2,
+      "silent": 0,
+      "superseded": 0
+    },
+    "ledger": [
+      {
+        "row": 1,
+        "rev": 1,
+        "state": "published",
+        "text": "inflight"
+      },
+      {
+        "row": 2,
+        "rev": 1,
+        "state": "failed",
+        "text": "final2"
+      },
+      {
+        "row": 3,
+        "rev": 1,
+        "state": "failed",
+        "text": "final3"
+      },
+      {
+        "row": 4,
+        "rev": 1,
+        "state": "published",
+        "text": "final4"
+      },
+      {
+        "row": 5,
+        "rev": 1,
+        "state": "published",
+        "text": "final5"
+      },
+      {
+        "row": 6,
+        "rev": 1,
+        "state": "published",
+        "text": "final6"
+      },
+      {
+        "row": 7,
+        "rev": 1,
+        "state": "published",
+        "text": "final7"
+      },
+      {
+        "row": 8,
+        "rev": 1,
+        "state": "published",
+        "text": "final8"
+      },
+      {
+        "row": 9,
+        "rev": 1,
+        "state": "published",
+        "text": "final9"
+      },
+      {
+        "row": 10,
+        "rev": 1,
+        "state": "published",
+        "text": "final10"
+      },
+      {
+        "row": 11,
+        "rev": 1,
+        "state": "published",
+        "text": "final11"
+      },
+      {
+        "row": 12,
+        "rev": 1,
+        "state": "published",
+        "text": "final12"
+      },
+      {
+        "row": 13,
+        "rev": 1,
+        "state": "published",
+        "text": "final13"
+      },
+      {
+        "row": 14,
+        "rev": 1,
+        "state": "published",
+        "text": "final14"
+      },
+      {
+        "row": 15,
+        "rev": 1,
+        "state": "published",
+        "text": "final15"
+      }
+    ]
+  },
+  {
+    "scenario": "stop",
+    "stop_ms": 2042.1,
+    "queue_left_at_return": 5,
+    "finals_left_at_return": [
+      2,
+      3,
+      4,
+      5
+    ],
+    "thread_alive_at_return": true,
+    "draining_at_return": true,
+    "stopped_before_release": false,
+    "stopped_after_release": true,
+    "draining_after_release": false,
+    "states": {
+      "published": 5,
+      "failed": 0,
+      "silent": 0,
+      "superseded": 0
+    },
+    "ledger": [
+      {
+        "row": 1,
+        "rev": 1,
+        "state": "published",
+        "text": "inflight"
+      },
+      {
+        "row": 2,
+        "rev": 1,
+        "state": "published",
+        "text": "final2"
+      },
+      {
+        "row": 3,
+        "rev": 1,
+        "state": "published",
+        "text": "final3"
+      },
+      {
+        "row": 4,
+        "rev": 1,
+        "state": "published",
+        "text": "final4"
+      },
+      {
+        "row": 5,
+        "rev": 1,
+        "state": "published",
+        "text": "final5"
+      }
+    ]
+  },
+  {
+    "scenario": "supersede",
+    "states": {
+      "published": 2,
+      "failed": 0,
+      "silent": 0,
+      "superseded": 1
+    },
+    "ledger": [
+      {
+        "row": 1,
+        "rev": 1,
+        "state": "published",
+        "text": "inflight"
+      },
+      {
+        "row": 2,
+        "rev": 1,
+        "state": "superseded",
+        "text": "part of that pool"
+      },
+      {
+        "row": 2,
+        "rev": 2,
+        "state": "published",
+        "text": "part of that pool every single day."
+      }
+    ]
+  },
+  {
+    "scenario": "fail_then_publish",
+    "states": {
+      "published": 14,
+      "failed": 2,
+      "silent": 0,
+      "superseded": 0
+    },
+    "ledger": [
+      {
+        "row": 1,
+        "rev": 1,
+        "state": "published",
+        "text": "inflight"
+      },
+      {
+        "row": 2,
+        "rev": 1,
+        "state": "failed",
+        "text": "final2"
+      },
+      {
+        "row": 3,
+        "rev": 1,
+        "state": "failed",
+        "text": "final3"
+      },
+      {
+        "row": 4,
+        "rev": 1,
+        "state": "published",
+        "text": "final4"
+      },
+      {
+        "row": 5,
+        "rev": 1,
+        "state": "published",
+        "text": "final5"
+      },
+      {
+        "row": 6,
+        "rev": 1,
+        "state": "published",
+        "text": "final6"
+      },
+      {
+        "row": 7,
+        "rev": 1,
+        "state": "published",
+        "text": "final7"
+      },
+      {
+        "row": 8,
+        "rev": 1,
+        "state": "published",
+        "text": "final8"
+      },
+      {
+        "row": 9,
+        "rev": 1,
+        "state": "published",
+        "text": "final9"
+      },
+      {
+        "row": 10,
+        "rev": 1,
+        "state": "published",
+        "text": "final10"
+      },
+      {
+        "row": 11,
+        "rev": 1,
+        "state": "published",
+        "text": "final11"
+      },
+      {
+        "row": 12,
+        "rev": 1,
+        "state": "published",
+        "text": "final12"
+      },
+      {
+        "row": 13,
+        "rev": 1,
+        "state": "published",
+        "text": "final13"
+      },
+      {
+        "row": 14,
+        "rev": 1,
+        "state": "published",
+        "text": "final14"
+      },
+      {
+        "row": 15,
+        "rev": 1,
+        "state": "published",
+        "text": "final15"
+      },
+      {
+        "row": 2,
+        "rev": 2,
+        "state": "published",
+        "text": "final2 revised"
+      }
+    ]
+  },
+  {
+    "scenario": "supersede_then_empty",
+    "states": {
+      "published": 1,
+      "failed": 1,
+      "silent": 0,
+      "superseded": 1
+    },
+    "ledger": [
+      {
+        "row": 1,
+        "rev": 1,
+        "state": "published",
+        "text": "inflight"
+      },
+      {
+        "row": 2,
+        "rev": 1,
+        "state": "superseded",
+        "text": "part of that pool"
+      },
+      {
+        "row": 2,
+        "rev": 2,
+        "state": "failed",
+        "text": "part of that pool every single day."
+      }
+    ]
+  },
+  {
+    "scenario": "republish",
+    "states": {
+      "published": 3,
+      "failed": 0,
+      "silent": 0,
+      "superseded": 0
+    },
+    "ledger": [
+      {
+        "row": 1,
+        "rev": 1,
+        "state": "published",
+        "text": "inflight"
+      },
+      {
+        "row": 2,
+        "rev": 1,
+        "state": "published",
+        "text": "part of that pool."
+      },
+      {
+        "row": 2,
+        "rev": 2,
+        "state": "published",
+        "text": "part of that pool every single day."
+      }
+    ]
+  }
+]

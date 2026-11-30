@@ -125,9 +125,13 @@ def test_no_watermark_returns_zero():
 # ------------------------------------------------------------------ 零影响
 def test_shadow_never_changes_engine_output():
     """探针挂上之后，`_diff_text` 的返回值必须与不挂时逐字相同。"""
+    from echobridge.asr.aliyun_nls import AliyunNlsAsr
+
     cfg = AppConfig()
     cfg.asr.provider = "aliyun"
+    cfg.aliyun.app_key = cfg.aliyun.token = "offline-test"
     eng = Engine(cfg, lambda e: None)
+    eng._asr = AliyunNlsAsr(cfg.asr, cfg.aliyun)
     eng._delivered = P1 + P2
     eng._delivered_phrases = [P1, P2]
 
@@ -152,9 +156,13 @@ def test_shadow_never_changes_engine_output():
 
 def test_broken_shadow_never_breaks_the_engine():
     """探针自己抛异常时必须被吃掉，且此后自动停用（不能每句抛一次）。"""
+    from echobridge.asr.aliyun_nls import AliyunNlsAsr
+
     cfg = AppConfig()
     cfg.asr.provider = "aliyun"
+    cfg.aliyun.app_key = cfg.aliyun.token = "offline-test"
     eng = Engine(cfg, lambda e: None)
+    eng._asr = AliyunNlsAsr(cfg.asr, cfg.aliyun)
     eng._delivered = P1
 
     class Boom:
@@ -336,3 +344,27 @@ def test_cluster_cuts_rejects_different_absolute_cuts():
     idx = list(range(30))
     text = "x" * 30
     assert dedupe._cluster_cuts([(0, 0, (10,)), (2, 0, (9,))], idx, text) == {10, 11}
+
+
+def test_fuzzy_align_skips_impossible_prefixes(monkeypatch):
+    calls = []
+
+    def no_match(anchor, text, start, tol):
+        calls.append(start)
+        return None
+
+    monkeypatch.setattr(dedupe, "_align", no_match)
+    result = dedupe.plan(["甲" * 360 + "。"], "乙" * 740 + "。")
+    assert calls == [0]  # 单句水位时，任何非零起点的前缀都是未知正文
+    assert result.cut is None
+
+
+def test_matching_budget_exhaustion_refuses_the_whole_cut(monkeypatch):
+    def unexpected_align(*args):
+        raise AssertionError("不能启动超过预算的对齐")
+
+    monkeypatch.setattr(dedupe, "_align", unexpected_align)
+    result = dedupe.plan(["甲" * 600 + "。"], "乙" * 740 + "。")
+    assert result.kind == "budget_exceeded"
+    assert result.cut is None
+    assert result.unique is False

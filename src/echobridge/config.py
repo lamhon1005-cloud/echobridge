@@ -63,19 +63,13 @@ class VadConfig:
 
 @dataclass
 class AsrConfig:
-    provider: str = "sherpa_online"  # sherpa_online | baidu | null
-    model_dir: str = "models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
-    num_threads: int = 2
-    decoding_method: str = "greedy_search"
+    provider: str = "rumble2_flash"
+    local_model_root: str = field(default_factory=lambda: os.environ.get("OLLAMA_MODELS") or r"F:\ollama model")
     language: str = "auto"
     dev_pid: int = 15372  # 百度实时识别模型：15372 中文加强标点 / 17372 英文加强标点 / 15376 多方言
     lm_id: int = 0        # 百度语音自训练平台的模型 id；0 表示用通用模型（热词只能这么实现）
     # 多引擎并行：provider = "ensemble" 时生效。role: draft（出草稿）/ final（出定稿）/ both
     members: list[dict] = field(default_factory=list)
-
-    def resolved_model_dir(self) -> Path:
-        p = Path(self.model_dir)
-        return p if p.is_absolute() else (HOME / p)
 
 
 @dataclass
@@ -274,6 +268,7 @@ class TencentMtConfig:
     api_key: str = ""
     base_url: str = "https://tokenhub.tencentmaas.com/v1"
     model: str = "hy-mt3-pro"
+    streaming: bool = False
 
     def ready(self) -> bool:
         return bool(self.api_key.strip())
@@ -339,7 +334,10 @@ class InterimConfig:
 
 @dataclass
 class MtConfig:
-    provider: str = "passthrough"  # passthrough | llm | baidu
+    #: 出厂默认就是「本地识别 + 本地翻译」这套纯离线组合：不填任何账号、
+    #: 不联网也能出字幕。要换成云端，在设置页选一家即可（这里只是初值，
+    #: 用户选过之后以 config.json 为准）。
+    provider: str = "llamacpp"  # passthrough | llm | baidu | llamacpp | ...
     base_url: str = "https://api.deepseek.com/v1"
     api_key: str = ""
     model: str = "deepseek-chat"
@@ -347,26 +345,203 @@ class MtConfig:
     target_lang: str = "zh"
     context_turns: int = 2
     timeout_s: float = 12.0
+    # ---- P4-04 上下文快照（默认关闭）----
+    # "legacy" = 旧的全局 deque（出队时读，行为不变）；"snapshot" = 入队快照 +
+    # 会话/语言隔离。关闭时请求体与旧版逐字节一致。
+    context_mode: str = "legacy"
+    # 上下文预算：只算"上文原文+译文"的字符合计（不含系统提示、术语块、待译正文），
+    # 不是请求总长度或费用上限。0 = 不限。超限先丢最旧的一条，绝不截断待译正文。
+    # 400 的来由：2 句英文约 120–200 字符 + 译文约 40–80，留一倍余量；
+    # 超长句（>400）会自动减到 1 条或 0 条，上下文部分不会随句子长度失控。
+    # 这是 V2 的待验证起点，不是调优结论。
+    context_budget_chars: int = 400
+    # ---- P4-06 请求布局（默认旧版）----
+    # "legacy" = 单条 user 消息 + 【上文】【术语】【待译原文】标记，与旧版一致；
+    # "separate" = 单条 user 消息但内容是 JSON：history/terms/text 分别是数据字段，
+    # 正文里的换行与标记不会"越出"成新段落。旧档同会话保持 legacy。
+    prompt_layout: str = "legacy"
+    # ---- P4-04 术语注入（默认关闭）----
+    # 关闭时翻译请求与旧版逐字节一致；打开后才把命中术语加进 prompt。
+    glossary_enabled: bool = False
+    glossary_path: str = ""       # 本地 .json / .csv；不联网
+    glossary_domain: str = ""     # 空 = general；"all"/"*" 仅诊断
+    glossary_limit: int = 8       # 单次最多注入几条；截断数会记录
 
 
 @dataclass
 class UiConfig:
+    # 旧配置与历史回放兼容字段。字幕条现按实际窗格尺寸自动计算字号。
     overlay_font_px: int = 30
-    # 原文字号。0 = 跟随译文字号（同传时取 52%，识别时直接用译文大小）
     overlay_src_px: int = 0
     overlay_opacity: float = 0.86
+    overlay_font_scale: int = 100
+    overlay_source_font_scale: int = 100
     overlay_width: int = 1080
-    # 字幕条高度。0 = 按内容自动伸缩；手动拉过之后就是固定值
+    # 0 = 高度随宽度等比调整；手动拖动上下边缘保存固定高度。
     overlay_height: int = 0
     overlay_bottom_margin: int = 120
     show_source: bool = True
-    history_lines: int = 3
+    history_lines: int = 2  # 兼容旧配置；段数改由 overlay_rows 决定。
+    #: 悬浮条显示几段（一段 = 一句原文 + 它的译文）。**0 = 随高度自动**：
+    #: 拉高就多显示几段，压到最矮只剩一段。写死正数时不再随高度变。
+    #:
+    #: 自动值按「可用高度 ÷ 一段的预估高度」算（`overlay.auto_rows`），
+    #: 它是可见段数上限，实际显示最近能按设定字号完整排下的段落。
+    overlay_rows: int = 0
+    #: 段与段之间的距离（像素）。0 = 跟随字号（`overlay.sentence_gap`）。
+    #: 只作用在「一段原文译文」与「下一段」之间，段内的原文/译文间距不动。
+    overlay_row_gap: int = 0
+    #: 记住上一次同传的方向（"中 → 英"）。识别模式没有目标语言，
+    #: 切回同传时用它恢复方向，而不是每次退回列表里的第一个。
+    last_target_lang: str = ""
     # ---- 主界面右侧的「字幕流」，和上面的悬浮字幕条是两套独立设置 ----
     # 字幕流是坐着回看的：字号小、条目多；字幕条是投出去看的：字号大、条目少。
-    stream_font_px: int = 15
+    stream_font_px: int = 15  # 译文，沿用旧配置键
+    stream_source_font_px: int = 13
     # 每个字幕块最多显示几行（1–6）。超出的部分自动接到下一个块。
     # 只在界面层切，识别和翻译仍然按整段走——切完回看不会一屏全是字。
     stream_block_lines: int = 2
+    #: 字幕切换动效：`off` = 直接切换；`soft` = 向上滚动。
+    #: **只影响绘制**：事件、翻译、封口一律不等动画。
+    motion: str = "soft"
+    #: 滚动时长（毫秒）。期间合并新的显示更新。
+    motion_ms: int = 450
+    #: 左侧字幕内容列占整条字幕带的宽度比例。字号随窗口尺寸缩放。
+    content_ratio: float = 0.95
+
+
+@dataclass
+class DeepSeekConfig:
+    api_key: str = field(default="", repr=False)
+
+    def resolved_key(self) -> str:
+        return (self.api_key or os.environ.get("DEEPSEEK_API_KEY", "")).strip()
+
+
+LOCAL_MT_MODELS = ("hy-mt3:1.8b-q4", "hy-mt3:1.8b", "hy-mt3:7b")
+#: 标签 → GGUF 文件（相对路径按 `asr.local_model_root` 解析）。换模型只改这里或
+#: 设置页的「模型文件」，识别、字幕、翻译三层不用动。
+#:
+#: `hy-mt3:1.8b-q4` 是同一份权重的 Q4_K_M（1076 MiB，Q8_0 是 1820 MiB）。
+#: llama.cpp 在 CPU 上是**访存瓶颈**，权重减半，预填充与解码的每 token 成本
+#: 一起下降；实测数据见 `docs/DEVLOG.md` 的「出厂默认改成 Rumble + Hy-MT3」一节。
+#: Q8_0 保留一档供对照——量化档位是质量/速度的权衡，不该把旧的抹掉。
+LOCAL_MT_FILES = {
+    "hy-mt3:1.8b-q4": "Hy-MT3-1.8B-GGUF/Hy-MT3-1.8B-Q4_K_M.gguf",
+    "hy-mt3:1.8b": "Hy-MT3-1.8B-GGUF/Hy-MT3-1.8B-Q8_0.gguf",
+    "hy-mt3:7b": "Hy-MT3-7B-GGUF/Hy-MT3-7B-Q4_K_M.gguf",
+}
+
+
+@dataclass
+class LocalMtParameters:
+    """一台本地翻译模型的运行参数，默认值就是 HY-MT3 模型卡推荐的那套。"""
+
+    threads: int = 0          # 0 = llama.cpp 自己按物理核数决定
+    ctx: int = 8192
+    temperature: float = 0.7
+    num_predict: int = 4096
+    top_k: int = 20
+    top_p: float = 0.6
+    repeat_penalty: float = 1.05
+
+
+@dataclass
+class LocalMtConfig(LocalMtParameters):
+    #: 默认用 Q4_K_M 那一档：同一份权重、一半体积，CPU 上访存是瓶颈，
+    #: 整句译文从 1.15 秒降到 0.70 秒（英文 13 段实测），输出逐字无差异。
+    model: str = "hy-mt3:1.8b-q4"
+    #: 标签 → GGUF。默认两条；自定义标签在这里加一行即可，不用改代码。
+    files: dict[str, str] = field(default_factory=lambda: dict(LOCAL_MT_FILES))
+    port: int = 0             # 0 = 每次挑空闲端口
+    timeout_s: float = 60.0
+    profiles: dict[str, dict] = field(default_factory=dict)
+    #: 本地翻译带几轮上文（0 = 不带）。
+    #:
+    #: **和云端的 `mt.context_turns` 分开**：本地这条链路的预填充在 CPU 上是
+    #: 实打实的 7–14 ms/token，两轮上文就是 60–100 个 token、0.5–0.9 秒；
+    #: 云端那几家多送 100 token 几乎不花钱，本地不是。
+    #:
+    #: 实测（英文 75 秒，Q4 档，同一批 13 段）：带上文时「落句 → 终译」
+    #: 1341 ms，去掉上文 952 ms，差 0.4 秒——比换量化档省的还多。
+    #: 而且上文块放在提示词最前，等于每次都把固定指令的前缀缓存冲掉。
+    context_turns: int = 0
+
+    def parameters(self, model: str | None = None) -> LocalMtParameters:
+        # Existing flat settings are the migration baseline. Edits go only to the tag.
+        overrides = self.profiles.get((model or self.model).strip(), {})
+        values = {}
+        for f in fields(LocalMtParameters):
+            value = overrides.get(f.name, getattr(self, f.name))
+            # 旧 Ollama 档用 -1 表示「模型默认」，还可能带着 think/num_ctx 这类
+            # 现在没有的键。负值一律退回当前默认，别把 -1 当成真温度发给 llama.cpp。
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value < 0:
+                value = getattr(self, f.name)
+            values[f.name] = value
+        return LocalMtParameters(**values)
+
+
+@dataclass
+class LocalInferenceConfig:
+    #: 识别与翻译是否允许**同时**跑。
+    #:
+    #: 两者本来就是两个 `llama-server` 进程，关掉这个开关只会让它们在 Python 侧
+    #: 排队：识别每 6 秒解码一次、一次 0.8 秒，那 0.8 秒里翻译线程只能干等，
+    #: 观众看到的就是"译文卡一下"。默认开着——要限制 CPU 才关。
+    parallel: bool = True
+    asr_threads: int = 0
+    qwen_threads: int | None = None
+    rumble_threads: int | None = None
+    rumble_english_silence_ms: int = 0  # 0 = 跟随全局英文断句设置
+    #: GGUF 路线要的三件套（本地识别只走 llama.cpp，没有 fp32 回退）。
+    #: 留空 = `<local_model_root>/llamacpp-ab/` 下的默认位置。
+    llama_bin: str = ""       # llama-server.exe
+    llama_model: str = ""     # Rumble-2-Flash-AD-Q5_K_M.gguf
+    llama_mmproj: str = ""    # mmproj-Rumble-2-Flash-Q8_0.gguf
+    llama_ctx: int = 4096
+    llama_port: int = 0       # 0 = 每次启动挑空闲端口，避免和别的实例撞车
+    #: Qwen3-ASR 的 GGUF。和 Rumble 同目录，只是文件名不同（都是 Qwen3-ASR 架构）。
+    llama_qwen_model: str = ""   # Qwen3-ASR-1.7B-Q8_0.gguf
+    llama_qwen_mmproj: str = ""  # mmproj-Qwen3-ASR-1.7B-Q8_0.gguf
+
+
+
+#: 账号类字段。写盘时用来识别「整份凭证被空配置覆盖」这种事故
+#: （一个出厂默认的 `AppConfig()` 调一次 `save()` 就能把账号全抹掉，且不报错）。
+CREDENTIAL_FIELDS: tuple[tuple[str, str], ...] = (
+    ("baidu", "app_id"), ("baidu", "api_key"), ("baidu", "secret_key"),
+    ("fanyi", "app_id"), ("fanyi", "secret_key"),
+    ("azure", "api_key"), ("aliyun", "access_key_id"), ("aliyun", "access_key_secret"),
+    ("aliyun", "app_key"), ("aliyun", "app_key_en"), ("aliyun", "token"),
+    ("volc", "api_key"), ("volc", "app_id"), ("volc", "access_token"),
+    ("google", "service_account_file"), ("google", "access_token"),
+    ("dashscope", "api_key"), ("tencent", "api_key"),
+    ("mt", "api_key"), ("deepseek", "api_key"),
+)
+
+
+def _credential_values(raw: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for section, key in CREDENTIAL_FIELDS:
+        value = (raw.get(section) or {}).get(key)
+        if isinstance(value, str) and value.strip():
+            out[f"{section}.{key}"] = value.strip()
+    return out
+
+
+def _credentials_wiped(old_text: str, new_text: str) -> list[str]:
+    """旧档有一份凭证、新档一个都不剩时，返回被抹掉的字段名。
+
+    只拦「全部一起没了」：换账号、清掉某一项都是正常操作。
+    """
+    try:
+        before = _credential_values(json.loads(old_text))
+        after = _credential_values(json.loads(new_text))
+    except Exception:
+        return []
+    if len(before) < 2 or after:
+        return []
+    return sorted(before)
 
 
 @dataclass
@@ -385,6 +560,9 @@ class AppConfig:
     google: GoogleConfig = field(default_factory=GoogleConfig)
     dashscope: DashScopeConfig = field(default_factory=DashScopeConfig)
     tencent: TencentMtConfig = field(default_factory=TencentMtConfig)
+    deepseek: DeepSeekConfig = field(default_factory=DeepSeekConfig)
+    local_inference: LocalInferenceConfig = field(default_factory=LocalInferenceConfig)
+    local_mt: LocalMtConfig = field(default_factory=LocalMtConfig)
     fanyi: FanyiConfig = field(default_factory=FanyiConfig)
     mt: MtConfig = field(default_factory=MtConfig)
     interim: InterimConfig = field(default_factory=InterimConfig)
@@ -401,11 +579,20 @@ class AppConfig:
             except Exception:
                 return cfg
             cfg = cls.from_dict(raw)
+            # 只迁移退役的标签：hy-mt2 那两档在本地已经没有对应 GGUF。
+            presets = {"hy-mt2:1.8b": "hy-mt3:1.8b", "hy-mt2:1.8b-fast": "hy-mt3:1.8b",
+                       "hy-mt2:7b": "hy-mt3:7b"}
+            cfg.local_mt.model = presets.get(cfg.local_mt.model, cfg.local_mt.model)
         return cfg
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "AppConfig":
         cfg = cls()
+        # 2026-11-27：本地翻译从 Ollama 换成 llama.cpp，分节随之改名。
+        # 旧档（`ollama` 分节 + `mt.provider="ollama"`）在这里一次性搬过来，
+        # 用户不用手改 config.json。
+        if "local_mt" not in raw and isinstance(raw.get("ollama"), dict):
+            raw = {**raw, "local_mt": raw["ollama"]}
         for sec in fields(cls):
             default = getattr(cfg, sec.name)
             if not is_dataclass(default):
@@ -417,6 +604,20 @@ class AppConfig:
             sub = raw.get(sec.name)
             if not isinstance(sub, dict):
                 continue
+            if sec.name == "ui":
+                # Older profiles stored a single size and rendered the source at 88%.
+                def font_px(value, default):
+                    try:
+                        return max(11, min(40, int(value)))
+                    except (ValueError, TypeError, OverflowError):
+                        return default
+
+                translated = font_px(sub.get("stream_font_px"), cfg.ui.stream_font_px)
+                source_default = max(11, round(translated * 0.88))
+                sub = {**sub, "overlay_source_font_scale": sub.get(
+                    "overlay_source_font_scale", sub.get("overlay_font_scale", 100)),
+                       "stream_font_px": translated,
+                       "stream_source_font_px": font_px(sub.get("stream_source_font_px"), source_default)}
             target = getattr(cfg, sec.name)
             valid = {f.name for f in fields(type(target))}
             for k, v in sub.items():
@@ -425,11 +626,51 @@ class AppConfig:
                     # 签名一旦算进去就是 54001，极难自查
                     if isinstance(v, str) and ("key" in k or "secret" in k or "app_id" in k):
                         v = v.strip()
+                    # 旧 Ollama 档用 -1 表示「模型默认」。现在默认值就是模型卡推荐值，
+                    # 负值再灌进来会让采样参数全部落空，直接丢掉。
+                    if sec.name == "local_mt" and isinstance(v, (int, float)) and v < 0:
+                        continue
+                    # 旧档里 0 也表示「模型默认」（Ollama 的语义）；新档 top_k=0
+                    # 是"关掉过滤"、ctx=0 会被兜底成 8192，别把那层含义带过来。
+                    if sec.name == "local_mt" and k in ("top_k", "ctx") and v == 0:
+                        continue
                     setattr(target, k, v)
         if (cfg.tencent.model or "").strip() == "hy-mt2-pro":
             cfg.tencent.model = TencentMtConfig.model
+        if cfg.asr.provider == "sherpa_online":
+            cfg.asr.provider = AsrConfig.provider
+        members = cfg.asr.members or []
+        cfg.asr.members = [m for m in members if isinstance(m, dict) and m.get("provider") != "sherpa_online"]
+        # Old default ensembles paired a Sherpa draft with a Baidu final.
+        if (len(cfg.asr.members) < len(members)
+                and cfg.asr.members == [{"provider": "baidu", "role": "final"}]):
+            cfg.asr.members = [{"provider": "baidu", "role": "both"}]
+        if cfg.asr.provider == "ensemble" and members and not cfg.asr.members:
+            cfg.asr.provider = AsrConfig.provider
+        if cfg.mt.provider == "gemini":
+            cfg.mt.provider = "passthrough"
+        if cfg.mt.provider == "ollama":
+            cfg.mt.provider = "llamacpp"
+        # 旧 Ollama 档案带着 think / num_thread / num_ctx 和 -1 哨兵。
+        # 只留下现在真的会用的键，免得 config.json 里一直躺着一堆废字段。
+        valid_params = {f.name for f in fields(LocalMtParameters)}
+        cfg.local_mt.profiles = {
+            str(tag): {k: v for k, v in profile.items()
+                       if k in valid_params
+                       and not (isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0)
+                       and not (k in ("top_k", "ctx") and v == 0)}
+            for tag, profile in (cfg.local_mt.profiles or {}).items()
+            if isinstance(profile, dict)
+        }
+        # 新增的本地翻译档位要自动出现在旧配置里：`files` 是「标签 → 路径」的
+        # 用户可编辑映射，旧档只存了当时那几行，新加的量化档会因此报
+        # "没有对应的 GGUF 文件"、整条翻译降级。**只补缺、不覆盖**用户改过的路径。
+        for tag, path in LOCAL_MT_FILES.items():
+            cfg.local_mt.files.setdefault(tag, path)
         if cfg.mode not in ("asr", "interp"):
             cfg.mode = "interp"
+        if cfg.ui.content_ratio == 0.70:
+            cfg.ui.content_ratio = UiConfig.content_ratio
         return cfg
 
     # ---------- 写 ----------
@@ -437,13 +678,43 @@ class AppConfig:
         return asdict(self)
 
     def save(self, path: Path | None = None) -> Path:
+        """写配置。**两条护栏**，都来自真事故：
+
+        1. 覆盖前把旧文件留一份 `config.json.bak`——改错了能一步退回去；
+        2. 旧文件里有凭证、新配置把凭证全清空时**拒绝写入**。
+           事故现场：一个临时脚本用 `AppConfig()`（出厂默认）构造配置、
+           调了一次 `save()`，把整份含密钥的 config.json 覆盖成空账号，
+           而且没有任何报错。单个字段被清空是正常操作（换账号），只有
+           「全部一起没了」才是事故特征，所以判据按后者。
+        """
         p = path or CONFIG_PATH
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        old_text = ""
+        if p.exists():
+            try:
+                old_text = p.read_text(encoding="utf-8")
+            except Exception:
+                old_text = ""
+        text = json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
+        if old_text and old_text != text:
+            dropped = _credentials_wiped(old_text, text)
+            if dropped:
+                raise RuntimeError(
+                    "拒绝用空凭证覆盖配置："
+                    f"{len(dropped)} 项凭证会被清空（{', '.join(dropped[:4])}…）。"
+                    f"确认要清空请手动编辑 {p}"
+                )
+            try:
+                p.with_name(p.name + ".bak").write_text(old_text, encoding="utf-8")
+            except Exception:
+                pass
+        p.write_text(text, encoding="utf-8")
         return p
 
     def redacted(self) -> dict[str, Any]:
         d = self.to_dict()
+        if d["deepseek"]["api_key"]:
+            d["deepseek"]["api_key"] = "***"
         for sec, key in (
             ("mt", "api_key"),
             ("baidu", "api_key"),

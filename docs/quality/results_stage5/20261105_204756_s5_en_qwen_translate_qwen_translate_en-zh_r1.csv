@@ -1,0 +1,5 @@
+﻿round,row,born_by,segments,dur_s,a_on,a_off,L1_first_char_ms,L2_stable_ms,L3_final_ms,L3p_placeholder_ms,L4_mt_first_ms,L4_kind,L4_applicable,L4_failed,L4_na_reason,L5_mt_final_ms,mt_paired,L6_paint_after_partial_ms,L6_paint_after_mt_ms,L3_minus_engine_ms,R1_prefix_stable,R1_rewritten,R1_compared,R2_final_rewrites,n_partial,n_final,n_draft_mt,n_final_mt,src_len,dst_len,placeholder_only,clock_ok
+1,1,partial,4,1.38,0.04,8.44,1080.5,1220.0,-19.6,,1120.2,draft,True,False,,-19.5,True,,,-19.6,1.0,0,27,0,28,4,2,4,26,74,False,True
+1,5,partial,8,4.02,8.44,21.26,2840.4,2840.4,2902.2,-19.8,2900.6,draft,True,False,,-19.5,True,,,0.1,0.974,1,38,1,39,8,4,4,72,59,False,True
+1,11,partial,17,4.16,24.32,73.88,2940.4,2940.4,-19.4,,2980.5,draft,True,False,,-19.4,True,,,-19.4,0.992,1,129,1,130,17,4,14,65,73,False,True
+1,26,partial,13,5.14,73.88,110.68,1300.3,1380.0,1933.5,,1320.6,draft,True,False,,1933.5,True,,,20.5,1.0,0,89,0,90,13,5,8,47,69,False,True

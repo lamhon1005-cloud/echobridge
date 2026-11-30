@@ -63,34 +63,47 @@ def test_old_behaviour_clipped_the_last_line(qapp, monkeypatch):
     ov = _board(qapp, False, monkeypatch)
     row = [r for r in ov._flat if id(r) in ov._visible_ids][0]
     assert ov.height() == 267
-    assert row.dst.height() < row.dst.heightForWidth(row.width()) - 1
+    # 位置改成绝对定位后，裁切发生在**窗格边界**而不是把 QLabel 压扁：
+    # 块本身保持完整高度（内部不切半行），超出窗口下沿的部分被 frame 裁掉。
+    assert row.dst.height() >= row.dst.heightForWidth(row.width()) - 1
+    assert row.mapTo(ov, QPoint()).y() + row.height() > ov.frame.height(), "末行应超出窗格，被窗格裁掉"
     ov.close()
 
 
-def test_fix_refreshes_label_and_grows_window(qapp, monkeypatch):
-    """开开关：标签高度刷到当前文本，窗口长到能放下全部行。"""
+def test_long_translation_keeps_font_and_window_size(qapp, monkeypatch):
+    """长译文保留最新行，字号和窗高保持稳定。"""
     ov = _board(qapp, True, monkeypatch)
     row = [r for r in ov._flat if id(r) in ov._visible_ids][0]
-    assert row.dst.height() >= row.dst.heightForWidth(row.width()) - 1
-    assert ov.height() >= ov._content_height() - 1
-    assert ov.height() > 267
+    assert row.dst.height() >= row.dst.heightForWidth(row.width()) - 1, "标签高度要刷到当前文本"
+    assert ov.height() == 267, f"条子应保持用户设的 267，实际 {ov.height()}"
+    assert row.dst.font().pixelSize() == O.overlay_font_px(ov.width(), ov.height(), ov.cfg.ui.overlay_font_scale)
+    assert row.dst.text().startswith("…")
+    assert row.dst.text().endswith(LONG[-1])
+    top = row.mapTo(ov, QPoint(0, 0)).y()
+    assert top >= 0 and top + row.height() <= ov.height(), "整块（原文+译文）都要在条内"
     ov.close()
 
 
 def test_shorter_translation_returns_to_user_height(qapp, monkeypatch):
-    """内容变短（迟到译文/下一句）要回到用户定的高度，不留下空白窗口。"""
+    """内容变短（迟到译文/下一句）要回到用户定的高度和正常字号。"""
     ov = _board(qapp, True, monkeypatch)
-    assert ov.height() > 267
+    font = ov.font_px
     ov.apply_event(Event(kind="translation", seg_id=1, text="短译文。", meta={"rev": 2}))
     ov._flush_dirty()
     ov._flush_layout()
     qapp.processEvents()
     assert ov.height() == 267
+    assert ov._visible_rows()[-1].dst.text() == "短译文。"
+    ov.apply_event(Event(kind="final", seg_id=2, text="The question?", meta={"rev": 1}))
+    ov._flush_dirty()
+    ov._flush_layout()
+    qapp.processEvents()
+    assert ov.font_px == font
     ov.close()
 
 
 def test_no_overlap_with_buttons_while_grown(qapp, monkeypatch):
-    """长高之后不能压到右上角按钮，也不能越界。"""
+    """长句折行之后不能压到右上角按钮，也不能越界。"""
     ov = _board(qapp, True, monkeypatch)
     rows = [r for r in ov._flat if id(r) in ov._visible_ids]
     buttons = [ov.btn_run.geometry().translated(ov.btn_run.mapTo(ov, QPoint(0, 0))),

@@ -8,17 +8,22 @@ from __future__ import annotations
 
 import sys
 import threading
+from copy import deepcopy
+from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from .. import __version__
 from ..config import AppConfig
-from ..engine import Engine
+from ..drain import stop_and_wait, timeout_note
 from ..events import Event
+from ..usage import UsageTracker
+from .background import run_background
 from .fonts import apply_ui_font
 from .overlay import Overlay
-from .panel import ControlPanel
-from .settings import SettingsDialog
+from .panel import PANEL_TITLE, ControlPanel
 from .theme import install_wheel_guard
 
 
@@ -27,6 +32,9 @@ class Bridge(QObject):
     startOk = Signal()
     startFail = Signal(str)
     stopped = Signal()
+    #: 关窗时排空完成 / 超时（参数：待译定稿条数），都从后台线程发回主线程
+    quitReady = Signal()
+    drainTimeout = Signal(int)
 
     def emit_event(self, ev: Event) -> None:  # 在引擎线程被调用
         self.event.emit(ev)
@@ -39,6 +47,8 @@ class Application:
         # 全局装上：滚轮别把下拉/数字框的值滚歪了
         install_wheel_guard(self.app)
         self.app.setApplicationName("EchoBridge")
+        self.app.setWindowIcon(QIcon(str(Path(__file__).with_name("echobridge.png"))))
+        self.app.setApplicationVersion(__version__)
         from .. import providers
 
         providers.discover()
@@ -47,20 +57,32 @@ class Application:
         self.panel = ControlPanel(cfg)
         self.overlay = Overlay(cfg)
         self.bridge = Bridge()
-        self.engine = Engine(cfg, self.bridge.emit_event)
+        self._engine = None
+        self._idle_usage = UsageTracker()
         self._capture_failed = False
         # 防连点：字幕条和主界面各有一个"开始"，两次点击可能挤在同一帧里
         self._starting = False
+        self._stopping = False
+        # 排空中点开始/改配置：等 stopped 后再执行，别在旧翻译线程还活着时重开
+        self._start_pending = False
+        self._restart_pending = False
+        # 关窗状态：idle（正常）/ draining（已拦截，后台等收尾）/ authorized（已授权退出）
+        self._close_state = "idle"
+        #: 本次关窗的排空结果；aboutToQuit 复用它，不重新发起停止
+        self._quit_result: dict | None = None
+        # 宿主总预算：从发起停止起算，覆盖 close/排空/收尾（见 P4-07-C）
+        self._quit_budget_s = 15.0
 
         self.bridge.event.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
-        self.bridge.startOk.connect(self._on_started)
-        self.bridge.startFail.connect(self._on_failed)
+        self.bridge.startOk.connect(self._on_started, Qt.ConnectionType.QueuedConnection)
+        self.bridge.startFail.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
         self.bridge.stopped.connect(self._on_stopped)
+        self.bridge.quitReady.connect(self._on_quit_ready)
+        self.bridge.drainTimeout.connect(self._on_drain_timeout)
 
+        self.panel.close_hook = self._on_close
         self.panel.startRequested.connect(self.start)
         self.panel.stopRequested.connect(self.stop)
-        self.panel.font_hook = self.overlay.set_font_abs
-        self.overlay.fontChanged.connect(self.panel.sync_font_px)
         self.panel.modeChanged.connect(self._on_mode)
         self.panel.settingsRequested.connect(self.open_settings)
         self.panel.logRequested.connect(self._open_log)
@@ -69,20 +91,45 @@ class Application:
         self.panel.quotaRequested.connect(self._open_quota)
         self.overlay.backRequested.connect(self._to_panel)
         self.overlay.runToggled.connect(self._toggle_run)
-        self.panel.sourceChanged.connect(lambda _s: self._restart_if_running())
-        self.panel.deviceChanged.connect(lambda _d: self._restart_if_running())
+        # 字幕条自带的三个按钮：不起主界面就能换模式 / 换语向 / 改设置
+        self.overlay.modeToggled.connect(self._toggle_mode)
+        self.overlay.langSwapRequested.connect(self._swap_language)
+        self.overlay.settingsRequested.connect(self.open_settings)
+        self.panel.sourceChanged.connect(self._on_mode)
+        self.panel.deviceChanged.connect(self._on_mode)
 
         # 用量每秒刷一次：识别时肉眼能看到数字在走，心里有底
         self._usage_timer = QTimer(self.app)
         self._usage_timer.setInterval(1000)
         self._usage_timer.timeout.connect(self._refresh_usage)
 
+        self._local_mt_target: tuple[str, str, int, int, int, bool] | None = None
+        self._local_mt_generation = 0
+        self._local_mt_needs_preload = False
+        self._local_mt_warm = False
+        self._local_mt_timer = QTimer(self.panel)
+        self._local_mt_timer.setSingleShot(True)
+        self._local_mt_timer.timeout.connect(self._check_local_mt)
+
         self.app.aboutToQuit.connect(self._on_quit)
 
     # ------------------------------------------------------------------ 生命周期
+    @property
+    def engine(self):
+        if self._engine is None:
+            from ..engine import Engine
+
+            self._engine = Engine(self.cfg, self.bridge.emit_event)
+        return self._engine
+
+    @property
+    def _usage(self) -> UsageTracker:
+        return self._engine.usage if self._engine is not None else self._idle_usage
+
     def _refresh_usage(self) -> None:
         try:
-            self.panel.update_usage(self.engine.usage.summary(self.engine.provider_name()))
+            provider = self._engine.provider_name() if self._engine is not None else self.cfg.asr.provider
+            self.panel.update_usage(self._usage.summary(provider))
         except Exception:
             pass
 
@@ -98,53 +145,137 @@ class Application:
                 "本机模型跑在自己电脑上，没有额度概念，也不产生费用。",
             )
             return
-        QuotaDialog(self.cfg, self.engine.usage, self.panel).exec()
+        QuotaDialog(self.cfg, self._usage, self.panel).exec()
         self._refresh_usage()
 
     def run(self) -> int:
         # 字幕条一开始是藏着的：主界面右侧那块已经够看，浮窗只是"切出去"时用
         self.panel.show()
+        self._sync_local_mt_light()
+        QTimer.singleShot(0, self.panel, self.panel.refresh_devices)
         self._usage_timer.start()
         self._refresh_usage()
         return self.app.exec()
 
+    def _sync_local_mt_light(self) -> None:
+        from ..capabilities import has_builtin_translation
+
+        target = None
+        if (self.cfg.mt.provider == "llamacpp" and self.cfg.mode == "interp"
+                and not has_builtin_translation(self.cfg.asr.provider)):
+            local = self.cfg.local_mt
+            params = local.parameters()
+            gguf = str(local.files.get(local.model, ""))
+            target = (gguf, local.model.strip(), params.threads, params.ctx,
+                      params.num_predict, self.cfg.local_inference.parallel)
+        if target == self._local_mt_target:
+            return
+        self._local_mt_target = target
+        self._local_mt_generation += 1
+        self._local_mt_warm = False
+        self._local_mt_timer.stop()
+        if target is None:
+            self.panel.set_local_mt_light("", "")
+            return
+        self.panel.set_local_mt_light("预热中", target[1])
+        self._local_mt_needs_preload = True
+        self._check_local_mt()
+
+    def _check_local_mt(self) -> None:
+        from ..mt.llama import build
+
+        if self._local_mt_target is None:
+            return
+        cfg = deepcopy(self.cfg)
+        generation = self._local_mt_generation
+        preload = self._local_mt_needs_preload
+
+        def check() -> bool:
+            try:
+                translator = build(cfg)
+                try:
+                    if preload:
+                        return translator.warmup()
+                    # 进程被闲置回收 ≠ 不可用：下一次请求会自动拉起（约 1.5 s）。
+                    # 只要这轮已经成功预热过，就不再把它翻成"未就绪"吓人。
+                    return translator.is_loaded() or self._local_mt_warm
+                finally:
+                    translator.close()
+            except Exception:
+                return False
+
+        def done(ready: bool) -> None:
+            # The user can change model or mode while a cold load is running.
+            if generation != self._local_mt_generation:
+                return
+            self._local_mt_warm = self._local_mt_warm or ready
+            self.panel.set_local_mt_light("已就绪" if ready else "未就绪", cfg.local_mt.model)
+            self._local_mt_needs_preload = preload and not ready
+            self._local_mt_timer.start(15000 if self._local_mt_needs_preload else 5000)
+
+        run_background(self.panel, check, done)
+
     def start(self) -> None:
-        if self.engine.running or self._starting:
+        if self._close_state != "idle":
+            # 关窗流程已认领：**绝不能**再开新场。否则旧场 stopped 触发重开，
+            # 应用却凭旧场的排空结果退出，退出时第 2 场还在跑。
+            self._start_pending = self._restart_pending = False
+            return
+        if self._starting or (self._engine is not None and self._engine.running):
+            return
+        if self._engine is not None and self._engine.draining:
+            self._start_pending = True
+            self.panel.set_busy("排空中…")
+            self.overlay.set_busy(True, "排空中…")
             return
         self._starting = True
-        self.panel.btn_start.setEnabled(False)
-        self.panel.btn_start.setText("加载模型…")
-        self.overlay.set_busy(True)
+        self.panel.set_busy("正在启动…")
+        self.overlay.set_busy(True, "正在启动…")
 
         def worker() -> None:
             try:
-                if not self.engine.prepared:
-                    self.engine.prepare()
-                self.engine.start(capture=True)
+                engine = self.engine
+                if not engine.prepared:
+                    engine.prepare()
+                engine.start(capture=True)
                 self.bridge.startOk.emit()
             except Exception as e:
                 self.bridge.startFail.emit(f"{type(e).__name__}: {e}")
-            finally:
-                self._starting = False
 
         threading.Thread(target=worker, name="boot", daemon=True).start()
 
     def _toggle_run(self) -> None:
         """字幕条上的「开始 / 暂停」：和主界面按钮走同一条路径。"""
-        if self.engine.running:
+        if self._engine is not None and self._engine.running:
             self.stop()
         else:
             self.start()
 
+    def _toggle_mode(self) -> None:
+        """字幕条上的「同传 / 识别」：改模式后立即重画（识别模式没有译文）。"""
+        self.panel.toggle_mode()
+        self.overlay.refresh_mode()
+        self.overlay.sync_controls()
+
+    def _swap_language(self) -> None:
+        """字幕条上的「中 → 英」：互换语向，面板下拉跟着变。"""
+        if self.panel.swap_languages():
+            self.overlay.sync_controls()
+
     def stop(self) -> None:
-        if not self.engine.running:
+        if self._stopping or self._engine is None or not self._engine.running:
             return
-        self.panel.btn_start.setEnabled(False)
-        self.panel.btn_start.setText("停止中…")
+        self._stopping = True
+        self.panel.set_busy("停止中…")
         self.overlay.set_busy(True, "停止中…")
-        threading.Thread(target=lambda: (self.engine.stop(), self.bridge.stopped.emit()), daemon=True).start()
+        # stopped 由引擎在排空真正完成后发；这里只负责发起，不提前宣布停止。
+        threading.Thread(target=self.engine.stop, daemon=True).start()
 
     def _on_started(self) -> None:
+        self._starting = False
+        if self._close_state == "draining":
+            self._begin_quit_drain()
+            return
         self._capture_failed = False
         self.panel.btn_start.setEnabled(True)
         self.panel.set_running(True)
@@ -152,19 +283,45 @@ class Application:
         self.overlay.set_busy(False)
         self.panel.clear_stream()
         self.overlay.clear()
+        if self._restart_pending:
+            self.stop()
 
     def _on_failed(self, msg: str) -> None:
+        self._starting = False
+        self._restart_pending = False
+        if self._close_state == "draining":
+            self._finish_quit()
+            return
+        if self._engine is not None:
+            self._engine.invalidate()
         self.panel.btn_start.setEnabled(True)
         self.panel.set_running(False, note="error")
         self.overlay.set_running(False)
         self.overlay.set_busy(False)
-        QMessageBox.warning(self.panel, "启动失败", msg)
+        self.panel.empty.setStyleSheet("color:#a22c38;")
+        self.panel.empty.setText(f"启动失败。检查设置后可重试。\n{msg}")
+        self.panel.empty.show()
+        if self.overlay.isVisible():
+            self._to_panel()
 
     def _on_stopped(self) -> None:
+        self._stopping = False
         self.panel.btn_start.setEnabled(True)
         self.panel.set_running(False)
         self.overlay.set_running(False)
         self.overlay.set_busy(False)
+        if self._close_state != "idle":
+            # 正在关窗：旧场的 stopped 只用来恢复界面，不能再启动第 2 场
+            self._start_pending = self._restart_pending = False
+            return
+        # 排空期间用户点过开始 / 改过配置：现在才允许重开。
+        restart, start = self._restart_pending, self._start_pending
+        self._restart_pending = self._start_pending = False
+        if restart:
+            self.engine.invalidate()
+            self.start()
+        elif start:
+            self.start()
 
     def _restart_if_running(self) -> None:
         """配置变了：运行中就地重启，没运行也必须把已构建的实例丢掉。
@@ -173,23 +330,28 @@ class Application:
         会继续用上一次那个识别器。而 `stop()` 已经把它 `close()` 了（WebSocket 断开、
         `_closed=True` 不再重连），表现就是：刚打开能用，用过一次再切模型就不出字。
         """
-        running = self.engine.running
-        if running:
-            self.panel.set_running(False)
-            self.overlay.set_running(False)
-            try:
-                self.engine.stop()
-            except Exception:
-                pass
-        # 识别器和翻译器在构造时就把语言、AppKey、密钥全读进去了，
-        # 配置一改就必须重建，不管当前是不是在跑。
-        self.engine.invalidate()
-        if running:
-            self.start()
+        if self._close_state != "idle":
+            return
+        self._sync_local_mt_light()
+        if self._starting:
+            self._restart_pending = True
+            return
+        if self._engine is None:
+            return
+        if self._engine.running:
+            self._restart_pending = True
+            self.stop()
+        elif not self._engine.draining:
+            self._engine.invalidate()
 
     # ------------------------------------------------------------------ 设置
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self.cfg, self.panel)
+        from .settings import SettingsDialog
+
+        # 字幕条模式下主窗口是藏起来的：挂在隐藏窗口上的对话框会被
+        # 窗口管理器压到别的程序后面，用户以为"设置按钮没反应"。
+        parent = self.panel if self.panel.isVisible() else self.overlay
+        dlg = SettingsDialog(self.cfg, parent)
         dlg.saved.connect(self._on_settings_saved)
         dlg.exec()
 
@@ -207,12 +369,23 @@ class Application:
 
     def _on_settings_saved(self) -> None:
         self.panel.refresh_engine_hint()
-        # 字幕条的字号/宽度/句数改了要当场生效，否则得等下一句才慢慢看出来
+        # `apply_ui_settings()` 内部会把按钮文案（同传/识别、中→英）一起对齐
         self.overlay.apply_ui_settings()
         self._restart_if_running()
 
     # ------------------------------------------------------------------ 事件
     def _on_event(self, ev: Event) -> None:
+        # 旧场的 draining / stopped 可能迟到：场次号对不上就整条忽略，
+        # 不能让它把新场的按钮/字幕状态覆盖回“排空中/已停止”。
+        if ev.kind == "status" and ev.text in ("draining", "stopped"):
+            run = (ev.meta or {}).get("run")
+            if run is not None and int(run) != self.engine.run_no:
+                return
+        # 旧场设备错误同样要按场过滤：否则新场会被上一场拔设备的报错打断
+        if ev.kind == "error" and (ev.meta or {}).get("scope") == "capture":
+            run = (ev.meta or {}).get("run")
+            if run is not None and int(run) != self.engine.run_no:
+                return
         self.panel.apply_event(ev)
         # 隐藏时也照常更新：切到字幕条的那一刻要能看到刚才说的内容，不能是空的
         self.overlay.apply_event(ev)
@@ -221,7 +394,15 @@ class Application:
         if ev.kind == "status" and ev.text == "started":
             dev = ev.meta.get("device") or ""
             if dev:
-                self.panel.setWindowTitle(f"EchoBridge 同传台 — {dev}")
+                self.panel.setWindowTitle(f"{PANEL_TITLE} — {dev}")
+        if ev.kind == "status" and ev.text == "draining":
+            q = int(ev.meta.get("queued") or 0)
+            fin = int(ev.meta.get("queued_finals") or 0)
+            self.panel.set_busy(f"排空中… 剩余 {q}" if q else "排空中…")
+            self.overlay.set_busy(True, f"排空中… 剩余 {q}" if q else "排空中…")
+            if fin:
+                self.panel.empty.setText(f"仍在排空：{fin} 条定稿待译，请稍候…")
+                self.panel.empty.show()
         if ev.kind == "status" and ev.text == "stopped":
             s = ev.meta.get("summary") or {}
             if s:
@@ -230,6 +411,7 @@ class Application:
                     f"（首字 {s.get('首字_ms_p50', '—')} / 落句 {s.get('落句_ms_p50', '—')} / 翻译 {s.get('翻译_ms_p50', '—')}）"
                 )
                 self.panel.empty.show()
+            self._on_stopped()
 
     def _fatal_capture(self, msg: str) -> None:
         """采集挂了就别假装还在跑——直接停掉并说明原因。"""
@@ -262,6 +444,7 @@ class Application:
         self.panel.activateWindow()
 
     def _on_engine_changed(self) -> None:
+        self.overlay.sync_controls()
         try:
             self.cfg.save()
         except Exception:
@@ -274,12 +457,100 @@ class Application:
             self.cfg.save()
         except Exception:
             pass
+        # 字幕条上的模式/语向按钮要跟着面板走（两边都能改）
+        self.overlay.sync_controls()
         # 语言/方向是识别器建连时定死的，不重启等于界面变了、实际还在听旧语言
         self._restart_if_running()
 
+    # ------------------------------------------------------------------ 关窗
+    def _on_close(self, event) -> None:
+        """点 X：运行中/排空中先不关，等本场收尾；空闲时直接放行。
+
+        三种状态必须分开，否则会互相打架：
+        - `draining`：**重复点关闭也只能 ignore**。放过一次就会立刻关窗，
+          后台排空线程还在跑，等于没等。
+        - `authorized`：用户已确认强退（或排空完成），这次必须 accept，
+          否则 `panel.close()` 会再次触发排空，形成死循环。
+        """
+        if self._close_state == "authorized":
+            event.accept()
+            return
+        if self._close_state == "draining":
+            event.ignore()
+            return
+        active = self._engine is not None and (self._engine.running or self._engine.draining)
+        if not self._starting and not active:
+            event.accept()
+            return
+        event.ignore()
+        self._close_state = "draining"
+        if not self._starting:
+            self._begin_quit_drain()
+
+    def _begin_quit_drain(self) -> None:
+        self.panel.set_busy("排空中…")
+        self.overlay.set_busy(True, "排空中…")
+        threading.Thread(
+            target=self._drain_then_quit, name="quit-drain", daemon=True
+        ).start()
+
+    def _drain_then_quit(self) -> None:
+        res = stop_and_wait(self.engine, self._quit_budget_s)
+        self._quit_result = res
+        if res["drain_ok"]:
+            self.bridge.quitReady.emit()
+        else:
+            print(f"[quit] {timeout_note(res)}", flush=True)
+            self.bridge.drainTimeout.emit(int(res.get("queued_finals") or 0))
+
+    def _finish_quit(self) -> None:
+        """授权退出：先放行关窗，再退事件循环。"""
+        self._close_state = "authorized"
+        self.panel.close()      # closeEvent 看到 authorized 会 accept
+        self.app.quit()
+
+    def _on_quit_ready(self) -> None:
+        self._finish_quit()
+
+    def _on_drain_timeout(self, finals: int) -> None:
+        head = f"仍在排空：{finals} 条定稿待译。" if finals else "仍在排空：收尾尚未完成。"
+        ans = QMessageBox.question(
+            self.panel,
+            "仍在排空",
+            head + "\n现在退出会丢掉最后一段译文，仍要退出吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            print(f"[quit] force quit: queued_finals={finals}", flush=True)
+            self._finish_quit()
+        else:
+            # 继续等：回到 idle，并清掉这次（已超时的）结案结果。
+            # 留着它，等用户重开第 2 场后再退出，aboutToQuit 会拿第 1 场的
+            # 结果当第 2 场的结案，第 2 场带着未排空的队列直接退出。
+            self._close_state = "idle"
+            self._quit_result = None
+
     def _on_quit(self) -> None:
+        # 兜底：不是通过窗口 closeEvent 退出的（脚本/信号）。
+        # 已经等过就复用结果，不重复发起停止；没等过才补一次有界等待。
         try:
-            self.engine.stop()
+            engine = self._engine
+            current = engine.run_no if engine is not None else None
+            res = self._quit_result
+            # 只复用「**同一场** + 已授权退出」的结案结果。关窗超时后用户选
+            # “继续等待”、又开了第 2 场时，缓存里是第 1 场的结果——复用会让
+            # 第 2 场带着未排空的翻译队列退出，ASR 也不会被关。
+            reusable = (
+                res is not None
+                and self._close_state == "authorized"
+                and res.get("run") == current
+            )
+            if not reusable and engine is not None and (engine.running or engine.draining):
+                res = stop_and_wait(engine, self._quit_budget_s)
+                self._quit_result = res
+            if res is not None and res.get("run") == current and not res["drain_ok"]:
+                print(f"[quit] {timeout_note(res)}", flush=True)
         except Exception:
             pass
         try:

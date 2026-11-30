@@ -3,8 +3,7 @@
 和 `test_dedupe_shadow.py` 的分工：
 - 那边测纯函数 `dedupe.plan()` 的判据；
 - 这边测"开关接进 `_diff_text` 之后，真正发出去的字幕行是什么样"——
-  用 `_publish_final_phrases` 走完整的落句/装行/发事件链路，
-  同一串文本分别跑 开/关 两遍，比较 `final` 事件的条数与文本。
+  文本用例验证缺少回包证据时保留原文，协议用例注入阿里回包走实际发布链路。
 
 红线两条：
 1. **开关关着时，输出必须与今天逐字相同**（否则就不是"受控"了）。
@@ -13,10 +12,16 @@
 
 from __future__ import annotations
 
+import time
 import types
 
+import pytest
+
+from echobridge import dedupe
+from echobridge.asr.aliyun_nls import AliyunNlsAsr
 from echobridge.config import AppConfig
-from echobridge.engine import Engine
+from echobridge.engine import Engine, _Segment
+from echobridge.usage import UsageTracker
 
 P1 = "啊，我们都知道就是说A股它有每年都有很多交易的机会。"
 P2 = "啊，所以呢我们说呃这个呃A股3800左右呢，我们会呃看到一个比较好的监察机会。"
@@ -33,6 +38,9 @@ def _engine(strip: bool | None, provider: str = "aliyun") -> tuple[Engine, list]
     cfg.mode = "interp"
     seen: list = []
     eng = Engine(cfg, seen.append)
+    if provider == "aliyun":
+        cfg.aliyun.app_key = cfg.aliyun.token = "offline-test"
+        eng._asr = AliyunNlsAsr(cfg.asr, cfg.aliyun)
     eng._rows = eng._new_rows()
     if strip is not None:          # None = 保留构造时的判定（用来验"仅阿里"）
         eng._dedupe_strip = strip
@@ -42,7 +50,7 @@ def _engine(strip: bool | None, provider: str = "aliyun") -> tuple[Engine, list]
 def _say(eng: Engine, texts: list[str]) -> None:
     """按真实节奏逐步落句：每一步换一个新段号（VAD 就是这么给的）。"""
     for i, text in enumerate(texts, start=1):
-        seg = types.SimpleNamespace(id=i, t_onset=0.0, t_last_audio=0.0, text="")
+        seg = _Segment(i, 0.0, 0.0)
         eng._publish_final_phrases(seg, text, float(i), float(i), False)
 
 
@@ -68,13 +76,13 @@ def test_switch_off_reproduces_todays_duplicate():
     assert texts.count(P1) == 2
 
 
-def test_switch_on_drops_only_the_duplicate():
-    """打开 = 第二步只发新尾巴（3+1+1 = 5 条），一句新内容都不少。"""
+def test_switch_on_keeps_unproven_text_even_if_it_looks_repeated():
+    """只有文本、没有回包证据，不能把相似前缀当成同一段音频。"""
     eng, seen = _engine(True)
     _say(eng, [P1 + P2 + P3, REVISED + T1, T2])
     texts = _finals(seen)
-    assert len(texts) == 5, texts
-    assert texts.count(P1) == 1
+    assert len(texts) == 8, texts
+    assert texts.count(P1) == 2
     assert T1 in texts and T2 in texts
     for p in (P1, P2, P3):
         assert any(p.startswith(x) or x.startswith(p) for x in texts), p
@@ -123,13 +131,196 @@ def test_repeat_within_new_content_is_kept():
     assert T2 in texts and second in texts, texts
 
 
-def test_end_ambiguity_falls_back_and_keeps_new_content():
-    """结尾同分歧义 → 候选被拒 → 退回原路径，新内容整段保留（含否定词与数字）。"""
+def test_unproven_prefix_keeps_new_content():
+    """新内容整段保留（含否定词与数字）。"""
     anchor = "甲乙丙丁戊己庚辛"
     for new_text in ("不保证收益。", "9000万。", "不超过3800点。"):
         eng, seen = _engine(True)
         _say(eng, [anchor, anchor[:-1] + new_text])
         texts = _finals(seen)
-        # 退回旧路径：整段（含已交付前缀）重新发出，新内容一个字不少
+        # 整段保留，新内容一个字不少
         assert texts[-1].endswith(new_text), (new_text, texts)
         assert new_text in texts[-1]
+
+
+def _protocol_engine(monkeypatch, tmp_path, strip):
+    cfg = AppConfig()
+    cfg.asr.provider = "aliyun"
+    cfg.mt.source_lang = cfg.azure.language = "zh"
+    cfg.mt.provider = "passthrough"
+    cfg.mode = "interp"
+    cfg.aliyun.app_key = cfg.aliyun.token = "offline-test"
+    asr = AliyunNlsAsr(cfg.asr, cfg.aliyun)
+    asr._ws = object()
+    monkeypatch.setattr(asr, "warmup", lambda: None)
+    monkeypatch.setattr("echobridge.engine.build_asr", lambda *args, **kwargs: asr)
+    monkeypatch.setattr("echobridge.engine.build_translator", lambda cfg: types.SimpleNamespace(
+        name="test-mt", translate=lambda text, context: "T:" + text,
+    ))
+    monkeypatch.setattr(dedupe, "STRIP", strip)
+    seen = []
+    eng = Engine(cfg, seen.append)
+    eng._usage = UsageTracker(path=tmp_path / "usage.json")
+    eng.prepare()
+    return eng, asr, seen
+
+
+def _sentence(asr, text, index, begin, end):
+    asr._handle({
+        "header": {"name": "SentenceEnd", "task_id": asr._task_id},
+        "payload": {"result": text, "index": index, "begin_time": begin, "time": end},
+    })
+
+
+def _open_segment(eng, asr, begin):
+    seg = _Segment(eng._new_seg_id(), time.perf_counter(), time.perf_counter())
+    asr._sent_ms = float(begin)
+    asr.set_segment(seg.id)
+    eng._seg = seg
+    return seg
+
+
+_BUDGET = "本次会议已经确定本季度的设备采购预算上限为五百万元。"
+_ORDER = "请各部门按今天确认的采购计划执行。"
+
+
+@pytest.mark.parametrize("strip", [False, True])
+def test_new_aliyun_audio_with_revised_number_is_delivered(monkeypatch, tmp_path, strip):
+    eng, asr, seen = _protocol_engine(monkeypatch, tmp_path, strip)
+    first = _open_segment(eng, asr, 0)
+    _sentence(asr, _BUDGET + _ORDER, 1, 0, 2000)
+    eng._finalize_async(first, first.t_last_audio, keep_vad=True)
+    next_seg = _open_segment(eng, asr, 3000)
+    new_budget = _BUDGET.replace("五百", "九百")
+    _sentence(asr, new_budget + _ORDER, 2, 3000, 5000)
+    assert asr._owner_of(3000) == next_seg.id
+    eng._finalize_async(next_seg, next_seg.t_last_audio, keep_vad=True)
+
+    assert _finals(seen).count(new_budget) == 1
+    assert _finals(seen).count(_ORDER) == 2
+    assert any(it[1] == new_budget for it in eng._mt_inbox)
+
+
+@pytest.mark.parametrize("strip", [False, True])
+def test_fallback_does_not_use_aliyun_dedupe(monkeypatch, tmp_path, strip):
+    eng, asr, seen = _protocol_engine(monkeypatch, tmp_path, strip)
+    shadow = []
+    eng._dedupe_shadow = types.SimpleNamespace(observe=lambda phrases, text, out: shadow.append(text))
+    first = _open_segment(eng, asr, 0)
+    _sentence(asr, _BUDGET + _ORDER, 1, 0, 2000)
+    eng._finalize_async(first, first.t_last_audio, keep_vad=True)
+    local_asr = types.SimpleNamespace(name="rumble2_flash")
+    monkeypatch.setattr("echobridge.engine.build_asr", lambda *args, **kwargs: local_asr)
+    eng.running = True
+    eng._fallback_asr()
+    assert eng.provider_name() == "rumble2_flash"
+    assert eng._delivered == "" and eng._delivered_phrases == []
+    late = "尚未确定其他预算。"
+    _sentence(asr, late, 2, 2100, 2700)
+    assert eng._delivered == "" and eng._delivered_phrases == []
+    seg = _Segment(eng._new_seg_id(), 3.0, 5.0)
+    new_budget = _BUDGET.replace("五百", "九百")
+    eng._publish_final(seg, new_budget + _ORDER, 5.0, 5.0)
+
+    assert _finals(seen).count(new_budget) == 1
+    assert _finals(seen).count(late) == 1
+    assert shadow == [_BUDGET + _ORDER]
+
+
+def test_proven_cumulative_prefix_does_not_republish_interleaved_text(monkeypatch, tmp_path):
+    eng, asr, seen = _protocol_engine(monkeypatch, tmp_path, True)
+    first = _open_segment(eng, asr, 0)
+    _sentence(asr, _BUDGET + P1, 1, 0, 1200)
+    eng._finalize_async(first, first.t_last_audio, keep_vad=True)
+    other = _open_segment(eng, asr, 3000)
+    _sentence(asr, _ORDER, 3, 3000, 4500)
+    eng._finalize_async(other, other.t_last_audio, keep_vad=True)
+    late = "仍需确认的付款比例是百分之四十。"
+    _sentence(asr, late, 2, 1400, 2600)
+
+    assert _finals(seen) == [_BUDGET, P1, _ORDER, late]
+    assert len({e.seg_id for e in seen if e.kind == "final"}) == 4
+    assert [it[1] for it in eng._mt_inbox] == [_BUDGET, P1, _ORDER, late]
+    late_row = seen[-1].seg_id
+    eng._sweep_awaiting(time.perf_counter() + 2.0)
+    assert [e.text for e in seen if e.kind == "sealed" and e.seg_id == late_row] == [late]
+
+
+def test_proven_late_repeat_keeps_new_audio_and_does_not_touch_open_row(monkeypatch, tmp_path):
+    eng, asr, seen = _protocol_engine(monkeypatch, tmp_path, True)
+    first = _open_segment(eng, asr, 0)
+    _sentence(asr, _BUDGET, 1, 0, 1200)
+    eng._finalize_async(first, first.t_last_audio, keep_vad=True)
+    other = _open_segment(eng, asr, 3000)
+    row, partial = eng._rows.preview(other.id, "接下来还要讨论")
+
+    # 同一 VAD 段里两个不重叠的云端句子恰好同文。迟到的第 2 句必须单独交付。
+    _sentence(asr, _BUDGET, 2, 1400, 2700)
+    assert _finals(seen) == [_BUDGET, _BUDGET]
+    assert len({e.seg_id for e in seen if e.kind == "final"}) == 2
+    assert eng._rows.current.id == row
+    assert eng._rows.current.full == partial
+    assert [it[1] for it in eng._mt_inbox] == [_BUDGET, _BUDGET]
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_unproven_late_prefix_is_kept(monkeypatch, tmp_path, reconnect):
+    eng, asr, seen = _protocol_engine(monkeypatch, tmp_path, True)
+    first = _open_segment(eng, asr, 0)
+    _sentence(asr, _BUDGET + P1, 1, 0, 1200)
+    eng._finalize_async(first, first.t_last_audio, keep_vad=True)
+    other = _open_segment(eng, asr, 3000)
+    _sentence(asr, _ORDER, 3, 3000, 4500)
+    eng._finalize_async(other, other.t_last_audio, keep_vad=True)
+    late = "仍需确认的付款比例是百分之四十。"
+    if reconnect:
+        asr._ws = object()
+    _sentence(asr, late, 2, 1400, 2600 if reconnect else None)
+
+    assert _finals(seen).count(P1) == 2
+    assert _finals(seen)[-1] == late
+
+
+@pytest.mark.parametrize("strip", [False, True])
+@pytest.mark.parametrize("tail_chars", [16, 740])
+def test_aliyun_tail_and_translation_drain_before_stopped(monkeypatch, tmp_path, strip, tail_chars):
+    eng, asr, seen = _protocol_engine(monkeypatch, tmp_path, strip)
+    monkeypatch.setattr(eng, "_tail_grace", lambda seg: None)
+    eng.start(capture=False)
+    old = _open_segment(eng, asr, 0)
+    _sentence(asr, "甲" * 360 + "。", 1, 0, 2000)
+    eng._finalize_async(old, old.t_last_audio, keep_vad=True)
+    _open_segment(eng, asr, 3000)
+    tail = "乙" * tail_chars + "。"
+    _sentence(asr, tail, 2, 3000, 5000)
+    eng.stop()
+    assert eng.wait_drained(time.monotonic() + 20.0)
+
+    _assert_tail_drained(eng, seen, tail)
+
+
+def test_aliyun_proven_tail_received_during_close_is_drained(monkeypatch, tmp_path):
+    eng, asr, seen = _protocol_engine(monkeypatch, tmp_path, True)
+    eng.start(capture=False)
+    first = _open_segment(eng, asr, 0)
+    _sentence(asr, _BUDGET, 1, 0, 1200)
+    eng._finalize_async(first, first.t_last_audio, keep_vad=True)
+    tail = "尾段的交付日期还需要确认。"
+    monkeypatch.setattr(asr, "close", lambda: _sentence(asr, tail, 2, 1400, 2600))
+    eng.stop()
+    assert eng.wait_drained(time.monotonic() + 5.0)
+
+    assert _finals(seen) == [_BUDGET, tail]
+    _assert_tail_drained(eng, seen, tail)
+    assert [e.text for e in seen if e.kind == "sealed" and e.text == tail] == [tail]
+    assert seen[-1].text == "stopped"
+
+
+def _assert_tail_drained(eng, seen, tail):
+    stopped = next(i for i, e in enumerate(seen) if e.kind == "status" and e.text == "stopped")
+    final = next(i for i, e in enumerate(seen) if e.kind == "final" and e.text == tail)
+    translated = next(i for i, e in enumerate(seen) if e.kind == "translation" and e.text == "T:" + tail)
+    assert final < translated < stopped
+    assert seen[translated].meta["rev"] == seen[final].meta["rev"]
+    assert eng.pending["queued_finals"] == 0
+    assert not any(e.kind == "status" and e.meta.get("timeout") for e in seen)

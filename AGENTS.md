@@ -3,7 +3,7 @@
 > 给接手这份代码的 agent。**读完这一份就能开工**，不必通读 `docs/` 里 20 份改动记录。
 > 历史决策、失败方案、每日变动见 [`docs/DEVLOG.md`](docs/DEVLOG.md)（按需查，不要一次读完）。
 >
-> 基线：2026-11-02 · git `7bdd4ec` · 295 passed · 代码 23k 行
+> 基线：2026-11-05 · git `4ba0ee9`（阶段 4 未提交）· 609 passed / 2 xfailed · src 18.5k + tests 9.3k 行
 
 ---
 
@@ -19,9 +19,11 @@ Windows 桌面实时同传。采系统声音（WASAPI 环回）或麦克风 → 
 
 ## 2. 跑起来 / 验证
 
+日常修改直接在 `echobridge` 项目文件中完成并验证。仅在用户明确要求生成便携版或安装包时执行打包。程序版本号维护在 `src/echobridge/__init__.py` 的 `__version__` 中。
+
 ```bash
 # 全部命令都在 echobridge/ 下执行。venv 未安装为包，必须带 PYTHONPATH=src
-PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q        # 单元测试，295 passed / ~19s
+PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q        # 单元测试，609 passed / 2 xfailed / ~28s
 PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面回归，约 40s
 ```
 
@@ -34,7 +36,7 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 | `tools/run_provider.py <provider> "<wav>" [--no-mt] [--lang=zh] [--mt=baidu]` | 同上，更细的参数控制 |
 | `PYTHONPATH=src .venv/Scripts/python.exe tools/compare_views.py` | 各引擎字幕形态对比 |
 
-**测中英方向必须显式给 `--lang=zh`**：断句阈值（中文 500 / 英文 1050）和面板 interp 都由它推。
+**测中英方向必须显式给 `--lang=zh`**：断句阈值（中文 650、百度 500；英文 1050）和面板 interp 都由它推。
 **回归脚本必须跑在临时配置上**：它会点界面下拉，旧版把 `config.json` 写成测试末态（`mode=asr`、`ko→ko`）。
 
 测试音频在 `test video/`（不进 git）：`eng-ch test.wav`（英中）、`zh-jiebian test.wav`（中文辩论 556s）。
@@ -69,12 +71,13 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 | 文件 | 管什么 | 改动频率 |
 |---|---|---|
 | `capabilities.py` | **唯一事实源**：引擎能听哪些语言、是否自带译文、每家字幕策略 `SubtitlePolicy` | 加引擎时才动 |
-| `engine.py` (1487) | 管线编排：断句、落句、装行、翻译调度、收尾 | 最常改，也最容易改坏 |
-| `subtitle.py` (796) | **句界唯一事实源**：`SENT_END`、`punct_end_index`、`strip_head`、`extends`、`sentence_state`、`RowAssembler` | 改文本判据只改这里 |
+| `engine.py` (1905) | 管线编排：断句、落句、装行、翻译调度、收尾 | 最常改，也最容易改坏 |
+| `subtitle.py` (840) | **句界唯一事实源**：`SENT_END`、`punct_end_index`、`strip_head`、`extends`、`sentence_state`、`RowAssembler` | 改文本判据只改这里 |
 | `asr/*.py` | 9 个识别适配器，每个只负责协议与"本段全文" | 按引擎隔离 |
 | `asr/link.py` | 建连治理：`warmup()` 后台建连、`PendingAudio` 有界缓存、`owner_of()` 按音频偏移归属 | 很少动 |
 | `asr/punct_rule.py` | `RulePunctuatedAsr`：给无标点引擎补句号/大写（partial **绝不补**） | 很少动 |
-| `mt/*.py` | 翻译：`llm`（OpenAI 兼容）/ `baidu` / `tencent`（混元）/ `passthrough` | 少动 |
+| `mt/*.py` | 翻译：`llama`（本地 HY-MT3，默认）/ `llm`（OpenAI 兼容）/ `baidu` / `tencent`（混元）/ `passthrough` | 少动 |
+| `llama_runtime.py` | 本地 `llama-server` 进程池：按 `ServerSpec` 复用、单槽位（`--parallel 1`）、闲置回收 | 少动 |
 | `audio/` | 采集、设备、VAD、`Frame` | 少动 |
 | `ui/textflow.py` | 字幕分块：一句一块、`align_blocks` 译文对齐 | 中 |
 | `ui/panel.py` / `overlay.py` | 主面板 / 悬浮条；`_queue_reflow` 攒批重排 | 中 |
@@ -93,7 +96,8 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
    判据顺序固定：同段 → 续写 → 硬收口必换行 → 小写并回 → 未收口追加 → 新行。
 5. **落句**：`_finalize_async`（云端）/ `_finalize_sync`；真 final 迟到时 `bind_final_sink()` 改写。
 6. **交翻译**：`_enqueue_mt` 进 `_mtq`；定稿必进队（先挤草稿，再丢最旧），草稿覆盖式（同段只留最新）。
-7. **上屏**：`ui/textflow.BLOCK_SENTENCES=1` → 一句一块；译文按句严格对齐，对不齐就按顺序分配。
+7. **上屏**：`subtitle.caption_unit_sentences(cfg)` → **英文本两句一块、中文一句一块**；
+   译文按句数分配（2 句块 ↔ 2 句译文），凑不齐才按顺序/比例分配。
 
 ---
 
@@ -146,8 +150,15 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 
 ### D. 界面
 
-21. **界面每块一句**（`BLOCK_SENTENCES=1`，主面板与字幕条共用）。
+21. **一块几句只看 `caption_unit_sentences(cfg)`**（`subtitle.py` 唯一事实源）：
+    **英文 2 句、中文 1 句**。`textflow.BLOCK_SENTENCES`（=1）只是乘数，
+    主面板、字幕条、`live_caption_units`、本地 MT 的 `local_caption_groups` 全部派生。
     `_sentences()` 也吃 `open_tail` 过滤假句末，**但中文 `…的。` 必须切**（只有句末是英文句点才查 `open_tail`）。
+    **正在说的那句并进当前组**：它收口时组不变（屏幕上不跳），下下句才另起一块。
+    **译文只落在它覆盖到的块上**（`align_blocks(covered=...)`）：行还在长时多出来的块留空；
+    草稿比原文短就按块内句数往前发，**只有终稿**（模型合句）才按比例摊开。
+    原文被识别器改了个把字（"Kapetsky"→"Kepetsky"）时，悬浮条仍按当前正文重新分块摊开
+    （`cover_ok=False` 时跳过逐块前缀核对）——整行 `…` 是 bug，不是保护。
 22. **`_split_sentence_blocks` 里完整句是原子单位**，多高都不拆。只有无标点长串按行拆，
     另有「超过 cap*4 行按行拆」（Azure/百度会把 510 字符报成一句）。
 23. **`fit_height` 必须用 `heightForWidth` 钉死**（`SegmentItem` 与 `SubtitleRow` 都要）。`sizeHint()` 会低估，末行被裁。
@@ -155,6 +166,15 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
     不能用 `setValue(maximum())`——刚加完控件布局还没算，`maximum()` 是旧值，设过去等于没设，
     下一次判断会认为「用户不在底部」，从此再也不跟随。
 25. **partial 走 50ms 攒批重排**，final / 译文 / sealed 即时。
+26. **字幕条字号优先**。窗口几何给出段数上限（`overlay.auto_rows`，1–6 段），
+    实际按设定字号量高，从最新段向前排。单段超高时显示最新行，保留完整字幕供重排。
+    段数变了要同步 `ROWS_KEEP`（至少留 6 段），否则拉高窗口变不出旧句子。
+27. **字幕条右上角五个按钮自己摆位**（`_place_btns`，不走布局管理器），
+    窄窗口按 `_btn_level` 收起其他按钮文字，保留语向；`_top_floor()` 取整排按钮下沿，
+    否则加按钮就会把第一行字压到按钮底下。控制类按钮（模式/语向/设置）都要
+    走面板的 `toggle_mode()` / `swap_languages()`，两边状态必须一致。
+28. **`AppConfig.save()` 有护栏**：覆盖前留 `config.json.bak`；旧档有凭证而新档一个都不剩时
+    拒绝写入。写配置别绕开它（`Overlay` 用 `_save_cfg()` 包了异常）。
 
 ---
 
@@ -169,15 +189,47 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 | `aliyun` 阿里 | 云端 `SentenceEnd` | 有 | 给的是**本段累积全文**，行会一路长到底；`max_sentence_silence=0` 表示跟随语种（写死 2000 会让英文覆盖率掉到 93%） |
 | `baidu` 百度 | **本地 VAD**（云端连续讲话时一条 FIN 都不回） | 无 | 全小写无标点，6s 硬切就是句界；中文必须 500ms（280 会切在词中）；交付水位按**文本** `strip_head` 剥，按字符下标会切在词中 |
 | `azure_translate` / `azure_speech` | **本地 VAD** + final 补标点 | 无 | SDK 的 `recognizing`/`recognized` 都不带标点；`RequestPunctuationBoundary` **实测无效**；服务端断句极慢（32s 首条 final 在 20.1s）；`azure_translate` 的 `recognized.translations` 常为空，要按 key 找 |
-| `google` | 本地 VAD（`punct_end=False`） | 假标点 | `is_final` 是**音频片段级**，32s 给 63 条、每条补句号；`endpointing=STANDARD` 会让首条结果迟到 34.67s，**不能改**；一个 response 带两条 result，取最长那条 |
+| `google` | 本地停顿与有界长句窗口 | 云端标点会修订 | 每段独立流式识别，同包连续结果依序拼接，迟到定稿回原段。普通话 Short 出现缺口时可触发同模型慢速复核，额外音频计入用量。Google + 混元中英互译按可见句块发草稿。 |
 | `qwen_translate` | **服务端**（`server_vad` 500ms） | 服务端 | 源语言自动检测，左栏只影响 VAD 节奏；`session.update` **必须显式传 voice**（默认 Chelsie 不支持）；整句下发要 `reveal_cps=40` 缓释；段号对不上要 `_effective_seg` 回退 |
-| `sherpa_online` | 本地 | 无 | 中文会叠字，只适合当草稿引擎 |
 | `azure_mai` / `ensemble` / `null` | — | — | `ui=False`，只在 config/命令行可切 |
 
-翻译层：`passthrough`（不翻）/ `llm`（OpenAI 兼容）/ `baidu` / `tencent_mt`（默认 `hy-mt3-pro`，端点只有 `tokenhub.tencentmaas.com/v1`）。
+翻译层：`llamacpp`（本地 HY-MT3，**出厂默认**）/ `passthrough`（不翻）/ `llm`（OpenAI 兼容）/ `baidu` /
+`tencent_mt`（默认 `hy-mt3-pro`，端点只有 `tokenhub.tencentmaas.com/v1`）。
+本地这条的 `context_turns` 在 `local_mt` 分节（默认 0），和云端 `mt.context_turns`（2）不是一回事。
 
 **自带译文的引擎（`translation="builtin"`）绕过翻译层**，面板的翻译下拉置灰。
 `qwen_translate` / `azure_translate` 属此类。
+
+### 阶段 5 实测（2026-11-05，按轮次见 `docs/quality/STAGE5_SCORECARD.md`）
+
+样本：中文 `zh-fin-120s.wav` 真实会议；英文 `stage5_tts/en.wav` 12 句固定 TTS
+（真实 `en-fin-110s` 只有 1–5 行，行级指标不够）。VAD 基准 650/1050ms。
+
+| provider | 中文 CER | 英文 WER | zh→en L1 / L4 / R1 / 行每分 | en→zh L1 / L4 / R1 / 行每分 | 一句话 |
+|---|---:|---:|---|---|---|
+| `volc` | **1.87%** | **12.37%** | 621 / 2655 / 9.2% / 8.0 | 610 / 2330 / 8.9% / 10.7 | 两个方向 L1/L4 中位数在门槛内；P95/冷启动待验证 |
+| `aliyun` | 13.13% | 14.52% | 600 / 3766 / 24.0% / 13.0 | 461 / 1715 / 13.9% / 13.1 | 中文弱；en 连续讲话并成一行；作业量 1.6× |
+| `baidu` | 9.06% | 18.28% | 560 / 2410 / 32.8% / 10.5 | 321 / 2647 / 27.3% / 7.8 | 终译最快，改写最多 |
+| `google` | 8.75% | 38.17%（`long`）/ 30.11%（`chirp_3`） | 90 / 3400 / 16.2% / 9.0 | 320 / 1912 / 38.8% / 6.6 | 首字最快；MT 一抖 L4 P95 到 34s |
+| `azure_translate` | 21.25% | 30.11% | 1841 / 1956 / 5.9% / **29.5** | 823 / 1042 / 12.3% / 16.1 | 译文最稳最快，但切得太碎 |
+| `qwen_translate` | 15.00% | 54.84% | 985(n=1) / 1025 / 1.8% / 1.0 | 3680 / 3700 / 2.9% / 6.6 | 行数/首字不过关，仅诊断 |
+
+**翻译层**（`p4-eval-v1.0` 120 句，60/方向）：
+
+| provider | en→zh P50/P95 | zh→en P50/P95 | 强制术语 | 数值保留 | 坑 |
+|---|---|---|---|---|---|
+| `baidu` | 536 / 3130ms | 493 / 1719ms | 68.1% / 69.4% | 94.0% / 100% | 偶发 SSL/ReadTimeout（本轮 1/60） |
+| `tencent_mt` | 970 / 1124ms | 957 / 1107ms | **85.1%** / 71.4% | **98.0%** / 85.1% | **RPM 60**；本轮 zh→en 5/60 次 429 |
+
+**`volc` + `baidu` 不是已批准的默认**：主矩阵单轮中文 L4 P95 **13.28s（n=11）**、
+英文 **4.97s（n=18）**，都没到 n≥20；固定计划复测（2 轮/方向，逐行 n=20/39）
+把 L4 P95 补到 **4.25/5.14s（过）**，但 L1 **980.1/880.6ms**、
+实发字符成本 **11.04/12.02 元/h**，L1/成本两项不过，**D5-01 复测后不批准**。
+**英→中同一 TTS 上阿里+百度的 L1/L4 中位数是 461/1715ms，比火山+百度的 610/2330ms 更低**；
+火山+百度的优势在行节奏/改写率，不是所有指标第一。`tencent_mt` 只作 en→zh 高精登记项：
+术语/数值更好，但 **RPM 60** 未限流，且 `interval_s=1.0` 只约束草稿、定稿仍发，不能保证合规。
+`azure_translate` 只适合「单连接、译文优先」，18 元/小时且中文切得碎；
+`google` 的 `long` 比 `chirp_3` 快但专名更差。
 
 ---
 
@@ -227,11 +279,18 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 | 百度词中切 | 没有标点模型，只能靠 6s 硬切。出路是随包带 `online-punct-en`（~80MB onnx），接口已留 |
 | 阿里/Qwen 一行到底 | `SentenceEnd` 给累积全文，`extends` 一路续写 |
 | 阿里/Qwen `PendingAudio` 仍 1s | 和火山同样的问题，未调 |
-| 自带领文引擎的「重译开关」 | 未实现 |
+| 自带译文引擎的「重译开关」 | 未实现 |
+| 火山冷启动偶发丢首句 | 阶段 5 **ASR-only** 英文 TTS 首轮：前 10s 无 partial/final，首条 final 在 13.6s；复测 WER 12.37%。端到端故障轮另有丢 895 帧记录。未定位是建连、`PendingAudio` 还是服务端首包，**不当成稳定结论** |
+| 腾讯 MT RPM 60 | 阶段 5 观测：zh→en 5/60 次 429。是否需要限流、如何同时约束草稿与定稿，留待 P4-07 + V1；不能靠 `interval_s` 或减少草稿保证合规 |
+| MT 队列满（P4-07-A） | 定稿被挤掉/未入队会发 `error(scope=mt, reason=queue_full_*, row, rev)`；草稿丢弃不记。满队仍会丢定稿（B/C 未做） |
+| 停机排空（P4-07-A） | start/stop 用 `_state_lock` 认领，停止固定本场 `_StopCtx`（run/asr/mt/cap/线程）；超时只发 `status=draining`（带 run），`asr.close()`/排空完成前 `draining=True`、`start()` 拒绝重开；ASR 回调入口先判 run+`_accept_finals`；采集帧 `_frame_lock` 内验场+入队，收尾先关闸再排帧后 flush；降级安装用 `_state_lock` 复核场次、实例只关一次；宿主统一走 `echobridge.drain.stop_and_wait`（stop 后台执行 + 绝对 deadline，`stop(run=…)` 绑场次）；`wait_drained` 按本场 `_stop_completed_at <= deadline` 判；GUI 关窗三态 idle/draining/authorized；C 已验收通过（PASS） |
+| 百度翻译 SSL 抖动 | 阶段 5 多次 `UNEXPECTED_EOF_WHILE_READING` / `ReadTimeout`；同一网络下腾讯端点未出现同类错误。不是代码 bug，但会影响 L4 尾长 |
+| 翻译字符账跨进程丢失 | `UsageTracker.load()` 只读 `days/total/quota`，不读 `chars`；新进程保存时会把上一次的字符数覆盖。只影响成本展示，不影响翻译 |
 | 双路混音 / TTS / AEC | **明确不做**。无播报 → 无回声源，AEC 是无对象优化 |
 | 适配器 `take_sentences()` 重构 | 未开始。当前走引擎层 `RowAssembler` |
 | 热词表 / 全局快捷键 | 未做 |
 | 粤语、日韩断句 | 只有逻辑归组（归中文组），未实测 |
+| iTour 同条件对标 | 本机有 `D:\iTourTranslator\iTourTranslator.exe`，但本轮没做同源录屏；**不写对方数字**，方案见阶段 1 §7 |
 
 ---
 
@@ -240,6 +299,8 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 | 要什么 | 去哪 |
 |---|---|
 | **每日改动、失败方案、阈值来历** | `docs/DEVLOG.md` ← 排查历史问题时先看这个 |
+| **阶段 5 引擎横向对比、推荐组合、成本** | `docs/quality/STAGE5_SCORECARD.md` |
+| **阶段 5 推荐决策表与回滚** | `docs/quality/STAGE5_DECISION_TABLE.md` |
 | 一条字幕的完整链路规格、五个延迟指标 | `docs/同传链路.md` |
 | 引擎凭证怎么申请 | `docs/凭证清单.md` |
 | 原版 iTour 怎么分级、为什么选这些引擎 | `docs/原版分级分类.md` |

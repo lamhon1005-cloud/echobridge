@@ -9,11 +9,16 @@ from typing import Any, Literal
 Kind = Literal[
     "partial", "final", "draft_translation", "translation",
     "sealed", "status", "error", "metric",
+    #: 撤掉一整行：真定稿证明这一行只是本段的错误预览（上一行收口后另起的空行），
+    #: 两个界面都要把该行的块移除并把行号标成已退休，迟到事件不再上屏。
+    "retract",
 ]
 
 
 @dataclass(slots=True)
 class Event:
+    """译文可携带送译正文 cover_text。stream_preview / stream_end 标识悬浮条预览。"""
+
     kind: Kind
     seg_id: int = 0
     text: str = ""

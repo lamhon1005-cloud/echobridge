@@ -11,6 +11,7 @@ import time
 
 from echobridge.audio.util import load_wav
 from echobridge.config import AppConfig
+from echobridge.drain import stop_and_wait
 from echobridge.engine import Engine
 
 
@@ -40,7 +41,7 @@ def main() -> int:
         time.sleep(0.02)
     drained = time.perf_counter() - t0
     time.sleep(1.5)
-    eng.stop()
+    stop_and_wait(eng)
 
     finals = [e for e in events if e.kind == "final"]
     print(f"音频 {dur:.2f}s  灌入耗时 {pushed*1000:.0f}ms（队列上限 {eng._q.maxsize} 帧）")

@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -36,6 +37,22 @@ from .base import merge_overlap
 from ..config import AliyunConfig, AsrConfig
 
 TOKEN_HOST = "https://nls-meta.cn-shanghai.aliyuncs.com/"
+
+
+@dataclass(frozen=True)
+class _SentenceBoundary:
+    index: int
+    begin_ms: int
+    processed_ms: int
+    end_char: int
+
+
+@dataclass(frozen=True)
+class FinalAudio:
+    """同一条连接内，完整 SentenceEnd 在这版文本中的边界。"""
+
+    stream: object
+    boundaries: tuple[_SentenceBoundary, ...]
 
 
 def _to_pcm16(chunk: np.ndarray) -> bytes:
@@ -150,6 +167,9 @@ class AliyunNlsAsr:
         self._closed_segs: set[int] = set()
         self._late: dict[int, str] = {}
         self._sink = None
+        self._sink_with_audio = False
+        self._final_lock = threading.Lock()
+        self._final_audio: dict[int, tuple[str, FinalAudio]] = {}
 
     # ------------------------------------------------------------------ 连接
     def url(self, token: str) -> str:
@@ -219,10 +239,12 @@ class AliyunNlsAsr:
             # 等 TranscriptionStarted，最多 4 秒；超时不阻塞音频推送
             self._ready.wait(timeout=4.0)
             # 新会话的时间轴从 0 开始，旧偏移标记作废
-            self._sent_ms = 0.0
-            self._seg_marks = {}
-            self._closed_segs = set()
-            self._late = {}
+            with self._final_lock:
+                self._sent_ms = 0.0
+                self._seg_marks = {}
+                self._closed_segs = set()
+                self._late = {}
+                self._final_audio.clear()
             return True
         except Exception as e:
             self._alive = False
@@ -232,8 +254,9 @@ class AliyunNlsAsr:
     # ------------------------------------------------------------------ 收
     def _recv_loop(self) -> None:
         while self._alive and self._ws is not None:
+            ws = self._ws
             try:
-                raw = self._ws.recv()
+                raw = ws.recv()
             except Exception as e:
                 # 超时只是这一会儿没数据（说话间隙），不是断线
                 if type(e).__name__ in ("WebSocketTimeoutException", "TimeoutError", "timeout"):
@@ -246,9 +269,9 @@ class AliyunNlsAsr:
                 obj = json.loads(raw)
             except Exception:
                 continue
-            self._handle(obj)
+            self._handle(obj, ws=ws)
 
-    def _handle(self, obj: dict) -> None:
+    def _handle(self, obj: dict, *, ws=None) -> None:
         head = obj.get("header") or {}
         name = head.get("name") or ""
         payload = obj.get("payload") or {}
@@ -261,7 +284,16 @@ class AliyunNlsAsr:
         if name == "SentenceEnd":
             text = str(payload.get("result") or "").strip()
             if text:
-                self._route_sentence(payload.get("begin_time"), text)
+                begin_ms = payload.get("begin_time")
+                audio_key = None
+                if self._sink_with_audio and head.get("task_id") == self._task_id:
+                    index, processed_ms = payload.get("index"), payload.get("time")
+                    if (
+                        type(index) is int and type(begin_ms) is int and type(processed_ms) is int
+                        and index > 0 and 0 <= begin_ms < processed_ms
+                    ):
+                        audio_key = (index, begin_ms, processed_ms)
+                self._route_sentence(begin_ms, text, audio_key, self._ws if ws is None else ws)
             self._partial = ""
             return
         if name == "TranscriptionCompleted":
@@ -347,17 +379,21 @@ class AliyunNlsAsr:
             return False
 
     # ------------------------------------------------------------------ 接口
-    def bind_final_sink(self, cb) -> None:
-        self._sink = cb
+    def bind_final_sink(self, cb, *, with_audio: bool = False) -> None:
+        with self._final_lock:
+            self._sink = cb
+            self._sink_with_audio = with_audio
 
     def set_segment(self, seg_id: int) -> None:
-        self._cur_seg = seg_id
-        self._seg_marks[seg_id] = self._sent_ms
-        self._closed_segs.discard(seg_id)
-        if len(self._seg_marks) > 12:
-            for k in sorted(self._seg_marks)[:-8]:
-                self._seg_marks.pop(k, None)
-                self._late.pop(k, None)
+        with self._final_lock:
+            self._cur_seg = seg_id
+            self._seg_marks[seg_id] = self._sent_ms
+            self._closed_segs.discard(seg_id)
+            if len(self._seg_marks) > 12:
+                for k in sorted(self._seg_marks)[:-8]:
+                    self._seg_marks.pop(k, None)
+                    self._late.pop(k, None)
+                    self._final_audio.pop(k, None)
 
     def _owner_of(self, begin_ms) -> int:
         if begin_ms is None or not self._seg_marks:
@@ -368,32 +404,80 @@ class AliyunNlsAsr:
             return self._cur_seg
         return owner_of(dict(self._seg_marks), key)
 
-    def _route_sentence(self, begin_ms, text: str) -> None:
-        owner = self._owner_of(begin_ms)
-        if owner == self._cur_seg and owner not in self._closed_segs:
-            self._text = (self._text + text) if self._text else text
-            return
-        # 迟到句尾属于已收口的那一段，不能并进当前句
-        merged = merge_overlap(self._late.get(owner, ""), text)
-        self._late[owner] = merged
-        if self._sink is not None:
+    def _route_sentence(
+        self, begin_ms, text: str, audio_key: tuple[int, int, int] | None, stream: object | None,
+    ) -> None:
+        with self._final_lock:
+            owner = self._owner_of(begin_ms)
+            current = owner == self._cur_seg and owner not in self._closed_segs
+            prior = self._text if current else self._late.get(owner, "")
+            merged = prior + text if current else merge_overlap(prior, text)
+            audio = None
+            if self._sink_with_audio:
+                merged, audio = self._merge_final_audio(owner, prior, text, merged, audio_key, stream)
+            if current:
+                self._text = merged
+                return
+            # 迟到句尾属于已收口的那一段，不能并进当前句
+            self._late[owner] = merged
+            sink, with_audio = self._sink, self._sink_with_audio
+        if sink is not None:
             try:
-                self._sink(owner, merged, "")
+                if with_audio:
+                    sink(owner, merged, "", audio)
+                else:
+                    sink(owner, merged, "")
             except Exception:
                 pass
 
-    def take_final(self, seg_id: int) -> tuple[str, str] | None:
-        """非阻塞取件。原来 result() 在只有 partial 时会空转 0.8 秒等定稿。"""
-        self._closed_segs.add(seg_id)
-        text = self._late.get(seg_id, "")
-        if seg_id == self._cur_seg:
-            text = merge_overlap(text, merge_overlap(self._text, self._partial))
-            self._text = ""
-            self._partial = ""
-        if not text:
-            return None
-        self._late[seg_id] = text
-        return (text, "")
+    def _merge_final_audio(
+        self, owner: int, prior: str, text: str, merged: str,
+        key: tuple[int, int, int] | None, stream: object | None,
+    ) -> tuple[str, FinalAudio | None]:
+        """只有完整回包才有可用于剥离的字符边界。"""
+        previous = self._final_audio.pop(owner, None)
+        if (
+            key is None or stream is None or stream is not self._ws
+            or owner not in self._seg_marks or key[1] < self._seg_marks[owner]
+        ):
+            return merged, None
+        index, begin_ms, processed_ms = key
+        earlier = ()
+        if previous is not None and previous[0] == prior and previous[1].stream is stream:
+            known = previous[1].boundaries
+            last = known[-1]
+            if index > last.index and begin_ms >= last.processed_ms:
+                # 这是另一段音频，即使说了同样的话，也必须保留这次的全文。
+                merged = prior + text
+                earlier = known
+        if (not earlier and merged != text) or len(earlier) >= 40:
+            return merged, None
+        boundaries = (*earlier, _SentenceBoundary(index, begin_ms, processed_ms, len(merged)))
+        audio = FinalAudio(stream, boundaries)
+        self._final_audio[owner] = (merged, audio)
+        return merged, audio
+
+    def take_final(
+        self, seg_id: int, *, with_audio: bool = False,
+    ) -> tuple[str, str] | tuple[str, str, FinalAudio | None] | None:
+        """非阻塞取件。显式请求时，第三项为随文本一起取出的回包证据。"""
+        with self._final_lock:
+            self._closed_segs.add(seg_id)
+            text = self._late.get(seg_id, "")
+            if seg_id == self._cur_seg:
+                text = merge_overlap(text, merge_overlap(self._text, self._partial))
+                self._text = ""
+                self._partial = ""
+            if not text:
+                return None
+            self._late[seg_id] = text
+            if with_audio:
+                record = self._final_audio.get(seg_id)
+                if record is not None and record[0] == text and record[1].stream is self._ws:
+                    return text, "", record[1]
+                self._final_audio.pop(seg_id, None)
+                return text, "", None
+            return text, ""
 
     def reset(self) -> None:
         self._text = ""

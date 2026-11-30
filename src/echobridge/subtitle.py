@@ -1,4 +1,8 @@
-"""字幕行的状态与规则 —— 纯逻辑，不碰 Qt、不碰线程。
+"""字幕行的状态与规则 —— 纯逻辑，不碰 Qt。
+
+行状态会被两个线程碰到（引擎线程发事件、SDK 回调改文本），所以每行带一把
+**短锁**：`apply_*`/`seal` 在锁内改，`LineBook.context_entries()` 在锁内读。
+锁只覆盖"改字段"或"读字段"，不跨翻译调用、不跨事件发送。
 
 这一版把 iTour 1.4.2.1 逆向出来的四条硬规则固化下来（详见
 `docs/改动记录_字幕重构_20261101.md`）：
@@ -26,6 +30,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -75,6 +80,128 @@ def stable_prefix(text: str) -> str:
         return t[:-2].strip() if len(t) > 4 else ""
     parts = t.split()
     return " ".join(parts[:-1]) if len(parts) > 2 else ""
+
+
+_LIVE_SENTENCE_END = re.compile(r"[。！？?!]+[\"”’')\]]*|\.(?:[\"”’')\]]*)(?=\s|[A-Z]|$)")
+_LIVE_CLAUSE_END = re.compile(r"[,;:]\s|\s+[—–]\s+")
+
+
+def caption_unit_sentences(cfg=None) -> int:
+    """一块几句 / 一个送译单元几句。
+
+    **英文给 2 句，中文仍 1 句。** 英文讲者语速快、停顿不规律，云端又在停顿处
+    补句号：一句一断的话，块与块之间没有上下文——上一句刚上屏就被下一句顶走，
+    而识别器一改写句界，译文就得整块重发（"译文一直回退"）。两句一块之后，
+    第二句是在第一句的上下文里翻的，改动只落在本组内。
+
+    中文不给 2 句：中文句子短、句界本来就可靠，两句一块会白吃掉一行高度，
+    而且 `align_blocks` 的句数对齐更难凑。
+    """
+    if cfg is None:
+        return 1
+    return 2 if getattr(getattr(cfg, "mt", None), "source_lang", "") == "en" else 1
+
+
+def group_pairs(sources: list[str], targets: list[str], n: int) -> tuple[list[str], list[str]]:
+    """按 n 句一组**同时**合并原文与译文；没说完的最后一句并进当前组。
+
+    封组只在"攒够 n 句完整句"时发生。正在说的那句挂在本组尾巴上，
+    所以它收口的那一刻组不变（屏幕上不跳），下一句才另起一组——
+    这条正是 `_split_sentence_blocks` 的语义，界面两个视图共用。
+
+    `targets` 可以更短甚至为空（还没有译文）：原文照样按组排，
+    译文按序号取，缺的由调用方留空。
+    """
+    if n <= 1 or len(sources) <= 1:
+        return list(sources), list(targets)
+    out_s: list[str] = []
+    out_t: list[str] = []
+    buf_s = buf_t = ""
+    closed = 0
+    for i, src in enumerate(sources):
+        dst = targets[i] if i < len(targets) else ""
+        buf_s = chain_text(buf_s, src)
+        buf_t = chain_text(buf_t, dst)
+        if ends_with_sentence(src):
+            closed += 1
+        if closed >= n:
+            out_s.append(buf_s)
+            out_t.append(buf_t)
+            buf_s = buf_t = ""
+            closed = 0
+    if buf_s or buf_t:
+        out_s.append(buf_s)
+        out_t.append(buf_t)
+    # 一条译文都没有时保持空表：调用方按 `len(targets)` 判"有没有译文"，
+    # 这里塞一串空串会让它们以为"有译文但都是空的"。
+    return out_s, (out_t if targets else [])
+
+
+def group_sentences(sentences: list[str], n: int) -> list[str]:
+    """把逐句列表按 n 句并成一组（只看原文）。"""
+    return group_pairs(sentences, [], n)[0]
+
+
+def live_caption_units(text: str, cfg=None) -> list[str]:
+    """可独立送译的中英文字幕。长句优先在从句标点处分组。
+
+    **英文本函数按 `caption_unit_sentences()` 两句一组**：这里既是送译单元，
+    也是字幕条与字幕流的显示块（`caption_index` 也按它编号），改一处两边同步。
+    """
+    units: list[str] = []
+    short_zh = (cfg is not None and cfg.asr.provider == "google"
+                and cfg.google.model == "short" and cfg.mt.source_lang == "zh")
+    # Short 经常把两三个字的临时猜测也标成句号，第二块须留给上一句及其迟译。
+    clause_limit = 68 if short_zh else 48
+
+    def append_clause(clause: str) -> None:
+        clause = clause.strip()
+        while len(clause) > clause_limit and _CJK.search(clause):
+            pauses = list(re.finditer(r"[，；,;]", clause[:48]))
+            ends = [mark.end() for mark in pauses if mark.end() >= 12]
+            if not ends:
+                break
+            end = ends[-1]
+            units.append(clause[:end].strip())
+            clause = clause[end:].strip()
+        while len(clause) > 170:
+            end = max((m.end() for m in _LIVE_CLAUSE_END.finditer(clause, 70, 150)),
+                      default=clause.rfind(" ", 90, 151))
+            if end <= 0:
+                break
+            units.append(clause[:end].strip())
+            clause = clause[end:].strip()
+        if is_meaningful(clause):
+            if short_zh and units and len(units[-1]) < 12 and len(units[-1]) + len(clause) <= 40:
+                units[-1] += clause
+            else:
+                units.append(clause)
+
+    for clause in _live_sentences(text):
+        append_clause(clause)
+    groups = caption_unit_sentences(cfg)
+    return group_sentences(units, groups) if groups > 1 else units
+
+
+def _live_sentences(text: str):
+    start = 0
+    for mark in _LIVE_SENTENCE_END.finditer(text):
+        clause = text[start:mark.end()]
+        if mark[0].startswith(".") and (
+            _last_word_before(text, mark.start()) in ABBREV
+            or (mark.start() > 0 and text[mark.start() - 1].isupper()
+                and len(_last_word_before(text, mark.start())) == 1)
+            or open_tail(clause)
+        ):
+            continue
+        yield clause
+        start = mark.end()
+    if text[start:].strip():
+        yield text[start:]
+
+
+def single_caption_sentence(text: str) -> bool:
+    return bool(text.strip()) and sum(1 for _ in _live_sentences(text)) == 1
 
 
 def _last_word_before(text: str, dot: int) -> str:
@@ -176,6 +303,50 @@ def _skeleton(text: str) -> str:
     return "".join(ch.lower() for ch in (text or "") if ch not in _IGNORE)
 
 
+def chain_text(prefix: str, inc: str) -> str:
+    """把增量接到「已交付链」后面（不看前缀是否对得上）。
+
+    只服务全局水位 `Engine._delivered`：它的语义是"这一场到目前为止交付过的
+    文字"，历史用例与基准都按它取前缀。真正的**逐段前缀**用
+    `cumulative_text()`——那个才要求"确实剥掉了前缀"。
+    """
+    if not prefix:
+        return inc
+    if not inc:
+        return prefix
+    if prefix[-1].isspace() or inc[0].isspace():
+        return prefix + inc
+    if prefix[-1].isascii() and inc[0].isascii():
+        return prefix + " " + inc
+    return prefix + inc
+
+
+def cumulative_text(prefix: str, inc: str, text: str) -> str:
+    """累积型识别器这一包交付后的"已交付全文"水位。
+
+    `inc` 是剥出来的增量：**只有真的剥掉了前缀才往前接**。前缀对不上时
+    `_diff_text` 会把整段原样返回，这时再 `prefix + inc` 就等于把上一段全文
+    又粘一遍——这个假水位下一段永远对不上，于是每段都把整段话重新发一遍，
+    屏幕上同一句出现三到四遍（阿里中文实测：45 秒 13 行变 18 行、多 287 字）。
+    """
+    if not prefix or not inc or inc == text:
+        return text
+    if prefix[-1].isspace() or inc[0].isspace():
+        return prefix + inc
+    if prefix[-1].isascii() and inc[0].isascii():
+        return prefix + " " + inc
+    return prefix + inc
+
+
+def same_phrase(a: str, b: str) -> bool:
+    """两段字幕是不是同一句（忽略标点/空白/大小写）。
+
+    只用于"这句刚刚已经交付过"的判重：云端在下一段里会把上一句再带一遍，
+    按字面比会因为句号/逗号改写而漏判，屏幕上就是同一句出现两遍。
+    """
+    return bool(a) and bool(b) and _skeleton(a) == _skeleton(b)
+
+
 def _shared_prefix(head: str, text: str) -> int:
     """`text` 从第几个字符开始是 `head` 之后的新内容（忽略标点/空白/大小写）。
 
@@ -233,6 +404,94 @@ def extends(prev: str, text: str) -> bool:
     """
     a, b = _skeleton(prev), _skeleton(text)
     return bool(a) and len(b) > len(a) and b.startswith(a)
+
+
+#: 前缀判定里要**保留**的符号：撇号/连字符会改变词义（well / we'll），
+#: 不能像显示用的 `_skeleton` 那样一并抹掉。
+_KEEP_IN_PREFIX = set("'\u2019-")
+
+
+def _prefix_skeleton(text: str) -> str:
+    """前缀判定专用骨架：去空白与标点，但保留撇号/连字符，统一小写。
+
+    显示用的 `_skeleton` 为了"云端补标点"把 `'` 也去掉了，于是
+    `well` 和 `we'll` 会被判成同一句——那是语义变化，不是标点变化。
+    """
+    return "".join(
+        ch.lower()
+        for ch in (text or "")
+        if ch not in _IGNORE or ch in _KEEP_IN_PREFIX
+    )
+
+
+def _prefix_index(translated: str, current: str) -> int:
+    """`translated` 的骨架在 `current` 里结束于第几个字符（0 = 对不上）。"""
+    old = _prefix_skeleton(translated)
+    if not old:
+        return 0
+    k = 0
+    for i, ch in enumerate(current or ""):
+        if ch in _IGNORE and ch not in _KEEP_IN_PREFIX:
+            continue
+        if k >= len(old) or ch.lower() != old[k]:
+            return 0
+        k += 1
+        if k == len(old):
+            return i + 1
+    return 0
+
+
+def is_prefix_version(translated: str, current: str) -> bool:
+    """译文对应的那段原文，是不是当前正文的**前缀版本**。
+
+    云端给的是"这句话到目前为止的全文"，而一次翻译往返要 0.5–2 秒：这期间
+    原文通常已经长了一两版。旧译文翻的是当前正文的前缀，对视听者仍然成立
+    （随后会被新版覆盖），必须受理。
+
+    原来这里要求"译文对应的原文 == 当前正文"，等于要求翻译比说话快——
+    实测火山英文 32 秒：38 条定稿只发出 **1 条**译文（说完全程才落一条），
+    而 11-04 基线是 31 条。整条译文流就是被这条严格核对饿死的。
+
+    **判据只有一条：忽略标点/空白/大小写后，旧文本是当前正文的前缀。**
+    原来还允许"共同前缀 ≥ 八成"的模糊匹配，那等于拿相似度猜语义：只改一个
+    数字、一个否定词、一个条件从句（"仅当警报解除"）时旧译会被误收，
+    而屏幕上恰好是"阀门保持开启"少了下半句。宁可不收，也不能收错。
+
+    另外要卡**词边界**：旧文本停在词中间时（"record" 对 "recorded"）不算
+    前缀版本——那不是"还没说完"，是另一个词。
+    """
+    old, cur = _prefix_skeleton(translated), _prefix_skeleton(current)
+    if not old or not cur or not cur.startswith(old):
+        return False
+    idx = _prefix_index(translated, current)
+    if not idx:
+        return False
+    if idx < len(current):
+        prev_ch, next_ch = current[idx - 1], current[idx]
+        # 英文切在词中：旧文本不是完整的词，不能当"同一句的前半截"。
+        # **只看 ASCII**：中文没有空格，每个汉字 `isalnum()` 都是 True，
+        # 照这条判会把所有中文前缀都判死（草稿、终译、界面复验全中）。
+        if (
+            prev_ch.isascii()
+            and next_ch.isascii()
+            and prev_ch.isalnum()
+            and next_ch.isalnum()
+        ):
+            return False
+        # 数字内部的分隔符不能当"补标点"：2 → 2,000、1 → 1.5、3 → 3.14。
+        # `_IGNORE` 把 `.` `,` 当格式符号跳过，不单独拦就会把旧译文挂到
+        # 一个数值已经变了的句子上。
+        if (
+            prev_ch.isdigit()
+            and next_ch in ".,:：/-"
+            and idx + 1 < len(current)
+            and current[idx + 1].isdigit()
+        ):
+            return False
+        # 连字符/撇号把词接下去：well → well-known、we → we'll 都是另一个词
+        if prev_ch.isalnum() and next_ch in "-'\u2019":
+            return False
+    return True
 
 
 # ---------------------------------------------------------------- 真句末 / 假句末
@@ -363,39 +622,196 @@ class Line:
 
     seg_id: int
     source: str = ""
+    #: 最近一次**真定稿**（非占位）受理的正文。占位改成错误预览后，
+    #: `source` 已经不是已确认内容，纠正时只能拿这一份回来（A 的反例）。
+    confirmed_source: str = ""
     translation: str = ""
     rev: int = 0            # 原文版本，每次改写 +1
     mt_rev: int = -1        # 已接受译文对应的原文版本
     sealed: bool = False    # 已封口（云端不会再续写了）
     draft: bool = False     # 当前译文是不是草稿
     placeholder: bool = False  # 原文是"先用 partial 顶上"的占位
+    #: 最近一次**改写正文**的音频段号。真定稿与已确认正文同文时，靠它区分
+    #: "同一段的重复下发"（不重发）与"下一段说了同样的话"（要纠正本段预览）。
+    src_seg: int = -1
     #: 事件序号：同一行每发一次变更 +1，界面据此丢弃乱序
     seq: int = 0
     history: list[tuple[int, str]] = field(default_factory=list)
+    #: 行级短锁：只保护"改字段/读字段"，不跨翻译调用、不跨事件发送。
+    #: 引擎线程与 SDK 回调都可能改同一行，没有它就做不到一致的上下文快照。
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False
+    )
 
     # -- 原文 ---------------------------------------------------------
-    def apply_source(self, text: str, *, placeholder: bool = False) -> bool:
-        """受理一版新的原文。文本没变就返回 False（不制造无意义的重排）。"""
+    def apply_source(self, text: str, *, placeholder: bool = False) -> int | None:
+        """受理一版新的原文。
+
+        返回**这一步分配到的 `rev`**；文本没变（或无文本）返回 `None`。
+        调用方必须拿这个返回值去标注译文任务——提交后再去读 `line.rev`，
+        中间只要插进一条更新的定稿，旧正文就会被贴上新的版本号，之后
+        一路通过"版本不旧"的检查把新译文盖掉（A 的并发反例）。
+
+        同文只有一个例外要受理：**占位转真定稿**。占位本身不入队翻译，
+        真定稿若被同文去重挡掉，这一行就再也不会有译文（A 的并发反例）。
+        这时不改文本、不 bump 版本号，但要把 `rev` 返回给调用方去触发一次终译。
+        """
+        return self.apply_source_ex(text, placeholder=placeholder)[0]
+
+    def apply_source_ex(
+        self, text: str, *, placeholder: bool = False, origin: int | None = None
+    ) -> tuple[int | None, str]:
+        """同 `apply_source`，但把"为什么没升版"一起返回。
+
+        原因码：
+        * `ok`   —— 文本变了，`rev` 已 +1；
+        * `empty`——没有有效文本；
+        * `same` —— 与当前正文同文，什么都没改；
+        * `confirmed` —— 占位转真定稿（同文，`rev` 不变）。
+
+        `origin` 是这次提交的音频段号，记在 `src_seg` 上：调用方据此区分
+        "同一段的重复定稿"（不发事件）与"下一段说了同样的话"（要纠正该段
+        的预览，A 的反例）。引擎要区分 `empty` 与 `same`：前者不能发事件，
+        后者是**真定稿**——它与上一段已确认的正文同文时，行级去重会返回
+        改不动，但音频段仍要登记确认，界面也要收到一条纠正事件。
+        """
         t = (text or "").strip()
-        if not t or t == self.source:
-            return False
-        self.source = t
-        self.placeholder = placeholder
-        self.rev += 1
-        self.seq += 1
-        # 原文又长了 = 之前那次封口作废。同一句在云端可能跨好几段，
-        # 早先按"最后一片之后静默 1.5 秒"封的口，后面还会被续写。
-        if self.sealed:
-            self.sealed = False
-        # 只留最近 4 版，够定位"这句为什么变了"，也不会无限长
-        self.history.append((self.rev, t))
-        if len(self.history) > 4:
-            del self.history[0]
-        return True
+        with self._lock:
+            if not t:
+                return None, "empty"
+            if t == self.source:
+                if self.placeholder and not placeholder:
+                    # 原文状态确认：占位 → 真定稿
+                    self.placeholder = False
+                    self.confirmed_source = self.source
+                    if origin is not None:
+                        self.src_seg = origin
+                    self.seq += 1
+                    return self.rev, "confirmed"
+                return None, "same"
+            # 这里**不按"行已确认"拦占位**：一行可能由多个音频段拼成，
+            # 下一段的正常占位必须能进来。迟到占位按**音频段**判，由
+            # `_publish_final_one` 在改拼行状态之前拦（见引擎）。
+            self.source = t
+            self.placeholder = placeholder
+            if not placeholder:
+                # 只有真定稿才能当"已确认正文"；占位可能只是一段错误预览
+                self.confirmed_source = t
+            if origin is not None:
+                self.src_seg = origin
+            self.rev += 1
+            self.seq += 1
+            # 原文又长了 = 之前那次封口作废。同一句在云端可能跨好几段，
+            # 早先按"最后一片之后静默 1.5 秒"封的口，后面还会被续写。
+            if self.sealed:
+                self.sealed = False
+            # 只留最近 4 版，够定位"这句为什么变了"，也不会无限长
+            self.history.append((self.rev, t))
+            if len(self.history) > 4:
+                del self.history[0]
+            return self.rev, "ok"
+
+    def note_segment(self, seg_id: int) -> None:
+        """记下「这个音频段已经与正文对过账」。
+
+        真定稿与已确认正文同文时正文不会升版，`src_seg` 也不会变；
+        不记的话，同一段的重复定稿会再发一次纠正事件（界面反复重排）。
+        """
+        with self._lock:
+            self.src_seg = seg_id
 
     # -- 译文 ---------------------------------------------------------
+    def try_accept_translation(
+        self,
+        text: str,
+        src_rev: int | None = None,
+        *,
+        draft: bool,
+        source_text: str | None = None,
+        accept_prefix: bool = False,
+        preview_request: str | None = None,
+        require_exact_source: bool = False,
+    ) -> tuple[bool, str, int, int, int]:
+        """受理一条译文，**把版本核对与写入放在同一把行锁里**。
+
+        返回 `(是否受理, 原因, cover_rev, 事件序号, attach_rev)`：
+
+        * `cover_rev`：这条译文**实际覆盖**的原文版本（送译时那一版）；
+        * `attach_rev`：受理那一刻行的**当前**版本（这条译文挂在哪一版下）。
+          前缀版本被受理时 `cover_rev < attach_rev` —— 界面必须按 `attach_rev`
+          判迟到，否则"引擎受理、界面拒收"：译文永远上不了屏。
+        * `seq`：受理后的事件序号。
+
+        后三项必须在锁内取：`_emit` 可能被挂起，事件里带的版本/序号就是面板
+        拦截迟到旧译的唯一依据——受理之后再去读 `line.rev`/`line.seq`，读到的
+        可能已经是别人那一版（A 的并发反例）。
+
+        原来核对在引擎侧（先读 `line.rev` 比一遍，再调 `apply_translation`），
+        两步之间原文可以再长一版：核对通过、写入时已被取代的旧译文照样上屏
+        （A 的第二个并发反例）。这里把两件事合到同一个临界区。
+
+        原因码：`ok` / `empty` / `stale_source` / `sealed_draft` /
+        `after_final_draft` / `older_rev` / `same_text`。
+        """
+        t = (text or "").strip()
+        with self._lock:
+            # `src_rev=None` = 调用方没给（识别器自带译文）：用**此刻**的原文版本
+            rev = self.rev if src_rev is None else src_rev
+            # 受理时行的当前版本：前缀版本（rev 旧）靠它挂到最新正文上
+            attach = self.rev
+            if not t:
+                return False, "empty", rev, self.seq, attach
+            if require_exact_source and self.source.strip() != (source_text or "").strip():
+                return False, "stale_source", rev, self.seq, attach
+            # 草稿与终译都核对原文版本，原文续写时仍可受理有效前缀。
+            # **只否"被改写"的旧译，不否"只是变长"的前缀版本**——见
+            # `is_prefix_version`：严格相等会把整条译文流饿死。
+            # `accept_prefix` 按引擎开（`SubtitlePolicy.mt_accept_prefix`）：
+            # 行会持续变长的累积型引擎才需要，硬切封口的引擎维持严格核对。
+            if source_text is not None and self.rev > rev and preview_request != "caption":
+                # 草稿与终译同一套前缀判据：草稿本来就是这句话的前半截，
+                # 只要它仍是当前正文的前缀就还有效；原文被改写（不是续写）
+                # 就收回——否则屏幕上会出现"新正文 + 旧半句译文"。
+                if draft and preview_request != "final":
+                    fresh = is_prefix_version(source_text, self.source)
+                else:
+                    fresh = (
+                        accept_prefix
+                        and is_prefix_version(source_text, self.source)
+                    ) or (self.source.strip() == (source_text or "").strip())
+                if not fresh:
+                    return False, "stale_source", rev, self.seq, attach
+            if draft and self.sealed and preview_request not in ("final", "caption"):
+                return False, "sealed_draft", rev, self.seq, attach
+            # 已经有一条**终译**时，草稿一般不许盖回去（会把黑字改回灰字）。
+            # 但原文在那之后又长过（`rev > mt_rev`）就不一样：旧终译是半句的
+            # 译文，新草稿覆盖的是更长的那句，属于正常推进——不放开的话，
+            # 一行里只要落过一次终译，后面十几秒就再也没有"边说边译"。
+            if (
+                draft
+                and preview_request != "caption"
+                and self.translation
+                and not self.draft
+                and (rev if preview_request else self.rev) <= self.mt_rev
+            ):
+                return False, "after_final_draft", rev, self.seq, attach
+            if rev < self.mt_rev and preview_request != "caption":
+                return False, "older_rev", rev, self.seq, attach
+            # **同文去重只限同一原文版本**：`rev <= mt_rev` 时同文才是真重复。
+            # 新版（rev 更新）返回同文不算重复——原文只改标点时两版译文一字不差，
+            # 挡掉会让界面在升版清屏后**再也拿不回译文**（`mt_rev` 也停在旧版）。
+            if t == self.translation and draft == self.draft and rev <= self.mt_rev:
+                return False, "same_text", rev, self.seq, attach
+            # 流式切片只用于预览，完整响应才写入可导出的已受理译文。
+            if preview_request is None:
+                self.translation = t
+                self.draft = draft
+                self.mt_rev = max(self.mt_rev, rev)
+            self.seq += 1
+            return True, "ok", rev, self.seq, attach
+
     def apply_translation(self, text: str, src_rev: int, *, draft: bool) -> bool:
-        """受理一条译文。
+        """受理一条译文（布尔版，给不关心原因码的调用方）。
 
         拒绝的三种情况，每一种都对应一个真实事故：
         * 已封口后到的草稿 —— 整句译文都定了，半句翻译再回来只会把黑字改回灰字；
@@ -403,31 +819,20 @@ class Line:
         * `src_rev` 比已接受的译文更旧 —— 慢接口下两条译文乱序回来，
           旧的那条会把新的盖掉（iTour 用 lastDateTime 挡，这里用版本号）。
         """
-        t = (text or "").strip()
-        if not t:
-            return False
-        if draft and self.sealed:
-            return False
-        if draft and self.translation and not self.draft:
-            return False
-        if src_rev < self.mt_rev:
-            return False
-        if t == self.translation and draft == self.draft:
-            return False
-        self.translation = t
-        self.draft = draft
-        self.mt_rev = max(self.mt_rev, src_rev)
-        self.seq += 1
-        return True
+        ok, _reason, _rev, _seq, _attach = self.try_accept_translation(
+            text, src_rev, draft=draft
+        )
+        return ok
 
     # -- 封口 ---------------------------------------------------------
     def seal(self) -> bool:
         """封口。只能成功一次——重复封口不产生事件。"""
-        if self.sealed:
-            return False
-        self.sealed = True
-        self.seq += 1
-        return True
+        with self._lock:
+            if self.sealed:
+                return False
+            self.sealed = True
+            self.seq += 1
+            return True
 
     # -- 查询 ---------------------------------------------------------
     @property
@@ -446,40 +851,71 @@ class LineBook:
     def __init__(self, capacity: int = 240) -> None:
         self._lines: dict[int, Line] = {}
         self.capacity = max(32, int(capacity))
+        #: 保护字典本身（创建行、遍历快照、回收），不参与行内字段的读写
+        self._lock = threading.RLock()
 
     def get(self, seg_id: int) -> Line:
-        line = self._lines.get(seg_id)
-        if line is None:
-            line = Line(seg_id)
-            self._lines[seg_id] = line
-        return line
+        with self._lock:
+            line = self._lines.get(seg_id)
+            if line is None:
+                line = Line(seg_id)
+                self._lines[seg_id] = line
+            return line
 
     def find(self, seg_id: int) -> Line | None:
         return self._lines.get(seg_id)
 
+    def context_entries(self) -> list[tuple[int, str, str, int, int, bool]]:
+        """给 MT 上下文用的只读快照：(行号, 原文, 译文, mt_rev, rev, 是否草稿)。
+
+        只导出状态，不做判断——候选条件、去重与截断都在 `mt/context.py`。
+        **一致性**：先在行锁内把整组字段读完。原文/译文/版本号必须来自同一版，
+        否则会出现"新原文配旧译文、两个版本号却相同"的假一致（云端回调
+        与引擎线程本来就会同时改同一行）。锁只覆盖读字段，不跨调用。
+        字典本身在 `_lock` 内取快照，避免回收线程删行时遍历报错。
+        """
+        out: list[tuple[int, str, str, int, int, bool]] = []
+        with self._lock:
+            items = list(self._lines.items())
+        for row_id, line in items:
+            with line._lock:
+                out.append(
+                    (
+                        row_id,
+                        line.source,
+                        line.translation,
+                        line.mt_rev,
+                        line.rev,
+                        line.draft,
+                    )
+                )
+        return out
+
     def prune(self, alive_ids: set[int]) -> list[int]:
         """回收：不在 alive 里、且已封口的行优先丢；否则按 id 从小到大丢。"""
-        if len(self._lines) <= self.capacity:
-            return []
-        dropped: list[int] = []
-        sealed = [k for k, v in self._lines.items() if v.sealed and k not in alive_ids]
-        for k in sorted(sealed):
-            if len(self._lines) <= self.capacity // 2:
-                break
-            self._lines.pop(k, None)
-            dropped.append(k)
-        if len(self._lines) > self.capacity // 2:
-            for k in sorted(self._lines):
+        with self._lock:
+            if len(self._lines) <= self.capacity:
+                return []
+            dropped: list[int] = []
+            sealed = [k for k, v in self._lines.items() if v.sealed and k not in alive_ids]
+            for k in sorted(sealed):
                 if len(self._lines) <= self.capacity // 2:
                     break
-                if k in alive_ids:
-                    continue
                 self._lines.pop(k, None)
                 dropped.append(k)
-        return dropped
+            if len(self._lines) > self.capacity // 2:
+                for k in sorted(self._lines):
+                    if len(self._lines) <= self.capacity // 2:
+                        break
+                    if k in alive_ids:
+                        continue
+                    self._lines.pop(k, None)
+                    dropped.append(k)
+            return dropped
 
     def __len__(self) -> int:
-        return len(self._lines)
+        with self._lock:
+            return len(self._lines)
 
 
 # ---------------------------------------------------------------- 行装配
@@ -516,6 +952,10 @@ class Row:
 
     id: int
     seg_id: int = 0
+    #: 这一行所属的**识别连接**（引擎的 `_link_no`）。降级换连接后，新连接的
+    #: 首段就算说了一模一样的话，也是一次独立发言，必须另起一行——并回旧行
+    #: 会把两次说话合成一次，且沿用旧行的版本与终译（A 的反例）。
+    link: int = 0
     base: str = ""        # 建行时云端全文的前缀（累积型引擎要据此剥掉已显示部分）
     full: str = ""        # 这一行当前完整的显示文本
     closed: bool = False  # 已经收口（暂时不再变长）
@@ -529,6 +969,24 @@ class Row:
     #: 没有这个游标，同段分支就会拿"本段的全文"整行覆盖，
     #: 前面两段的文字当场消失——屏幕上表现为块数忽多忽少、旧块残留、同一句重复。
     tail_from: int = 0
+    #: 换行时的上一行，以及**换行前**的切分前缀 `_cut`（可能比上一行的可见正文
+    #: 更长）。撤掉这一行时要按它回退：`_row` 回到 `prev`，`_cut` 恢复成
+    #: `prev_cut`，下一段的累积全文才会从正确的位置剥前缀（A 的反例）。
+    prev: "Row | None" = None
+    prev_cut: str = ""
+    #: 向这一行贡献过内容的**音频段**。`_seg_row` 会在段换行时改指向，
+    #: 不能拿它判"这一行只由本段产生"；整行撤销必须看这份历史归属。
+    owners: set[int] = field(default_factory=set)
+    #: 这一行里**每个音频段贡献的文本**，按首次加入顺序。历史段回来纠正时
+    #: 只替换它自己那一段，再按原顺序拼回整行——追加到行尾会把条件从句顶到
+    #: 后半句、整行变成两句叠加（A 的反例）。
+    parts: list[tuple[int, str]] = field(default_factory=list)
+    #: 最近一次**真定稿**确认下来的状态（正文 + 分段边界 + 游标）。
+    #: partial 会把错误预览写进 `full`/`parts`；空增量纠正时按这份快照
+    #: 一起恢复，否则后来按段重组又会把撤回的内容带回来（A 的反例）。
+    confirmed_full: str = ""
+    confirmed_parts: list[tuple[int, str]] = field(default_factory=list)
+    confirmed_tail_from: int = 0
 
 
 class RowAssembler:
@@ -562,6 +1020,7 @@ class RowAssembler:
         clock=time.monotonic,
         cased: bool = True,
         cjk: bool = False,
+        link: int = 0,
     ) -> None:
         # 一行 = 一段连续的句子流（界面再按句切块）。真句末才换行，
         # 所以这两个值只是**内存兜底**，正常讲话碰不到：
@@ -578,22 +1037,101 @@ class RowAssembler:
         self._clock = clock
         self._row: Row | None = None
         self._seg_row: dict[int, int] = {}
+        #: 旧连接迟到定稿、且**没有历史行**时单独交付的行。它不进 `_row`
+        #: 回退链：新连接的活跃行与切分前缀不能被旧连接的回调动到。
+        self._detached_rows: dict[int, Row] = {}
+        #: 当前识别连接。新连接的第一段不并回旧连接的行（见 `set_link`）。
+        self._link = int(link)
         #: 硬收口时云端给过的全文。累积型识别器下一包还是这句的全文，
         #: 新行必须从这之后开始，否则换行会把整段重抄一遍。
         self._cut: str = ""
+
+    def set_link(self, link: int) -> None:
+        """识别连接切换（降级安装）：建立拼行边界。
+
+        只改边界不够——`_cut` 是**旧连接**的已交付全文，新音频里合法复说的
+        同一句会被它当残留剥掉。连接一切换就清掉，新连接从自己的首段开始。
+        """
+        link = int(link)
+        if link == self._link:
+            return
+        self._link = link
+        self._cut = ""
 
     # -- 内部 ---------------------------------------------------------
     def _view(self, row: Row, text: str) -> str:
         """云端全文 → 这一行该显示的部分（剥掉建行前已经显示过的前缀）。"""
         return (strip_head(row.base, text) or text) if row.base else text
 
-    def _ensure(self, seg_id: int, text: str, final: bool = False) -> Row:
+    def _bind(self, row: Row, seg_id: int) -> None:
+        """记下这一段贡献了这一行：当前映射 + **历史归属**。
+
+        当前映射会在段换行时改指向；`owners` 只增不减，撤行时用它判
+        "这一行是否只由本段产生"。
+        """
+        row.owners.add(seg_id)
+        self._seg_row[seg_id] = row.id
+
+    def _note_part(self, row: Row, seg_id: int, text: str) -> None:
+        """记下/替换这一段在这一行里的文本片段（按首次加入顺序）。"""
+        for i, (sid, _old) in enumerate(row.parts):
+            if sid == seg_id:
+                row.parts[i] = (seg_id, text)
+                return
+        row.parts.append((seg_id, text))
+
+    def _part_start(self, row: Row, seg_id: int) -> int | None:
+        """这一段在整行里的起点；这一行没有它的片段时返回 `None`。"""
+        out = ""
+        for sid, part in row.parts:
+            if sid == seg_id:
+                return len(out)
+            out = _join(out, part) if out else part
+        return None
+
+    def _rebuild_parts(self, row: Row) -> None:
+        """按分段顺序拼回整行，并重算「本段从第几个字符接上来」。"""
+        out = ""
+        for _sid, part in row.parts:
+            if not part:
+                continue
+            out = _join(out, part) if out else part
+        row.full = out
+        if row.parts and row.parts[-1][0] == row.seg_id:
+            row.tail_from = max(0, len(out) - len(row.parts[-1][1]))
+        else:
+            row.tail_from = 0
+
+    def _ensure(
+        self, seg_id: int, text: str, final: bool = False, *, link: int | None = None
+    ) -> Row:
         now = self._clock()
+        link_id = self._link if link is None else int(link)
         row = self._row
         if row is None:
-            row = self._row = Row(id=seg_id, seg_id=seg_id, full=text, t0=now)
-            self._seg_row[seg_id] = row.id
+            row = self._row = Row(
+                id=seg_id, seg_id=seg_id, full=text, t0=now, link=link_id,
+                parts=[(seg_id, text)],
+            )
+            self._bind(row, seg_id)
             return row
+
+        # **识别连接边界**：降级换连接后，新连接的首段就算说了一模一样的话，
+        # 也是一次独立发言。并回旧行会沿用旧行的 `rev`/终译，界面上两次说话
+        # 合成一次，新连接也不会为这句提交翻译（A 的反例）。
+        if row.link != link_id:
+            if link_id < row.link:
+                # 旧连接的迟到定稿：按**原音频段**归属更新它自己的历史行，
+                # 绝不把 `_row` 切回旧连接——新连接可能正在这一行上续写，
+                # 切回去会让它的定稿另起一行、只剩条件从句（A 的反例）。
+                target = self._historical_row(seg_id, link_id)
+                if target is not None:
+                    return self._update_historical(target, seg_id, text, final)
+                if final:
+                    # 没有历史行：单独交付，不进回退链、不动活跃行与切分前缀。
+                    return self._detach(seg_id, text, link_id)
+                return row
+            return self._start_new(seg_id, text, now, link=link_id)
 
         view = self._view(row, text)
 
@@ -607,18 +1145,31 @@ class RowAssembler:
             # 下一段再从这截的后面接——屏幕上就是 "…press." 之后冒出一行
             # "secretary."，同一个词出现两次。
             if row.hard and not extends(row.full, view):
-                return self._start_new(seg_id, text, now)
+                return self._start_new(seg_id, text, now, link=link_id)
             if row.tail_from:
-                # 这一行是「前面几段 + 本段」拼出来的。`view` 只是**本段**的结果，
-                # 拿它整行覆盖会把前面几段吞掉：屏幕上块数忽多忽少、旧块留在原地、
-                # 同一句话出现三四遍。只替换游标之后那一段。
+                # 这一行是「前面几段 + 本段」拼出来的。`view` 可能只是**本段**
+                # 的尾句，也可能是**累计全文**（会把句首的 stays 改成 remains）。
                 head = row.full[: row.tail_from]
                 old_tail = row.full[row.tail_from :]
-                if final or len(_skeleton(view)) >= len(_skeleton(old_tail)):
+                # 累计全文的判据：不比整行短，或与已确认的句首共享一段前缀。
+                # 累计全文覆盖整行 → 整行归本段（`parts` 与正文一致）；
+                # 只是尾句 → 只替换游标之后那一段，前序各段原样保留。
+                covers_row = (
+                    len(_skeleton(view)) >= len(_skeleton(row.full))
+                    or _shared_prefix(head, view) >= 6
+                )
+                if covers_row:
+                    row.full = view
+                    row.parts = [(seg_id, view)]
+                    row.tail_from = 0
+                elif final or len(_skeleton(view)) >= len(_skeleton(old_tail)):
                     row.full = _join(head, view, soft_end=True) if head else view
+                    # 这一段的片段随定稿更新；历史段回来纠正时按它替换。
+                    self._note_part(row, seg_id, row.full[row.tail_from :])
                 return row
             if final or len(_skeleton(view)) >= len(_skeleton(row.full)):
                 row.full = view
+                row.parts = [(seg_id, row.full)]
             return row
 
         # 迟到的旧版本（比这一行已有的还短）：直接忽略。
@@ -634,12 +1185,17 @@ class RowAssembler:
         if _skeleton(view) == _skeleton(row.full):
             row.seg_id = seg_id
             row.tail_from = 0
-            self._seg_row[seg_id] = row.id
+            # 同一整行的重发：本段没有新增内容，已有分段边界不能丢，
+            # 否则前一段的历史纠正找不到自己的位置（A 的反例）。
+            if not row.parts:
+                row.parts = [(seg_id, row.full)]
+            self._bind(row, seg_id)
             _trace(f"seg{seg_id} 与 row{row.id} 内容相同，并回（不换行）")
             return row
 
         # --- 换段了：先看文本是不是同一句话还在长 ---
         _cont = extends(row.full, view)
+        _tail = strip_head(row.full, view) if _cont else ""
         if _TRACE:
             _a, _b = _skeleton(row.full), _skeleton(view)
             _trace(
@@ -649,18 +1205,28 @@ class RowAssembler:
                 f"| closed={row.closed} hard={row.hard} base={row.base[:20]!r}"
             )
         if _cont and not (row.closed and row.hard):
+            # 后段回的是**累计全文**：前序各段的边界必须保留。只把可对齐的
+            # 新增尾部登记给本段——整行都记在本段名下的话，前一段回来纠正
+            # 就找不到自己的位置，只能追加到行尾（A 的反例）。
+            old_full = row.full
+            tail = _tail
             row.seg_id = seg_id
             row.full = view
-            row.tail_from = 0
+            if tail:
+                self._note_part(row, seg_id, tail)
+                row.tail_from = len(view) - len(tail)
+            else:
+                # 没有可归属的新增内容（只是重发/只改了标点）：边界不动。
+                row.tail_from = 0
             row.closed = False
-            self._seg_row[seg_id] = row.id
+            self._bind(row, seg_id)
             return row
 
         # 上一行是**硬收口**（长度/时长兜底，不是句末）：这一行已经不再接受续写，
         # 后面的都归新行。必须排在下面"小写开头并回"之前——硬收口场景下
         # `view` 往往还是整段累积全文（小写开头），并回去就永远分不了行。
         if row.closed and row.hard:
-            return self._start_new(seg_id, text, now)
+            return self._start_new(seg_id, text, now, link=link_id)
 
         # **这一段的开头不是句首**（英文小写开头）——上一句在句中被切开了：
         # 要么云端在停顿处补了假句号，要么本地 VAD 在句中硬切了段。
@@ -677,15 +1243,16 @@ class RowAssembler:
                 # 再并一次就是整段重复——"…hundreds of outlets … don't have the."
                 # 后面再接一遍 "invitation that is given. And there are hundreds…"。
                 row.seg_id = seg_id
-                self._seg_row[seg_id] = row.id
+                self._bind(row, seg_id)
                 _trace(f"seg{seg_id} 是 row{row.id} 已并入的尾部，跳过")
                 return row
             row.tail_from = len(row.full)
             row.seg_id = seg_id
             row.full = _join(row.full, view, soft_end=True)
+            self._note_part(row, seg_id, view)
             row.closed = False
             row.hard = False
-            self._seg_row[seg_id] = row.id
+            self._bind(row, seg_id)
             return row
 
         if not row.closed:
@@ -693,7 +1260,8 @@ class RowAssembler:
             row.tail_from = len(row.full)
             row.seg_id = seg_id
             row.full = _join(row.full, view)
-            self._seg_row[seg_id] = row.id
+            self._note_part(row, seg_id, view)
+            self._bind(row, seg_id)
             _trace(f"seg{seg_id} 追加到 row{row.id}（未收口）")
             return row
 
@@ -701,15 +1269,103 @@ class RowAssembler:
             f"seg{seg_id} 换新行（row{row.id} 已收口 closed={row.closed} hard={row.hard} "
             f"结尾={row.full[-24:]!r} 新文本开头={view[:24]!r}）"
         )
-        return self._start_new(seg_id, text, now)
+        return self._start_new(seg_id, text, now, link=link_id)
 
-    def _start_new(self, seg_id: int, text: str, now: float) -> Row:
+    def _start_new(
+        self, seg_id: int, text: str, now: float, *, link: int | None = None
+    ) -> Row:
         """另起一行，只保留增量（云端可能把整段又给一遍）。"""
-        base = self._cut if (self._cut and extends(self._cut, text)) else ""
+        link_id = self._link if link is None else int(link)
+        # 先存回退点：下面 `if not base` 会把 `_cut` 清掉，等撤行时再找就晚了。
+        prev = self._row
+        prev_cut = self._cut
+        # `_cut` 只属于同一条连接：旧连接的已交付全文不能从新连接的首段里剥字。
+        base = (
+            self._cut
+            if (self._cut and link_id == self._link and extends(self._cut, text))
+            else ""
+        )
         if not base:
             self._cut = ""
         fresh = (strip_head(base, text) if base else text) or text
-        row = self._row = Row(id=seg_id, seg_id=seg_id, base=base, full=fresh, t0=now)
+        row = self._row = Row(
+            id=seg_id, seg_id=seg_id, base=base, full=fresh, t0=now,
+            prev=prev, prev_cut=prev_cut, link=link_id,
+            parts=[(seg_id, fresh)],
+        )
+        self._bind(row, seg_id)
+        return row
+
+    def _historical_row(self, seg_id: int, link: int) -> Row | None:
+        """这个音频段原来属于哪一行（只认**同一条旧连接**的行）。"""
+        rid = self._seg_row.get(seg_id)
+        if rid is None:
+            return None
+        row = self._find_row(rid) or self._detached_rows.get(rid)
+        if row is None or row.link != link:
+            return None
+        return row
+
+    def _update_historical(
+        self, target: Row, seg_id: int, text: str, final: bool
+    ) -> Row:
+        """旧段更新自己的历史行，不碰当前活跃行与 `_cut`。
+
+        **按音频段替换片段**：这一行可能由旧连接的两段拼成
+        「The valve stays open」+「only if the alarm clears」。较早那段回来
+        纠正时，只替换它自己的片段，再按原顺序拼回整行；追加到行尾会把
+        条件从句顶到后半句、整行变成两句叠加（A 的反例）。
+        """
+        view = self._view(target, text)
+        if target.parts:
+            if not final:
+                old = next((t for sid, t in target.parts if sid == seg_id), "")
+                if len(_skeleton(view)) < len(_skeleton(old)):
+                    return target
+            self._note_part(target, seg_id, view)
+            target.seg_id = seg_id
+            self._rebuild_parts(target)
+            self._bind(target, seg_id)
+            return target
+        # 老行没有分段边界：保留原来的单段语义。
+        if seg_id == target.seg_id:
+            if target.hard and not extends(target.full, view):
+                return target
+            if target.tail_from:
+                head = target.full[: target.tail_from]
+                old_tail = target.full[target.tail_from :]
+                if final or len(_skeleton(view)) >= len(_skeleton(old_tail)):
+                    target.full = _join(head, view, soft_end=True) if head else view
+                return target
+            if final or len(_skeleton(view)) >= len(_skeleton(target.full)):
+                target.full = view
+            return target
+        # 这一行是几个旧段拼出来的：按续写接上，不换行、不动活跃指针。
+        if extends(target.full, view):
+            return target
+        if not (target.closed and target.hard):
+            target.tail_from = len(target.full)
+            target.full = _join(target.full, view, soft_end=True)
+            target.seg_id = seg_id
+            self._bind(target, seg_id)
+        return target
+
+    def _detach(self, seg_id: int, text: str, link: int) -> Row:
+        """旧段没有历史行：单独交付一行，**不进 `_row` 回退链**。
+
+        新连接可能正在活跃行上续写；把旧正文塞进 `_row` 或改 `_cut`，它的
+        下一次定稿就只剩尾句（A 的反例）。
+        """
+        row = self._detached_rows.get(seg_id)
+        if row is None:
+            row = Row(
+                id=seg_id, seg_id=seg_id, full=text, t0=self._clock(), link=link,
+                parts=[(seg_id, text)],
+            )
+            self._detached_rows[seg_id] = row
+        else:
+            row.full = text
+            row.parts = [(seg_id, text)]
         self._seg_row[seg_id] = row.id
         return row
 
@@ -753,12 +1409,107 @@ class RowAssembler:
         return False, False
 
     # -- 对外 ---------------------------------------------------------
-    def preview(self, seg_id: int, text: str) -> tuple[int, str]:
+    def preview(self, seg_id: int, text: str, *, link: int | None = None) -> tuple[int, str]:
         """这一段的中间结果落在哪一行、整行现在长什么样。"""
-        row = self._ensure(seg_id, text)
+        row = self._ensure(seg_id, text, link=link)
         return row.id, row.full
 
-    def commit(self, seg_id: int, text: str, *, cut: bool = False) -> tuple[int, str, bool]:
+    def restore(self, seg_id: int, text: str) -> tuple[int, str, bool] | None:
+        """把**当前活跃段**的预览纠回已确认正文（真定稿同文时才调用）。
+
+        这一段的 partial 走 `preview()` 改的是 `row.full`，而真定稿与已确认
+        正文同文时不会产生新文本，行装配也就没有机会自己改回来——不纠，
+        界面会一直显示那段错误预览，下一段续写还会从错误文本后面接。
+
+        **只动当前活跃段**（`row.seg_id == seg_id`）：后面已经有别的段提交过，
+        说明这一行早就往前走了，再拿旧正文覆盖就是回退。已经硬切过的行
+        也不退回"可续写"，与 `commit` 的处理一致。
+        """
+        row = self._row
+        if row is None or row.seg_id != seg_id:
+            return None
+        t = (text or "").strip()
+        if not t:
+            return None
+        row.full = t
+        # 正文和**分段边界**一起恢复：partial 把错误预览写进了 `parts`，
+        # 只改 `full` 的话，后来按段重组会把撤回的内容重新拼回来（A 的反例）。
+        if row.confirmed_parts and _skeleton(row.confirmed_full) == _skeleton(t):
+            row.parts = list(row.confirmed_parts)
+            # 游标要按**当前音频段**重算：当前段在确认快照里还没有片段时，
+            # 后续尾句必须从恢复正文的末尾接入——沿用快照的 `tail_from`
+            # 会让它覆盖整行，丢掉已确认的那截（A 的反例）。
+            start = self._part_start(row, seg_id)
+            row.tail_from = len(row.full) if start is None else start
+        else:
+            row.parts = [(seg_id, t)]
+            row.tail_from = 0
+        closed, hard = self._close_state(row, row.full)
+        if row.hard:
+            closed, hard = True, True
+        row.closed, row.hard = closed, hard
+        return row.id, row.full, closed
+
+    def retract(self, seg_id: int) -> int | None:
+        """撤掉一行的拼行状态（真定稿证明整行只是本段的错误预览）。
+
+        * **当前活跃行**：`_row` 回退到它的上一行，`_cut` 恢复成换行前保存的
+          前缀（`prev_cut`，可能比上一行的可见正文更长）。下一段的累积全文
+          才会从正确位置剥前缀，不会把已经显示过的正文重抄一遍。
+        * **历史行**（后面已经另起了新行）：只把链上指向它的回退引用接到它的
+          上一行，`_row` 与 `_cut` **都不动**——当前活跃行还在说新内容。
+
+        不满足条件（找不到行、或不在当前回退链上）返回 `None`，不动状态。
+        返回被撤的行号；段映射一并清掉，同一确认重复到达不会再撤一次。
+        """
+        row_id = self._seg_row.get(seg_id)
+        if row_id is None:
+            return None
+        target = self._find_row(row_id)
+        if target is None:
+            return None
+        if target is self._row:
+            self._row = target.prev
+            self._cut = target.prev_cut
+        else:
+            cur = self._row
+            while cur is not None:
+                if cur.prev is target:
+                    cur.prev = target.prev
+                    cur.prev_cut = target.prev_cut
+                    break
+                cur = cur.prev
+        for k, v in list(self._seg_row.items()):
+            if v == row_id:
+                self._seg_row.pop(k, None)
+        return row_id
+
+    def only_segment(self, row_id: int, seg_id: int) -> bool:
+        """这一行是不是**只由这一段**产生（整行撤销的第三个条件）。
+
+        同一行可能由多个音频段拼成；只要还有别的段向它贡献过内容，就不能
+        整行删掉。看 `owners` 的历史归属，不看会改指向的 `_seg_row`。
+        """
+        target = self._find_row(row_id)
+        return target is not None and target.owners == {seg_id}
+
+    def _find_row(self, row_id: int) -> Row | None:
+        cur = self._row
+        while cur is not None:
+            if cur.id == row_id:
+                return cur
+            cur = cur.prev
+        return None
+
+    def commit(
+        self,
+        seg_id: int,
+        text: str,
+        *,
+        cut: bool = False,
+        link: int | None = None,
+        confirmed: bool = False,
+    ) -> tuple[int, str, bool]:
         """这一段定稿了。返回（行号，整行文本，这一行是否收口）。
 
         `cut=True` 表示这一刀是**本地硬切**（到 `max_segment_s` 了），不是云端
@@ -769,7 +1520,7 @@ class RowAssembler:
         封行时还要把 `_cut` 记下来：累积型识别器下一包还是整段全文，
         新行得从这之后开始，不能把整段重抄一遍。
         """
-        row = self._ensure(seg_id, text, final=True)
+        row = self._ensure(seg_id, text, final=True, link=link)
         row.rev += 1
         closed, hard = self._close_state(row, row.full)
         # 已经硬切过的行不许退回"可续写"：迟到定稿会再 commit 一次（同一个 seg），
@@ -778,9 +1529,19 @@ class RowAssembler:
         if row.hard or cut:
             closed, hard = True, True
         row.closed, row.hard = closed, hard
-        if hard:
+        # `_cut` 是**当前连接活跃行**的切分水位；旧连接的历史行不能改它，
+        # 否则新连接下一段会从旧正文后面剥字（A 的反例）。
+        # 一行几句：**真句末收口也要记水位**——下一句另起一行时，累积型识别器
+        # 还会把这一句的全文再给一遍，没有水位就会整段重抄。
+        if hard and row is self._row:
             # 记下云端这一版全文：下一行要从此之后开始，不能重抄
             self._cut = text
+        if confirmed:
+            # 真定稿是权威状态：正文、分段边界、游标一起留档，
+            # 空增量纠正时按它整体回滚（partial 的预览不能留在 parts 里）。
+            row.confirmed_full = row.full
+            row.confirmed_parts = list(row.parts)
+            row.confirmed_tail_from = row.tail_from
         return row.id, row.full, closed
 
     def close(self) -> None:

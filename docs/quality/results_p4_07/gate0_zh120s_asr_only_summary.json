@@ -1,0 +1,123 @@
+{
+  "rows": 44,
+  "rows_measurable": 38,
+  "rows_born_by_final": 6,
+  "rows_with_draft_shown": 0,
+  "rows_with_final_mt_shown": 0,
+  "rows_mt_unpaired": 0,
+  "l4_not_applicable": {
+    "born_by_final": 6,
+    "no_onset": 0
+  },
+  "l4_failed": {
+    "no_translation": 38,
+    "no_readable": 0
+  },
+  "placeholder_only": 0,
+  "clock_ok": true,
+  "clock_reason": "",
+  "clock_slope": 1.0,
+  "clock_samples": 6000,
+  "dropped_frames": 0,
+  "lag_max_ms": 29.7,
+  "errors": [],
+  "metrics": {
+    "L1_first_char_ms": {
+      "n": 38,
+      "eligible": 38,
+      "p50": 400.6,
+      "p90": 1324.7,
+      "p95": 1541.4,
+      "max": 4300.4,
+      "mean": 620.0
+    },
+    "L2_stable_ms": {
+      "n": 33,
+      "eligible": 38,
+      "p50": 420.3,
+      "p90": 1244.8,
+      "p95": 1992.1,
+      "max": 4300.4,
+      "mean": 675.6
+    },
+    "L3_final_ms": {
+      "n": 44,
+      "eligible": 44,
+      "p50": -19.3,
+      "p90": -17.8,
+      "p95": -16.9,
+      "max": 2351.8,
+      "mean": 34.8
+    },
+    "L3p_placeholder_ms": {
+      "n": 0,
+      "eligible": 44,
+      "failed": 44,
+      "p50": null
+    },
+    "L4_mt_first_ms": {
+      "n": 0,
+      "eligible": 38,
+      "failed": 38,
+      "p50": null
+    },
+    "L6_paint_after_partial_ms": {
+      "n": 0,
+      "eligible": 38,
+      "failed": 38,
+      "p50": null
+    },
+    "L3_minus_engine_ms": {
+      "n": 44,
+      "eligible": 44,
+      "p50": -19.3,
+      "p90": -17.8,
+      "p95": -16.9,
+      "max": 20.1,
+      "mean": -18.2
+    },
+    "R1_prefix_stable": {
+      "n": 37,
+      "eligible": 37,
+      "p50": 1.0,
+      "p90": 1.0,
+      "p95": 1.0,
+      "max": 1.0,
+      "mean": 0.8,
+      "rewritten": 19,
+      "compared": 168
+    },
+    "R2_final_rewrites": {
+      "n": 1,
+      "eligible": 1,
+      "p50": 1.0,
+      "p90": 1.0,
+      "p95": 1.0,
+      "max": 1,
+      "mean": 1.0
+    }
+  },
+  "mt": {
+    "jobs": 0,
+    "drafts": 0,
+    "errors": 0,
+    "wait_p50": null,
+    "wait_p95": null,
+    "call_p50": null,
+    "call_p95": null
+  },
+  "provider": "volc",
+  "mt_provider": "baidu",
+  "src": "zh",
+  "dst": "",
+  "clip": "zh-l1-120s.wav",
+  "clip_dur": 120.0,
+  "pacing": "realtime",
+  "round": 1,
+  "drain_ok": true,
+  "drain_ms": 651.8,
+  "drain_budget_ms": 20000.0,
+  "evidence_ok": true,
+  "log_records": 0,
+  "evidence_complete": true
+}

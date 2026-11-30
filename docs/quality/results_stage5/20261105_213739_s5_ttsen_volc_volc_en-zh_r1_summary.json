@@ -1,0 +1,143 @@
+{
+  "rows": 11,
+  "rows_measurable": 11,
+  "rows_born_by_final": 0,
+  "rows_with_draft_shown": 0,
+  "rows_with_final_mt_shown": 3,
+  "rows_mt_unpaired": 0,
+  "l4_not_applicable": {
+    "born_by_final": 0,
+    "no_onset": 0
+  },
+  "l4_failed": {
+    "no_translation": 8,
+    "no_readable": 0
+  },
+  "placeholder_only": 0,
+  "clock_ok": false,
+  "clock_reason": "dropped_frames",
+  "clock_slope": 1.0,
+  "clock_samples": 5029,
+  "dropped_frames": 895,
+  "lag_max_ms": 29861.3,
+  "errors": [
+    "mt:百度翻译请求失败：ConnectError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1032)",
+    "mt:百度翻译请求失败：ConnectTimeout: _ssl.c:1015: The handshake operation timed out",
+    "mt:百度翻译请求失败：ConnectTimeout: _ssl.c:1015: The handshake operation timed out",
+    "mt:百度翻译请求失败：ConnectError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1032)",
+    "asr:火山推送音频失败：ConnectionResetError: [Errno 10054] 远程主机强迫关闭了一个现有的连接。"
+  ],
+  "metrics": {
+    "L1_first_char_ms": {
+      "n": 11,
+      "eligible": 11,
+      "p50": 420.5,
+      "p90": 1280.1,
+      "p95": 2750.5,
+      "max": 4220.9,
+      "mean": 914.9
+    },
+    "L2_stable_ms": {
+      "n": 7,
+      "eligible": 11,
+      "p50": 1120.3,
+      "p90": 2552.3,
+      "p95": 3386.6,
+      "max": 4220.9,
+      "mean": 1426.1
+    },
+    "L3_final_ms": {
+      "n": 11,
+      "eligible": 11,
+      "p50": -19.5,
+      "p90": -18.8,
+      "p95": -18.6,
+      "max": -18.3,
+      "mean": -19.4
+    },
+    "L3p_placeholder_ms": {
+      "n": 0,
+      "eligible": 11,
+      "failed": 11,
+      "p50": null
+    },
+    "L4_mt_first_ms": {
+      "n": 3,
+      "eligible": 11,
+      "p50": 29969.6,
+      "p90": 58859.1,
+      "p95": 62470.3,
+      "max": 66081.5,
+      "mean": 39785.0,
+      "failed": 8
+    },
+    "L5_mt_final_ms": {
+      "n": 3,
+      "eligible": 3,
+      "p50": 21944.1,
+      "p90": 28012.4,
+      "p95": 28771.0,
+      "max": 29529.5,
+      "mean": 19611.4
+    },
+    "L6_paint_after_partial_ms": {
+      "n": 0,
+      "eligible": 11,
+      "failed": 11,
+      "p50": null
+    },
+    "L6_paint_after_mt_ms": {
+      "n": 0,
+      "eligible": 3,
+      "failed": 3,
+      "p50": null
+    },
+    "L3_minus_engine_ms": {
+      "n": 11,
+      "eligible": 11,
+      "p50": -19.5,
+      "p90": -18.8,
+      "p95": -18.6,
+      "max": -18.3,
+      "mean": -19.4
+    },
+    "R1_prefix_stable": {
+      "n": 7,
+      "eligible": 7,
+      "p50": 0.9,
+      "p90": 1.0,
+      "p95": 1.0,
+      "max": 1.0,
+      "mean": 0.9,
+      "rewritten": 4,
+      "compared": 44
+    },
+    "R2_final_rewrites": {
+      "n": 6,
+      "eligible": 6,
+      "p50": 0.0,
+      "p90": 1.0,
+      "p95": 1.0,
+      "max": 1,
+      "mean": 0.3
+    }
+  },
+  "mt": {
+    "jobs": 8,
+    "drafts": 0,
+    "errors": 5,
+    "wait_p50": 10433.8,
+    "wait_p95": 21029.7,
+    "call_p50": 10022.9,
+    "call_p95": 17020.6
+  },
+  "provider": "volc",
+  "mt_provider": "baidu",
+  "src": "en",
+  "dst": "zh",
+  "clip": "en.wav",
+  "pacing": "realtime",
+  "round": 1,
+  "evidence_ok": true,
+  "log_records": 0
+}

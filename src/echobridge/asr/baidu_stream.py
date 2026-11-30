@@ -36,7 +36,7 @@ class BaiduRealtimeAsr:
 
     def __init__(self, asr: AsrConfig, baidu: BaiduConfig, on_error=None) -> None:
         if not baidu.ready():
-            raise RuntimeError("百度账号未配置：请先在「设置 → 账号与密钥」里填 AppID / API Key")
+            raise RuntimeError("百度语音账号未配置：请在「设置 → 语音识别」中选择「百度实时」，填写 AppID 和 API Key")
         self.asr = asr
         self.baidu = baidu
         self.on_error = on_error or (lambda msg: None)

@@ -8,7 +8,7 @@
   - final 引擎负责"最后是对的"，落句时用它的结果覆盖草稿，翻译也基于它。
 用户看到的是"字幕瞬间出现、随后自动纠正"，这是单引擎做不到的。
 
-成员按角色配置，未配置则默认 sherpa_online(草稿) + baidu(定稿)。
+成员按角色配置，未配置则默认由百度同时提供草稿和定稿。
 任何成员构建失败只跳过该成员，不影响其它成员——单个供应商挂掉不该拖垮整块功能。
 """
 
@@ -53,8 +53,7 @@ class EnsembleAsr:
         self._decode_ms = 0.0
 
         specs = cfg.asr.members or [
-            {"provider": "sherpa_online", "role": ROLE_DRAFT},
-            {"provider": "baidu", "role": ROLE_FINAL},
+            {"provider": "baidu", "role": ROLE_BOTH},
         ]
         for spec in specs:
             provider = str(spec.get("provider", "")).strip()

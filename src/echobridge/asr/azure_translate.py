@@ -36,12 +36,16 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
+from collections import deque
 
 import numpy as np
 
+from ..audio.vad import _db
 from ..config import AppConfig, AzureConfig
+from ..subtitle import is_prefix_version, open_tail
 from .base import end_piece, join_text
 
 MIN_SECONDS = 0.4
@@ -77,11 +81,88 @@ def _to_pcm16(chunk: np.ndarray) -> bytes:
     return (pcm * 32767.0).astype("<i2").tobytes()
 
 
+_ZH_UNFINISHED_END = re.compile(r"(?:是|与|和|把|被|由|从|给|因为|如果|虽然|但是|不过)[，、；：\s]*$")
+_ZH_EN_SILENCE_MS = 480
+_ZH_EN_MAX_PHRASE_MS = 20_000
+_PAUSE_MAX_PHRASE_MS = 24_000
+
+
+class _PauseBoundary:
+    """跟踪真实停顿，供双语草稿分组和云端收口使用。"""
+
+    def __init__(self, source_language: str = "zh") -> None:
+        self._source_language = source_language
+        self._peak_db = -120.0
+        self._quiet_s = 0.0
+        self._background_pause_s = 0.0
+        self._background_peak_db = -120.0
+        self._requested_at = -1.0
+        self._position = 0.0
+        self._quiet_spans: deque[tuple[float, float]] = deque(maxlen=12)
+
+    def observe(self, samples: np.ndarray, seconds: float) -> None:
+        db = _db(samples)
+        # 录音和麦克风的音量差异很大，用近期声音峰值衡量相对停顿。
+        self._peak_db = max(db, self._peak_db - 4.0 * seconds)
+        # 接近数字静音的填充帧留给 SDK 自然收尾，避免再请求一次产生尾部短包。
+        quiet_before = self._quiet_s
+        self._position += seconds
+        audible = db > -90.0
+        self._quiet_s = quiet_before + seconds if audible and db <= self._peak_db - 13.0 else 0.0
+        if self._source_language == "zh":
+            # 先确认有明显回落，再以停顿前的音量为参照。持续背景声的小幅波动
+            # 不会反复清零停顿。短停顿和界面分句仍使用原有的严格信号。
+            if not self._background_pause_s:
+                self._background_peak_db = self._peak_db
+            drop = 10.0 if self._background_pause_s else 13.0
+            self._background_pause_s = (self._background_pause_s + seconds
+                                        if audible and db <= self._background_peak_db - drop else 0.0)
+        if self._quiet_s >= 0.14:
+            if quiet_before < 0.14:
+                self._quiet_spans.append((self._position - self._quiet_s, self._quiet_s))
+            else:
+                self._quiet_spans[-1] = (self._quiet_spans[-1][0], self._quiet_s)
+
+    def pause_ms(self, draft_end: float) -> int:
+        return max((round(span * 1000) for start, span in self._quiet_spans
+                    if abs(draft_end - start) <= 0.16), default=0)
+
+    def ready(self, position: float, start: float, draft_end: float, source: str, target: str) -> bool:
+        age = position - start
+        # 英文快讲时，短停顿仍要求较新的双语草稿。安静持续得更久，
+        # 可以在同一停顿里先提交已收到的音频，让 Azure 原地补全最后几个词。
+        draft_limit = 2.0 if self._source_language == "en" and self._quiet_s >= 0.32 else 1.35
+        long_phrase_pause = (
+            self._source_language == "zh" and age >= 16.0 and self._background_pause_s >= 0.75
+            and abs(draft_end - (position - self._background_pause_s)) <= 0.45
+        )
+        return (
+            start >= 0 and (self._quiet_s >= 0.24 or long_phrase_pause)
+            and 12.0 <= age < _PAUSE_MAX_PHRASE_MS / 1000 - 0.5
+            and start >= self._requested_at - 0.15
+            # 草稿落后较多时，它的句尾不一定还是刚才听到的句尾。
+            and draft_end > start and 0 <= position - draft_end <= draft_limit
+            and bool(source and target)
+            and not self._unfinished(source)
+        )
+
+    def _unfinished(self, text: str) -> bool:
+        if self._source_language == "en":
+            return open_tail(text.rstrip(".!?… ") + ".")
+        return bool(_ZH_UNFINISHED_END.search(text.rstrip("。！？.!? ")))
+
+    def requested(self, position: float) -> None:
+        self._requested_at = position
+        self._quiet_s = 0.0
+        self._background_pause_s = 0.0
+
+
 class AzureTranslateAsr:
     """识别 + 翻译一体。原文走 accept/result，译文走 take_translation。"""
 
     name = "azure_translate"
     provides_translation = True  # 告诉引擎：译文我自己给，别派 mt 任务
+    uses_server_turns = True
     preferred_max_segment_s = 20.0
 
     def __init__(
@@ -133,42 +214,63 @@ class AzureTranslateAsr:
         self.on_error = on_error or (lambda m: None)
         self._lock = threading.Lock()
         self._partial = ""
-        self._partial_mt = ""     # 中间译文：Azure 在 recognizing 事件里已经给了不完整的译文
-        self._mt_delivered = ""   # 已经交给定稿的译文。Azure 的中间译文是**跨段累积**的，
-                                  # 定稿时要用它剥出"这一句新增的部分"，否则每段都挂着全文译文
+        self._partial_mt = ""
+        self._partial_off = -1.0
+        self._partial_end_s = -1.0
+        self._drafts: dict[tuple[int, float], tuple[str, str]] = {}
+        self._snapshot = ("", "")
+        self._snapshot_pause = 0
+        self._snapshot_is_final = False
         self._last_translation = ""
         self._samples = 0
         self._sr = max(1, int(samplerate))
         self._fed_s = 0.0          # 已推给云端的音频秒数，用来给每句算音频起点
         self._decode_ms = 0.0
         self._closed = False
-        # SDK 有个坑：收到一次 final 之后就不再发 recognizing（中间结果）。
-        # 不重启会话，第一句之后的每句话都只会在整句读完时「一次性冒出来」。
-        # 这里只记时间戳，真正的 stop/start 放到 accept() 里做（见 _maybe_rearm）。
-        self._rearm_at = 0.0
 
         # —— 句子归属：每句一段音频，final 靠 offset 认领 ——
         self._seg_id = 0
         self._seg_start_s: dict[int, float] = {}
         self._finals: dict[int, list[tuple[float, str, str]]] = {}
+        self._ends: dict[int, float] = {}
+        self._handoff_s: float | None = None
         self._claimed: set[int] = set()   # 已被引擎取走过的句号
         self._sink = None                 # 迟到 final 的回调：cb(seg_id, 原文, 译文)
 
         cfg = SpeechTranslationConfig(subscription=az.api_key, region=az.region)
         cfg.speech_recognition_language = LOCALE.get(src, src)
         cfg.add_target_language(self.target_locale)
-        # 云端断句阈值必须跟本地 VAD 对齐，否则云端先切一刀、本地后切一刀，
-        # 一句话变成两个 final，落句只能拿到前半句（详见 engine._resolve_silence）。
+        self._pause_boundary = _PauseBoundary(src) if {src, dst} == {"zh", "en"} else None
+        self._commit_on_pause = False
+        if (self._pause_boundary is not None and segment_silence_ms > 0
+                and az.region.strip().lower() == "eastasia"
+                and hasattr(sp_audio.PushAudioInputStream, "commit")):
+            try:
+                # 该预览功能需要部署支持。此区域的翻译会话已验证会返回双语和确认令牌。
+                cfg.set_service_property(
+                    "setfeature", "forcecommit", speechsdk.ServicePropertyChannel.UriQueryParameter,
+                )
+                self._commit_on_pause = True
+            except (AttributeError, RuntimeError, ValueError):
+                pass
+        # 本地 VAD 负责开口和静音兜底，句段由同一个 SDK 会话判定。
         if segment_silence_ms > 0:
             try:
                 cfg.set_property(
                     speechsdk.PropertyId.Speech_SegmentationSilenceTimeoutMs,
                     str(int(segment_silence_ms)),
                 )
+                if (src == "zh" and dst == "en") or self._commit_on_pause:
+                    # 无合适停顿时仍用同一个 SDK 会话兜住最长话段。
+                    max_phrase_ms = _PAUSE_MAX_PHRASE_MS if self._commit_on_pause else _ZH_EN_MAX_PHRASE_MS
+                    cfg.set_property(speechsdk.PropertyId.Speech_SegmentationStrategy, "Time")
+                    cfg.set_property(speechsdk.PropertyId.Speech_SegmentationMaximumTimeMs,
+                                     str(max_phrase_ms))
             except Exception as e:
                 self.on_error(f"云端断句阈值设置失败（用默认 500ms）：{e}")
 
-        self._stream = sp_audio.PushAudioInputStream()
+        fmt = sp_audio.AudioStreamFormat(samples_per_second=self._sr, bits_per_sample=16, channels=1)
+        self._stream = sp_audio.PushAudioInputStream(stream_format=fmt)
         audio_cfg = sp_audio.AudioConfig(stream=self._stream)
         self._rec = TranslationRecognizer(translation_config=cfg, audio_config=audio_cfg)
 
@@ -190,13 +292,22 @@ class AzureTranslateAsr:
     def set_segment(self, seg_id: int) -> None:
         """引擎开口时调用：之后的音频归这一句。"""
         with self._lock:
+            previous = self._seg_id
             self._seg_id = int(seg_id)
-            self._seg_start_s[self._seg_id] = self._fed_s
+            self._seg_start_s[self._seg_id] = self._fed_s if self._handoff_s is None else self._handoff_s
+            if self._partial and self._partial_off >= 0 and self._seg_for_offset(self._partial_off) == self._seg_id:
+                candidate = self._drafts.pop((previous, self._partial_off), None)
+                if candidate is not None:
+                    self._drafts[(self._seg_id, self._partial_off)] = candidate
+            self._handoff_s = None
             if len(self._seg_start_s) > 96:
                 for k in sorted(self._seg_start_s)[:-48]:
                     self._seg_start_s.pop(k, None)
                     self._finals.pop(k, None)
+                    self._ends.pop(k, None)
                     self._claimed.discard(k)
+            self._drafts = {key: value for key, value in self._drafts.items()
+                            if key[0] in self._seg_start_s}
 
     def bind_final_sink(self, cb) -> None:
         """注册迟到 final 的回调（引擎落句时没等到、后来才到的那些）。"""
@@ -204,8 +315,8 @@ class AzureTranslateAsr:
 
     def _seg_for_offset(self, off_s: float) -> int:
         """按音频偏移找句子。offset 是这段语音在本会话音频流里的起点（秒）。"""
-        for sid in sorted(self._seg_start_s, reverse=True):
-            if off_s + 0.08 >= self._seg_start_s[sid]:
+        for sid in reversed(self._seg_start_s):
+            if off_s + 0.06 >= self._seg_start_s[sid]:
                 return sid
         return self._seg_id
 
@@ -215,10 +326,7 @@ class AzureTranslateAsr:
         **不能只按 `self.target_locale` 取**：Azure 回这个字典的键并不总是
         我们设进去的那个串（实测 `add_target_language("zh-Hans")` 之后，
         `recognized` 里可能给 `zh-CN`，甚至给的是源语言那一条）。
-        按 key 取不到就退回"第一个非空值"——我们只加了一个目标语言，
-        字典里最多也就一两条，取错了比整句译文空白强。
-
-        这条也是微软官方示例的写法：`for language, translation in result.translations.items()`。
+        按 key 取不到时只接受目标语种的地区变体，避免把原文当译文。
         """
         try:
             tr = dict(tr or {})
@@ -227,8 +335,9 @@ class AzureTranslateAsr:
         for key in (self.target_locale, self.target):
             if key and tr.get(key):
                 return str(tr[key])
-        for v in tr.values():
-            if v:
+        base = self.target_locale.lower().split("-")[0]
+        for key, v in tr.items():
+            if v and str(key).lower().split("-")[0] == base:
                 return str(v)
         return ""
 
@@ -244,8 +353,16 @@ class AzureTranslateAsr:
         ordered = sorted(items, key=lambda x: x[0])
         return (
             AzureTranslateAsr._join([end_piece(s) for _, s, _ in ordered if s]),
-            AzureTranslateAsr._join([end_piece(t) for _, _, t in ordered if t]),
+            AzureTranslateAsr._join([end_piece(t) for _, _, t in ordered])
+            if all(t for _, _, t in ordered) else "",
         )
+
+    @staticmethod
+    def _offset(result) -> float:
+        try:
+            return float(result.offset) / 1e7
+        except (AttributeError, TypeError, ValueError):
+            return -1.0
 
     # ------------------------------------------------------------------ 事件
     def _on_recognizing(self, evt) -> None:
@@ -259,10 +376,24 @@ class AzureTranslateAsr:
             mt = self._pick_translation(evt.result.translations)
         except Exception:
             mt = ""
+        if not text.strip():
+            return
+        off = self._offset(evt.result)
         with self._lock:
-            self._partial = text
+            seg = self._seg_for_offset(off) if off >= 0 else self._seg_id
+            if off >= 0 and off < self._partial_off:
+                # Azure 会把正在说的这句的起点向前校正。只有仍归当前、尚未定稿的
+                # 这一段时才收，上一段迟到的草稿不能把当前稿拉回去。
+                if (seg != self._seg_id or self._seg_for_offset(self._partial_off) != seg
+                    or off < self._ends.get(seg, 0.0)):
+                    return
+            if any(pos == off and (pos >= 0 or src == text) for pos, src, _ in self._finals.get(seg, ())):
+                return
             if mt:
-                self._partial_mt = mt
+                self._drafts[(seg, off)] = (text, mt)
+            if seg not in self._claimed or self._handoff_s is not None and off >= self._handoff_s:
+                self._partial, self._partial_mt, self._partial_off = text, mt, off
+                self._partial_end_s = off + float(getattr(evt.result, "duration", 0) or 0) / 1e7
 
     def _on_recognized(self, evt) -> None:
         sdk = self._sdk
@@ -278,42 +409,32 @@ class AzureTranslateAsr:
                     dst = self._pick_translation(evt.result.translations).strip()
                 except Exception:
                     dst = ""
-                if not dst:
-                    # **recognized 事件里 Azure 基本不带译文**：草稿（recognizing）
-                    # 一路都有，定稿却只回原文，主面板就成了"原文一块块长、译文整段空白"。
-                    # 定稿这一刻用中间译文补上，但要**剥掉前面已经交付过的部分**：
-                    # Azure 的中间译文是跨段累积的（本地切段它不认），
-                    # 直接用会让第 1 段挂上最后一句的译文。
-                    with self._lock:
-                        mt = self._partial_mt.strip()
-                        done = self._mt_delivered
-                        if done and mt.startswith(done):
-                            dst = mt[len(done) :].strip()
-                        else:
-                            dst = mt
-                        if mt:
-                            self._mt_delivered = mt
-                try:
-                    off = float(evt.result.offset) / 1e7
-                except Exception:
-                    off = -1.0
-                if off < 0:
-                    with self._lock:
-                        seg = self._seg_id
-                else:
-                    with self._lock:
-                        seg = self._seg_for_offset(off)
+                if not src:
+                    return
+                off = self._offset(evt.result)
                 with self._lock:
-                    if src or dst:
-                        bucket = self._finals.setdefault(seg, [])
-                        bucket.append((off, src, dst))
-                        full_src, full_dst = self._merge(bucket)
+                    seg = self._seg_for_offset(off) if off >= 0 else self._seg_id
+                    if not dst:
+                        for (p_seg, p_off), (p_src, p_dst) in reversed(self._drafts.items()):
+                            if (p_seg == seg and abs(p_off - off) <= 0.12
+                                and is_prefix_version(p_src, src) and is_prefix_version(src, p_src)):
+                                dst = p_dst
+                                break
+                    bucket = self._finals.setdefault(seg, [])
+                    for index, (old_off, old_src, old_dst) in enumerate(bucket):
+                        if old_off == off and (off >= 0 or old_src == src):
+                            bucket[index] = (off, src, dst or (old_dst if old_src == src else ""))
+                            break
                     else:
-                        full_src = full_dst = ""
-                    self._partial = ""
-                    if src or dst:
-                        # 定稿了，但会话已经"哑"了：记下来让 accept() 去重启
-                        self._rearm_at = time.perf_counter()
+                        bucket.append((off, src, dst))
+                    full_src, full_dst = self._merge(bucket)
+                    end = off
+                    if off >= 0:
+                        end = off + float(getattr(evt.result, "duration", 0) or 0) / 1e7
+                        self._ends[seg] = max(self._ends.get(seg, 0.0), end)
+                    partial_seg = self._seg_for_offset(self._partial_off) if self._partial_off >= 0 else self._seg_id
+                    if partial_seg == seg and (self._partial_off < end or self._partial_off <= off + 0.12):
+                        self._partial = self._partial_mt = ""
                     late = seg in self._claimed
                 # 这一句引擎已经发过字幕了 → 迟到的新 final 直接回调去修正
                 if late and self._sink and (full_src or full_dst):
@@ -321,9 +442,6 @@ class AzureTranslateAsr:
                         self._sink(seg, full_src, full_dst)
                     except Exception:
                         pass
-            elif reason == sdk.ResultReason.NoMatch:
-                with self._lock:
-                    self._partial = ""
         except Exception as e:
             self.on_error(f"翻译结果处理异常：{e}")
 
@@ -346,126 +464,114 @@ class AzureTranslateAsr:
 
     # ------------------------------------------------------------------ 接口
     def reset(self) -> None:
-        with self._lock:
-            self._partial = ""
-            self._partial_mt = ""
-            self._samples = 0
+        # SDK 可能已经送来下一句草稿，音频段换号不清除它。
+        self._samples = 0
 
     def _display_locked(self) -> str:
-        """本段到目前为止的完整原文 = 已定稿的几句 + 当前句的临时结果。
+        return self._pair_locked()[0]
 
-        只回 `_partial` 会导致：云端每定稿一句就把 `_partial` 清空，下一句的
-        前几个字一来，字幕就从整段缩成这几个字——长段朗读时表现为反复闪现，
-        直到整段结束、`take_final` 把桶里所有片段合并，全文才一次性出现。
-        """
-        bucket = self._finals.get(self._seg_id) or []
-        done = self._merge(bucket)[0] if bucket else ""
-        if self._partial:
-            return join_text([done, self._partial])
-        return done.strip()
+    def _pair_locked(self) -> tuple[str, str]:
+        bucket = self._finals.get(self._seg_id)
+        if bucket:
+            return self._merge(bucket)
+        if self._partial_off >= 0 and self._seg_for_offset(self._partial_off) != self._seg_id:
+            return "", ""
+        return self._partial, self._partial_mt
 
-    def _maybe_rearm(self, delay_s: float = 0.3) -> None:
-        """定稿之后重启一次连续识别会话。
-
-        Azure SDK 在收到 final 后就不再发 recognizing：不重启的话，第二句起
-        没有任何中间结果，字幕只能等整句读完"一次性冒出来"。
-
-        为什么放在 accept()：这里没有别的线程往音频流里写，stop 能在
-        0.2–0.4 秒内排空；如果放在 SDK 回调里，别的线程还在推流，
-        stop 会一直等，实测能卡十几秒。卡住的这段时间音频留在采集队列里，
-        不会丢，只是 backlog 变大。
-        """
+    def take_sentence_flag(self) -> bool:
         with self._lock:
-            at = self._rearm_at
-            if not at or time.perf_counter() - at < delay_s:
-                return
-            self._rearm_at = 0.0
-        if self._closed:
-            return
-        try:
-            self._rec.stop_continuous_recognition()
-            self._rec.start_continuous_recognition()
-        except Exception as e:
-            self.on_error(f"重启识别会话失败：{type(e).__name__}: {e}")
+            return self._seg_id not in self._claimed and bool(self._finals.get(self._seg_id))
 
     def accept(self, samples: np.ndarray) -> str:
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         self._samples += arr.size
-        self._fed_s += arr.size / self._sr
-        self._maybe_rearm()
+        seconds = arr.size / self._sr
+        self._fed_s += seconds
+        pause = self._pause_boundary
+        if pause is not None and seconds:
+            pause.observe(arr, seconds)
         try:
             self._stream.write(_to_pcm16(arr))
         except Exception as e:
             self.on_error(f"推送音频失败：{type(e).__name__}: {e}")
         with self._lock:
-            return self._display_locked()
+            commit = (
+                pause is not None
+                and self._commit_on_pause
+                and pause.ready(
+                    self._fed_s, self._partial_off, self._partial_end_s, self._partial, self._partial_mt,
+                )
+                and not self._finals.get(self._seg_id)
+                and self._seg_for_offset(self._partial_off) == self._seg_id
+            )
+            self._snapshot = self._pair_locked()
+            self._snapshot_is_final = bool(self._finals.get(self._seg_id)) and self._seg_id not in self._claimed
+            self._snapshot_pause = 0
+            if (pause is not None and self._snapshot[1] and 0 <= self._partial_off < self._partial_end_s
+                    and not self._finals.get(self._seg_id)):
+                self._snapshot_pause = pause.pause_ms(self._partial_end_s)
+        if commit:
+            pause.requested(self._fed_s)
+            try:
+                # 提交已送入的音频，定稿异步返回。后续音频仍沿用同一条流。
+                if not self._stream.commit():
+                    self._commit_on_pause = False
+            except (AttributeError, RuntimeError, ValueError):
+                self._commit_on_pause = False
+        return self._snapshot[0]
 
     def take_final(self, seg_id: int) -> tuple[str, str] | None:
-        """非阻塞取走某一句的 final。没有就返回 None。
-
-        不 pop：这一句后续若还来 final（长句被云端切成几段），
-        累积结果会通过 sink 回调去修正，不会丢。
-        """
+        """取真正的定稿。没到时由引擎用当前草稿占位并等待晚到回包。"""
         with self._lock:
             self._claimed.add(seg_id)
-            items = self._finals.get(seg_id) or []
-            partial = self._partial.strip()
-            partial_mt = self._partial_mt.strip()
-            self._partial = ""
-            self._partial_mt = ""
-            if items:
-                src, dst = self._merge(items)
-                # **recognized 事件里 Azure 常常不给 translations**：草稿（recognizing）
-                # 一路都有译文，定稿却只回原文。结果是原文一块块往上走、译文整段空白
-                # （实测 azure_translate 32 秒：落句 8 条，定稿译文 0 条）。
-                # 拿同一时刻的中间译文兜底——它就是这一段到目前为止的译文。
-                if not dst:
-                    dst = partial_mt
-                if dst:
-                    self._last_translation = dst
-                return src, dst
-            # 一句都没定稿就收句了：用最后那片临时结果顶上，别让整句丢掉
-            if partial:
-                if partial_mt:
-                    self._last_translation = partial_mt
-                return partial, partial_mt
-            return None
+            items = self._finals.get(seg_id)
+            if not items:
+                return None
+            src, dst = self._merge(items)
+            end = self._ends.get(seg_id)
+            last_start = max(off for off, _, _ in items)
+            if end is not None and end > last_start:
+                # 上一句真实的音频尾点可靠。下一句最早那版草稿的起点可能偏晚。
+                self._handoff_s = end
+            elif self._partial_off > last_start + 0.12 and self._partial:
+                self._handoff_s = self._partial_off
+            self._last_translation = dst
+            return src, dst
 
     def result(self) -> str:
-        """同步取本句原文（非阻塞）。保留给引擎的通用路径与工具脚本。"""
+        """诊断工具同步查看原文，未定稿时只返回当前草稿。"""
         t0 = time.perf_counter()
         got = self.take_final(self._seg_id)
-        self._decode_ms = (time.perf_counter() - t0) * 1000
-        if got is not None:
-            self._last_translation = got[1]
-            return got[0].strip()
         with self._lock:
-            out = self._partial
-            self._partial = ""
-            self._last_translation = self._partial_mt
-            self._partial_mt = ""
+            out, self._last_translation = got if got is not None else self._pair_locked()
+        self._decode_ms = (time.perf_counter() - t0) * 1000
         return out.strip()
 
     def take_translation(self) -> str:
-        """取走本句译文（引擎每句只取一次）。"""
         with self._lock:
             out = self._last_translation
             self._last_translation = ""
-        return out
+            return out
 
     def take_partial_translation(self) -> str:
-        """取当前这句的中间译文。**只读不清**。
-
-        以前取走就清空 `_partial_mt`。但引擎是**每帧**都来取草稿的，
-        取走之后这里就空了；等 `recognized` 想把这句的译文补进定稿时，
-        `_partial_mt` 早已被取光——主面板"原文一块块长、译文整段空白"
-        就是这么来的（实测 32 秒：草稿 53 条，定稿译文 0 条）。
-
-        草稿是**覆盖**语义，不是消费语义：engine 那边有
-        `mt != seg.last_draft_mt` 去重，不清空也不会重复发。
-        """
         with self._lock:
             return self._partial_mt
+
+    def take_aligned_partial(self) -> tuple[str, str]:
+        """读取最近一次 accept 返回的同一个原译文快照。"""
+        with self._lock:
+            return self._snapshot
+
+    @property
+    def snapshot_is_final(self) -> bool:
+        """这帧已拿到 SDK 定稿，引擎可直接走定稿发布。"""
+        with self._lock:
+            return self._snapshot_is_final
+
+    def take_partial_pause(self) -> int:
+        """和最近一次双语快照的音频尾点匹配的停顿毫秒数。"""
+        with self._lock:
+            return self._snapshot_pause
 
     @staticmethod
     def _join(parts: list[str]) -> str:
@@ -510,7 +616,12 @@ def build(cfg: AppConfig, on_error=None) -> AzureTranslateAsr:
         # 识别模式不要译文，但翻译接口要求 from≠to（面板在识别模式下会把两者设成一样）。
         # 随便给一个不同的目标语言占位，译文不会被使用。
         target = "zh" if not source.lower().startswith("zh") else "en"
-    silence = int(getattr(cfg.vad, "cloud_silence_ms", 400) or 0)
+    requested = int(getattr(cfg.vad, "cloud_silence_ms", 400) or 0)
+    if source.lower() == "zh" and target.lower() == "en":
+        base = _ZH_EN_SILENCE_MS
+    else:
+        base = 620 if source.lower().startswith(("zh", "yue", "ja", "ko")) else 750
+    silence = min(1000, max(base, requested)) if requested else 0
     return AzureTranslateAsr(
         cfg.azure,
         source=source,

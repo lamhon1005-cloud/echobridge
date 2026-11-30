@@ -69,6 +69,16 @@ def test_is_meaningful_rejects_punct_only():
     assert not is_meaningful("  ")
 
 
+def test_live_caption_units_keep_abbreviations_and_split_unspaced_questions():
+    from echobridge.subtitle import live_caption_units
+
+    short = "Dr. Smith from the U.S. asked about the dosage?What happened next?"
+    assert live_caption_units(short) == [short[:short.index("?What") + 1], "What happened next?"]
+    clause = "When the first clinical trial ended, the team examined every set of patient reports, "
+    text = clause + "they also checked that every record included a complete and consistent medication history"
+    assert live_caption_units(text) == [clause.rstrip(), text[len(clause):]]
+
+
 def test_stable_prefix_drops_volatile_tail():
     assert stable_prefix("你好世界啊") == "你好世"
     assert stable_prefix("hello world foo") == "hello world"
@@ -150,6 +160,25 @@ def test_draft_respects_monotonic_too():
     line.apply_source("ab")               # rev=2
     assert line.apply_translation("甲", 2, draft=True)
     assert not line.apply_translation("甲旧", 1, draft=True)
+
+
+def test_final_stream_preview_is_visible_before_commit_even_on_a_sealed_line():
+    line = Line(1)
+    source = "The valve stays open."
+    rev = line.apply_source(source)
+    line.sealed = True
+    ok, _, _, seq, _ = line.try_accept_translation(
+        "阀门保持", rev, draft=True, source_text=source, preview_request="final",
+    )
+    assert ok and not line.translation and line.mt_rev == -1
+    done, _, _, final_seq, _ = line.try_accept_translation(
+        "阀门保持开启。", rev, draft=False, source_text=source,
+    )
+    assert done and final_seq > seq
+    stale, _, _, _, _ = line.try_accept_translation(
+        "阀门保持", rev, draft=True, source_text=source, preview_request="final",
+    )
+    assert not stale and line.translation == "阀门保持开启。"
 
 
 def test_linebook_prunes_sealed_old_lines():

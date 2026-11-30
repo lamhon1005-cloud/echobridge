@@ -29,6 +29,7 @@ sys.path.insert(0, os.environ.get("ECHOBRIDGE_SRC") or str(HERE / "src"))
 
 from echobridge.audio.util import load_wav  # noqa: E402
 from echobridge.config import AppConfig  # noqa: E402
+from echobridge.drain import stop_and_wait
 from echobridge.engine import Engine  # noqa: E402
 
 
@@ -80,7 +81,7 @@ def main() -> int:
             time.sleep(min(0.005, remain))
     print(f"灌音完成 {time.perf_counter() - t0:.1f}s，等待自然落句…")
     time.sleep(args.tail + 1.5)
-    eng.stop()
+    stop_and_wait(eng)
 
     finals = [e for e in events if e.kind == "final"]
     real = [e for e in finals if not e.meta.get("placeholder")]

@@ -6,7 +6,18 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -22,15 +33,37 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import bench
+from .. import __version__, bench
 from .. import capabilities as caps
-from ..config import AppConfig, MtConfig
+from ..config import AppConfig, MtConfig, LOCAL_MT_MODELS
 from ..events import Event
+from .caption import (
+    CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target, local_caption_groups,
+    store_caption, translation_fits, uses_local_mt,
+)
+from .background import run_background
+from .event_order import RowOrderGuard
+from .icon_library import ui_icon
 from .engines import ENGINE_CHOICES, engine_label
-from .textflow import BLOCK_SENTENCES, align_blocks
-from .theme import PANEL_QSS, style_all_combos
+from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_caption_units
+from .motion import MOTION_MS, enabled
+from .textflow import BLOCK_SENTENCES, AzureSentenceEvidence, align_blocks, align_sentences, azure_sentence_pairs, split_sentences, wrap_lines
+from .theme import CARD, LINE, PANEL_QSS, TEXT_SUB, style_all_combos
 
 MODES = [("语音识别", "asr"), ("同声传译", "interp")]
+PANEL_TITLE = f"EchoBridge 同传台 v{__version__}"
+
+#: 本地翻译下拉：**标签 → 说明**。档位表在 `config.LOCAL_MT_MODELS`，
+#: 这里只负责把标签翻成人话——两边各写一份列表就会漏（旧的写法把
+#: `LOCAL_MT_MODELS[1]` 当 7B，加一档量化就直接错位）。
+LOCAL_MT_LABELS = {
+    "hy-mt3:1.8b-q4": "HY-MT3 1.8B · Q4 极速（推荐）",
+    "hy-mt3:1.8b": "HY-MT3 1.8B · Q8 对照",
+    "hy-mt3:7b": "HY-MT3 7B",
+}
+LOCAL_MT_CHOICES = [
+    (LOCAL_MT_LABELS.get(tag, tag), tag) for tag in LOCAL_MT_MODELS
+]
 
 
 def _line_spot(text: str, offset: int) -> tuple[int, int] | None:
@@ -102,12 +135,16 @@ class SegmentItem(QWidget):
     分开设会把上一次的 font-size 冲掉（原来定稿/草稿切换时字号会跳就是这个原因）。
     """
 
-    def __init__(self, seg_id: int, font_px: int = 15) -> None:
+    _SRC_PLACEHOLDER_COLOR = "#a9b3c2"
+    _DST_DRAFT_COLOR = "#7d8b9e"
+    _DST_FINAL_COLOR = "#141a23"
+
+    def __init__(self, seg_id: int, font_px: int = 15, source_font_px: int = 13) -> None:
         super().__init__()
         self.seg_id = seg_id
         self.font_px = max(11, int(font_px))
         self._src_color = ""
-        self._dst_color = "#141a23"
+        self._dst_color = self._DST_FINAL_COLOR
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 8, 0, 10)
         lay.setSpacing(6)      # 原文与译文之间留一口气，贴太紧读起来像一段
@@ -127,41 +164,88 @@ class SegmentItem(QWidget):
         line.setFixedHeight(1)
         line.setStyleSheet("background:#f1f3f7;")
         lay.addWidget(line)
-        self.apply_font(self.font_px)
-        # 基准探针：只在显式打开时安装（关掉连过滤器都不装，零开销）。
-        # 量的是**绘制事件开始**的时刻，不等于屏幕光子——报告里两者分开写。
+        self.apply_font(self.font_px, source_font_px)
+        #: 基准探针：只在显式打开时安装（关掉连过滤器都不装，零开销）。
+        #: 量的是**绘制事件开始**的时刻，不等于屏幕光子——报告里两者分开写。
+        #: `_probe[which]` = 这一版的身份（rev / 显示版本号 / 全文指纹 / 行级状态）。
+        #: 关键：改写关系在**绘制那一刻**、对着**上一次真正画出来的版本**算，
+        #: 不能对着"上一次设置过的版本"算——中间那版可能一次都没画出来。
+        self._probe: dict[str, dict | None] = {"src": None, "dst": None}
+        self._painted: dict[str, tuple[str, str]] = {}
         if bench.ENABLED:
             self.src.installEventFilter(self)
             self.dst.installEventFilter(self)
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802 (Qt 命名)
         if ev.type() == QEvent.Type.Paint:
-            which = "src" if obj is self.src else ("dst" if obj is self.dst else "")
-            if which:
-                bench.note("paint", row=self.seg_id, which=which)
+            if obj is self.src:
+                self._note_block_paint("src", (self.src.text(), self._src_color))
+            elif obj is self.dst:
+                self._note_block_paint("dst", (self.dst.text(), self._dst_color))
         return super().eventFilter(obj, ev)
 
-    def apply_font(self, px: int) -> None:
+    def _note_block_paint(self, which: str, appearance: tuple[str, str]) -> None:
+        self._painted[which] = appearance
+        probe = self._probe[which]
+        if probe is None:
+            return
+        pending = probe["pending"]
+        block = id(self)
+        if pending.get(block) != appearance:
+            return
+        del pending[block]
+        if not pending:
+            self._note_paint(which)
+
+    def _note_paint(self, which: str) -> None:
+        """新版需要绘制的块已到齐，与上一条确认过的整行版本比较。"""
+        probe = self._probe.get(which)
+        if not probe:
+            return
+        state = probe.get("state")
+        if not isinstance(state, dict):
+            return
+        ver = int(probe.get("v") or 0)
+        if not ver or ver == state.get("v"):
+            return
+        text = probe.get("text", "")
+        op = bench.display_op(state.get("text", ""), text)
+        state["v"] = ver
+        state["text"] = text
+        payload = {k: v for k, v in probe.items() if k not in ("state", "text", "pending")}
+        # `op="same"` 仍然要记账：草稿定稿化时文本可能一字不差，但 `kind`
+        # 从 draft 变成 final——这一版必须能被 L6 按 `kind=final` 配到。
+        # 改写率统计会自动剔除 `same`（见 `displayed_rewrite_counts`）。
+        bench.note("paint", row=self.seg_id, which=which, op=op, **payload)
+
+    def apply_font(self, px: int, source_px: int) -> None:
+        self.source_font_px = max(11, min(40, int(source_px)))
         self.font_px = max(11, min(40, int(px)))
         self._style_src()
         self._style_dst()
+        # Newly inserted widgets can still have the old stylesheet font until
+        # their first paint. Measure this reflow with the selected size.
+        for label, size in ((self.src, self.source_font_px), (self.dst, self.font_px)):
+            label.ensurePolished()
+            if label.font().pixelSize() != size:
+                label.style().polish(label)
         self._fit_key = None        # 字号变了，高度必须重算
 
     def _style_src(self) -> None:
         color = f"color:{self._src_color};" if self._src_color else ""
-        size = max(11, int(round(self.font_px * 0.88)))
+        size = self.source_font_px
         # 字号必须同时落到 QFont 上：`heightForWidth()` 读的是 QFont，
         # 只写 stylesheet 的话它还在按默认字号算行高，算出来偏矮、末行被裁。
+        self.src.setStyleSheet(f"{color}font-size:{size}px;")
         f = QFont(self.src.font())
         f.setPixelSize(size)
         self.src.setFont(f)
-        self.src.setStyleSheet(f"{color}font-size:{size}px;")
 
     def _style_dst(self) -> None:
+        self.dst.setStyleSheet(f"color:{self._dst_color};font-size:{self.font_px}px;")
         f = QFont(self.dst.font())
         f.setPixelSize(self.font_px)
         self.dst.setFont(f)
-        self.dst.setStyleSheet(f"color:{self._dst_color};font-size:{self.font_px}px;")
 
     def fit_height(self, width: int) -> int:
         """按可用宽度把两块标签的高度钉死，返回整块需要的高度。
@@ -171,7 +255,7 @@ class SegmentItem(QWidget):
         字幕条那边早就用 `heightForWidth` 钉死了，主面板一直漏着。
         """
         inner = max(60, int(width))
-        key = (inner, self.src.text(), self.dst.text(), self.font_px)
+        key = (inner, self.src.text(), self.dst.text(), self.font_px, self.source_font_px)
         if self._fit_key == key:
             return self.height()
         self._fit_key = key
@@ -188,8 +272,13 @@ class SegmentItem(QWidget):
             self.setFixedHeight(total)
         return total
 
-    def set_source(self, text: str, placeholder: bool = False) -> None:
-        color = "#a9b3c2" if placeholder else ""
+    def set_source(
+        self, text: str, placeholder: bool = False, probe: dict | None = None
+    ) -> None:
+        # 探针身份必须在 setText 之前落位：绘制事件在下一轮事件循环才来，
+        # 但窗口被强制重绘时可能紧接着发生。
+        self._probe["src"] = probe
+        color = self._SRC_PLACEHOLDER_COLOR if placeholder else ""
         # 重排时大量块的内容其实没变：不比对的话每次都要重设样式、整块重绘
         if self.src.text() == text and self._src_color == color:
             return
@@ -198,8 +287,11 @@ class SegmentItem(QWidget):
         self._src_color = color
         self._style_src()
 
-    def set_target(self, text: str, draft: bool = False) -> None:
-        color = "#7d8b9e" if draft else "#141a23"
+    def set_target(
+        self, text: str, draft: bool = False, probe: dict | None = None
+    ) -> None:
+        self._probe["dst"] = probe
+        color = self._DST_DRAFT_COLOR if draft else self._DST_FINAL_COLOR
         if self.dst.text() == text and self._dst_color == color:
             return
         self.dst.setText(text)
@@ -237,7 +329,7 @@ class ControlPanel(QWidget):
     settingsRequested = Signal()
     logRequested = Signal()
 
-    EMPTY_TIP = "点「开始同传」，字幕会出现在这里和悬浮窗。"
+    EMPTY_TIP = "开始后，实时字幕会显示在这里。"
 
     def __init__(self, cfg: AppConfig) -> None:
         super().__init__()
@@ -251,14 +343,58 @@ class ControlPanel(QWidget):
         self._flat: list[SegmentItem] = []          # 按屏幕顺序排的全部块
         self._src_raw: dict[int, tuple[str, bool]] = {}
         self._dst_raw: dict[int, tuple[str, bool]] = {}
+        self._dst_parts: dict[int, dict[int, CaptionPart]] = {}
+        self._mt_preview: Event | None = None
+        self._closed_mt_stream = 0
+        self._dst_cover: dict[int, str] = {}
+        self._azure_evidence: dict[int, AzureSentenceEvidence] = {}
+        self._retired_through = -1
+        #: 绘制探针的版本台账（只有 bench 打开时才真正写）。
+        #: `_src_rev` 来自事件 `meta.rev`（partial 不带 rev，只有 final/译文有）；
+        #: `_shown_*` 是上次交给控件的全文；改写以 `_paint_state` 的已确认文本为准。
+        #: `_*_ver` 是显示版本序号，同一版本重绘不会加一。
+        #: 迟到旧原文/旧译文的拦截台账（主面板与悬浮字幕条共用判据）
+        self._order = RowOrderGuard()
+        self._src_rev: dict[int, int] = self._order.src_rev
+        self._dst_rev: dict[int, int] = {}
+        self._dst_src_rev: dict[int, int] = {}
+        #: 译文事件的 `seq`：同一 rev 内把它当「这一次输出」的唯一标识
+        self._dst_seq: dict[int, int] = self._order.dst_seq
+        #: 原文事件的 `vid`：同一行 A→B→A 时区分第几次输出
+        self._src_vid: dict[int, int] = self._order.src_vid
+        self._shown_src: dict[int, str] = {}
+        self._shown_dst: dict[int, str] = {}
+        #: 译文当前是草稿还是定稿：草稿转定稿算新的一版，哪怕文本相同
+        self._dst_kind: dict[int, str] = {}
+        self._src_ver: dict[int, int] = {}
+        self._dst_ver: dict[int, int] = {}
+        #: 行级绘制水位：`(seg_id, which) -> {"v": 已画版本号, "text": 已画文本}`。
+        #: 同一行的所有块共用一份，保证"上一次真正画出来的版本"是全局的，
+        #: 而不是每块各记一份。
+        self._paint_state: dict[tuple[int, str], dict] = {}
         self._last_error = ""
+        #: 由 Application 注入：排空中关窗先等收尾（见 closeEvent）
+        self.close_hook = None
+        self._devices = []
+        self._device_error = ""
+        self._enumerating = False
         # 字幕流显示参数：字号、每块最多几行。块数上限只做内存保护，
         # 留足历史便于回看溯源，不暴露给用户。
-        self.stream_font_px = max(11, min(40, int(getattr(cfg.ui, "stream_font_px", 15))))
+        self.stream_font_px = cfg.ui.stream_font_px
+        self.stream_source_font_px = cfg.ui.stream_source_font_px
         self.block_lines = max(1, min(6, int(getattr(cfg.ui, "stream_block_lines", 2))))
         self.stream_keep = 400
         # 是否"贴着底看"：用户往上翻就停住，翻回底部才恢复跟随
         self._stick = True
+        #: 贴底动画（`ui.motion=soft`）。懒建：目标就是滚动条的 `value` 属性，
+        #: 父对象是本面板，控件先销毁时 Qt 会自己停掉，不留野指针。
+        self._tail_anim: QPropertyAnimation | None = None
+        self._history_anchor: tuple[SegmentItem, int, int] | None = None
+        self._history_anchor_timer = QTimer(self)
+        self._history_anchor_timer.setSingleShot(True)
+        # 范围不变的重排也要恢复锚点，给布局留一拍更新子控件的位置。
+        self._history_anchor_timer.setInterval(16)
+        self._history_anchor_timer.timeout.connect(self._restore_history_anchor)
         # 拖滑块会连发 valueChanged：攒 400ms 再落盘，别一像素写一次配置
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -277,40 +413,47 @@ class ControlPanel(QWidget):
         self._dirty_timer.setInterval(50)
         self._dirty_timer.timeout.connect(self._flush_dirty)
         # 已经封口的行：迟到的草稿一律不收（引擎那边也会挡，这里是第二道）
+        self._draft_handoff = DraftHandoff(self)
+        self._pairs = PairedCaptions()
+        self._local_previews = LocalMtPreviews()
         self._sealed: set[int] = set()
 
         self.setObjectName("root")
-        self.setWindowTitle("EchoBridge 同传台")
+        self.setWindowTitle(PANEL_TITLE)
         self.setStyleSheet(PANEL_QSS)
-        self.resize(1180, 780)
-        self.setMinimumSize(900, 620)
+        self.resize(1060, 690)
+        self.setMinimumSize(740, 480)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 14)
+        root.setContentsMargins(16, 12, 16, 14)
         root.setSpacing(12)
 
         root.addLayout(self._build_header())
 
-        # 左右两栏：左边操作 + 参数（固定宽度，扫一眼能看完），
-        # 右边字幕流吃掉剩余空间——开会时这块才是主角。
         body = QHBoxLayout()
-        body.setSpacing(14)
+        body.setSpacing(12)
+        rail = QScrollArea()
+        rail.setWidgetResizable(True)
+        rail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        rail.setFixedWidth(310)
         left = QWidget()
-        left.setFixedWidth(392)
+        left.setObjectName("scrollBody")
         lv = QVBoxLayout(left)
-        lv.setContentsMargins(0, 0, 0, 0)
-        lv.setSpacing(10)
-        lv.addWidget(self._build_audio_card())
+        lv.setContentsMargins(0, 0, 6, 0)
+        lv.setSpacing(8)
         lv.addWidget(self._build_mode_card())
         lv.addWidget(self._build_engine_card())
-        lv.addWidget(self._build_action())
-        lv.addWidget(self._build_metrics())
+        lv.addWidget(self._build_local_card())
+        lv.addWidget(self._build_audio_card())
         lv.addStretch(1)
-        body.addWidget(left, 0)
-        body.addWidget(self._build_stream(), 1)
+        rail.setWidget(left)
+        body.addWidget(rail)
+        workspace = QVBoxLayout()
+        workspace.setSpacing(8)
+        workspace.addWidget(self._build_stream(), 1)
+        workspace.addWidget(self._build_metrics())
+        body.addLayout(workspace, 1)
         root.addLayout(body, 1)
-
-        root.addLayout(self._build_footer())
 
         self._sync_from_config()
         style_all_combos(self)
@@ -318,39 +461,53 @@ class ControlPanel(QWidget):
     # ------------------------------------------------------------------ 构建
     def _build_header(self) -> QHBoxLayout:
         h = QHBoxLayout()
-        left = QVBoxLayout()
-        left.setSpacing(2)
-        title = QLabel("EchoBridge 同传台")
+        h.setSpacing(10)
+        logo = self.windowIcon()
+        if not logo.isNull():
+            mark = QLabel()
+            mark.setPixmap(logo.pixmap(QSize(32, 32), self.devicePixelRatioF()))
+            h.addWidget(mark)
+        title = QLabel("EchoBridge")
         title.setObjectName("title")
-        sub = QLabel("实时语音同传 · 本地识别 · 字幕优先")
-        sub.setObjectName("sub")
-        left.addWidget(title)
-        left.addWidget(sub)
-        h.addLayout(left)
-        h.addStretch(1)
+        h.addWidget(title)
+        self.status_icon = QLabel()
+        h.addWidget(self.status_icon)
         self.pill = QLabel("就绪")
         self.pill.setObjectName("pill")
         self._dropped_shown = False
-        self._set_pill("就绪", "#eef2f8", "#6b7684")
-        h.addWidget(self.pill, 0, Qt.AlignmentFlag.AlignTop)
+        self._set_pill("就绪", "#eef2f8", "#6b7684", "status-ready")
+        h.addWidget(self.pill)
+        h.addStretch(1)
+        btn_log = QPushButton(ui_icon("view-log", TEXT_SUB), "日志")
+        btn_log.setObjectName("ghost")
+        btn_log.clicked.connect(self.logRequested.emit)
+        h.addWidget(btn_log)
+        btn_set = QPushButton(ui_icon("app-settings"), "设置")
+        btn_set.clicked.connect(self.settingsRequested.emit)
+        h.addWidget(btn_set)
+        h.addWidget(self._build_action())
         return h
 
     def _card(
-        self, title: str, action: QWidget | None = None
+        self, title: str, action: QWidget | None = None, icon: str | None = None
     ) -> tuple[QFrame, QVBoxLayout]:
         f = QFrame()
         f.setObjectName("card")
         # 卡片样式直接挂在自身上：放进 QScrollArea 后，祖先级 QSS 的
         # QFrame#card 规则在部分平台不生效，实测会出现"卡片透明"
         f.setStyleSheet(
-            "QFrame#card { background: #ffffff; border: 1px solid #e6e9ef; border-radius: 12px; }"
+            f"QFrame#card {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 12px; }}"
         )
         lay = QVBoxLayout(f)
-        lay.setContentsMargins(14, 12, 14, 14)
-        lay.setSpacing(10)
+        lay.setContentsMargins(12, 10, 12, 11)
+        lay.setSpacing(8)
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(8)
+        if icon:
+            symbol = QLabel()
+            symbol.setPixmap(ui_icon(icon).pixmap(QSize(16, 16), self.devicePixelRatioF()))
+            head.addWidget(symbol)
         lab = QLabel(title)
         lab.setObjectName("cardTitle")
         head.addWidget(lab)
@@ -364,8 +521,8 @@ class ControlPanel(QWidget):
         card, lay = self._card("音频来源")
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.btn_loop = QPushButton("系统声音")
-        self.btn_mic = QPushButton("麦克风")
+        self.btn_loop = QPushButton(ui_icon("input-system-audio", TEXT_SUB, checked=True), "系统声音")
+        self.btn_mic = QPushButton(ui_icon("input-microphone", TEXT_SUB, checked=True), "麦克风")
         self.grp = QButtonGroup(self)
         for b in (self.btn_loop, self.btn_mic):
             b.setObjectName("seg")
@@ -380,13 +537,18 @@ class ControlPanel(QWidget):
         row2 = QHBoxLayout()
         row2.setSpacing(8)
         self.cmb_dev = QComboBox()
+        self.cmb_dev.setAccessibleName("音频设备")
+        self.cmb_dev.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_dev.setPlaceholderText("正在检测设备…")
+        self.cmb_dev.setEnabled(False)
         self.cmb_dev.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cmb_dev.currentIndexChanged.connect(self._on_device)
-        btn_ref = QPushButton("刷新")
-        btn_ref.setObjectName("ghost")
-        btn_ref.clicked.connect(self.refresh_devices)
+        self.btn_refresh = QPushButton(ui_icon("device-refresh", TEXT_SUB), "刷新")
+        self.btn_refresh.setObjectName("ghost")
+        self.btn_refresh.setAccessibleName("刷新音频设备")
+        self.btn_refresh.clicked.connect(self.refresh_devices)
         row2.addWidget(self.cmb_dev, 1)
-        row2.addWidget(btn_ref)
+        row2.addWidget(self.btn_refresh)
         lay.addLayout(row2)
         return card
 
@@ -395,8 +557,8 @@ class ControlPanel(QWidget):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.grp_mode = QButtonGroup(self)
-        self.btn_mode_asr = QPushButton("语音识别")
-        self.btn_mode_interp = QPushButton("同声传译")
+        self.btn_mode_asr = QPushButton(ui_icon("mode-transcribe", TEXT_SUB, checked=True), "语音识别")
+        self.btn_mode_interp = QPushButton(ui_icon("mode-interpret", TEXT_SUB, checked=True), "同声传译")
         for btn, mode in ((self.btn_mode_asr, "asr"), (self.btn_mode_interp, "interp")):
             btn.setObjectName("seg")
             btn.setCheckable(True)
@@ -412,50 +574,62 @@ class ControlPanel(QWidget):
         lang_row = QHBoxLayout()
         lang_row.setSpacing(6)
         self.cmb_src = QComboBox()
+        self.cmb_src.setAccessibleName("源语言")
+        self.cmb_src.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_src.currentIndexChanged.connect(self._on_src)
         self.lab_arrow = QLabel("→")
         self.lab_arrow.setObjectName("sub")
         self.cmb_dst = QComboBox()
+        self.cmb_dst.setAccessibleName("目标语言")
+        self.cmb_dst.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_dst.currentIndexChanged.connect(self._on_dst)
         lang_row.addWidget(self.cmb_src, 1)
         lang_row.addWidget(self.lab_arrow)
         lang_row.addWidget(self.cmb_dst, 1)
         lay.addLayout(lang_row)
 
-        # 一句话说明当前引擎的能力边界，选之前就知道它能听什么
-        self.lab_lang = QLabel("")
-        self.lab_lang.setObjectName("sub")
-        self.lab_lang.setWordWrap(True)
-        lay.addWidget(self.lab_lang)
-        # 引擎和它的状态提示挪到「识别引擎」卡里了（首页直接换引擎）
+        self.lab_engine = QLabel("")
+        self.lab_engine.setObjectName("modeError")
+        self.lab_engine.setWordWrap(True)
+        lay.addWidget(self.lab_engine)
+        return card
+
+    def _model_choice(self, layout, title, choices, handler):
+        row = QHBoxLayout()
+        row.addWidget(QLabel(title))
+        combo = QComboBox()
+        combo.setAccessibleName(title + "引擎")
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setObjectName("modelChoice")
+        combo.setPlaceholderText("未选用")
+        for label, key in choices:
+            combo.addItem(label, key)
+        combo.currentIndexChanged.connect(lambda _: handler(combo.currentData()))
+        row.addWidget(combo, 1)
+        layout.addLayout(row)
+        return combo
+
+    def _build_local_card(self) -> QFrame:
+        self.local_mt_light = QLabel()
+        self.local_mt_light.hide()
+        card, lay = self._card("本地模型", action=self.local_mt_light, icon="engine-local")
+        self.cmb_local_asr = self._model_choice(
+            lay, "识别", [(caps.label_of(key), key) for key in caps.LOCAL_ASR], self._on_engine)
+        self.cmb_local_mt = self._model_choice(
+            lay, "翻译", LOCAL_MT_CHOICES, self._on_local_mt)
         return card
 
     def _build_engine_card(self) -> QFrame:
-        card, lay = self._card("识别引擎")
-        self.cmb_engine = QComboBox()
-        for label, val in ENGINE_CHOICES:
-            self.cmb_engine.addItem(label, val)
-        self.cmb_engine.currentIndexChanged.connect(self._on_engine)
-        lay.addWidget(self.cmb_engine)
-
-        self.lab_engine = QLabel("")
-        self.lab_engine.setObjectName("sub")
-        self.lab_engine.setWordWrap(True)
-        lay.addWidget(self.lab_engine)
-
-        # 翻译引擎也放首页：和识别引擎一样是「随时切」的东西，
-        # 藏在设置页里等于每次换都要走三步。
-        self.lab_mt_title = QLabel("翻译引擎")
-        self.lab_mt_title.setObjectName("sub")
-        lay.addWidget(self.lab_mt_title)
-        self.cmb_mt = QComboBox()
-        for label, val in caps.mt_choices():
-            self.cmb_mt.addItem(label, val)
-        self.cmb_mt.currentIndexChanged.connect(self._on_mt)
-        lay.addWidget(self.cmb_mt)
+        card, lay = self._card("云端 API", icon="engine-cloud")
+        self.cmb_engine = self._model_choice(lay, "识别",
+            [(label, key) for label, key in ENGINE_CHOICES if key not in caps.LOCAL_ASR], self._on_engine)
+        self.cmb_mt = self._model_choice(lay, "翻译",
+            [(label, key) for label, key in caps.mt_choices() if key not in ("llamacpp", "passthrough")], self._on_mt)
 
         # 用量：官方没有额度查询接口，这里显示的是本地累计的送检音频时长
-        usage_row = QHBoxLayout()
+        self.cloud_usage = QWidget()
+        usage_row = QHBoxLayout(self.cloud_usage)
+        usage_row.setContentsMargins(0, 0, 0, 0)
         usage_row.setSpacing(6)
         self.lab_usage = QLabel("本次 00:00 · 今日 00:00\n累计 00:00")
         self.lab_usage.setObjectName("sub")
@@ -464,30 +638,47 @@ class ControlPanel(QWidget):
             "本地累计的「送进识别器的音频时长」，按时长计费的引擎和账单口径一致。\n"
             "各家的剩余额度只能在控制台看，点右边按钮直达。"
         )
-        btn_quota = QPushButton("额度")
+        btn_quota = QPushButton(ui_icon("view-quota", TEXT_SUB), "额度")
         btn_quota.setObjectName("ghost")
         btn_quota.setToolTip("打开该引擎的额度页面")
         btn_quota.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_quota.clicked.connect(self.quotaRequested.emit)
         usage_row.addWidget(self.lab_usage, 1)
         usage_row.addWidget(btn_quota)
-        lay.addLayout(usage_row)
+        lay.addWidget(self.cloud_usage)
         return card
+
+    def set_local_mt_light(self, state: str, model: str) -> None:
+        if not state:
+            self.local_mt_light.hide()
+            return
+        color = "#187444" if state == "已就绪" else "#b32636"
+        self.local_mt_light.setStyleSheet(f"color:{color};font-size:12px;")
+        self.local_mt_light.setText(f"● 本地翻译 {state}")
+        self.local_mt_light.setAccessibleName(f"本地翻译 {model} {state}")
+        self.local_mt_light.setToolTip(f"{model} · {state}")
+        self.local_mt_light.show()
 
     def update_usage(self, text: str) -> None:
         self.lab_usage.setText(text)
 
     def _build_action(self) -> QWidget:
-        self.btn_start = QPushButton("开始同传")
+        self.btn_start = QPushButton(ui_icon("session-start", "#ffffff"), "开始同传")
         self.btn_start.setObjectName("primary")
         self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_start.setMinimumHeight(46)
+        self.btn_start.setMinimumSize(122, 38)
         self.btn_start.clicked.connect(self._on_action)
         return self.btn_start
+
     def _build_metrics(self) -> QFrame:
-        card, lay = self._card("延迟（毫秒）")
-        row = QHBoxLayout()
-        row.setSpacing(6)
+        card = QFrame()
+        card.setObjectName("card")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(12, 7, 12, 7)
+        row.setSpacing(10)
+        unit = QLabel("延迟 / ms")
+        unit.setObjectName("cardTitle")
+        row.addWidget(unit)
         self.m_first = MetricTile("原文首字")
         self.m_draft = MetricTile("译文首字")
         self.m_final = MetricTile("落句")
@@ -495,16 +686,14 @@ class ControlPanel(QWidget):
         self.m_e2e = MetricTile("可见")
         for t in (self.m_first, self.m_draft, self.m_final, self.m_mt, self.m_e2e):
             row.addWidget(t)
-        lay.addLayout(row)
         return card
 
     def _build_stream(self) -> QFrame:
-        btn = QPushButton("字幕条")
-        btn.setObjectName("ghost")
-        btn.setToolTip("隐藏主界面，只把字幕条浮在屏幕上（右键字幕条可切回来）")
+        btn = QPushButton(ui_icon("view-floating-captions"), "悬浮字幕条")
+        btn.setToolTip("将字幕置顶在其他窗口上")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.clicked.connect(self.theaterRequested.emit)
-        card, lay = self._card("字幕流", action=btn)
+        card, lay = self._card("实时字幕", action=btn)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.viewport().setAutoFillBackground(False)
@@ -523,82 +712,62 @@ class ControlPanel(QWidget):
         bar.valueChanged.connect(self._track_stick)
         lay.addWidget(self.scroll, 1)
         self.empty = QLabel(self.EMPTY_TIP)
-        self.empty.setObjectName("sub")
+        self.empty.setObjectName("emptyState")
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setWordWrap(True)
         self.stream.insertWidget(0, self.empty)
+        lay.addLayout(self._build_reading_controls())
         return card
 
-    def _build_footer(self) -> QHBoxLayout:
+    def _build_reading_controls(self) -> QHBoxLayout:
         h = QHBoxLayout()
-        h.setSpacing(6)
-        h.addStretch(1)
+        h.setSpacing(4)
 
-        # 主界面字幕流：字号 + 保留句数。
-        # 和右边「字幕条字号」是两套——一个给坐着回看，一个给投出去看。
-        lab_sf = QLabel("字幕流字号")
-        lab_sf.setObjectName("sub")
-        h.addWidget(lab_sf)
-        self.sld_stream_font = QSlider(Qt.Orientation.Horizontal)
-        self.sld_stream_font.setRange(11, 30)
-        self.sld_stream_font.setSingleStep(1)
-        self.sld_stream_font.setFixedWidth(96)
-        self.sld_stream_font.setToolTip("右侧字幕流的字号；原文按 88% 跟随")
+        # 主界面字幕流的阅读设置。
+        def font_control(title: str):
+            label = QLabel(title)
+            label.setObjectName("sub")
+            h.addWidget(label)
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setAccessibleName(title)
+            slider.setRange(11, 40)
+            slider.setMinimumWidth(36)
+            slider.setMaximumWidth(96)
+            h.addWidget(slider, 1)
+            value = QLabel()
+            value.setObjectName("sub")
+            value.setMinimumWidth(20)
+            value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            h.addWidget(value)
+            return slider, value
+
+        self.sld_source_font, self.lab_source_font = font_control("原文字号")
+        self.sld_stream_font, self.lab_stream_font = font_control("译文字号")
+        self.sld_source_font.valueChanged.connect(self._on_stream_font)
         self.sld_stream_font.valueChanged.connect(self._on_stream_font)
-        h.addWidget(self.sld_stream_font)
-        self.lab_stream_font = QLabel(str(self.stream_font_px))
-        self.lab_stream_font.setObjectName("sub")
-        self.lab_stream_font.setMinimumWidth(20)
-        self.lab_stream_font.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        h.addWidget(self.lab_stream_font)
-
-        lab_lines = QLabel("单句")
+        h.addSpacing(4)
+        lab_lines = QLabel("分块")
         lab_lines.setObjectName("sub")
         h.addWidget(lab_lines)
         self.sld_lines = QSlider(Qt.Orientation.Horizontal)
+        self.sld_lines.setAccessibleName("无标点字幕的每块行数")
         self.sld_lines.setRange(1, 6)
         self.sld_lines.setSingleStep(1)
-        self.sld_lines.setFixedWidth(64)
+        self.sld_lines.setMinimumWidth(36)
+        self.sld_lines.setMaximumWidth(64)
         self.sld_lines.setToolTip(
             "没有标点的一长串，每块最多几行——正常句子是完整一块，多高都不拆。\n"
             "每个字幕块固定装一句（iTour 口径）：行只在真句末换行，块边界就落在句号上。\n"
             "只改界面怎么排，识别和翻译完全不受影响。"
         )
         self.sld_lines.valueChanged.connect(self._on_block_lines)
-        h.addWidget(self.sld_lines)
+        h.addWidget(self.sld_lines, 1)
         self.lab_lines = QLabel(f"{self.block_lines} 行")
         self.lab_lines.setObjectName("sub")
-        self.lab_lines.setMinimumWidth(34)
+        self.lab_lines.setMinimumWidth(26)
         h.addWidget(self.lab_lines)
 
-        h.addSpacing(14)
-        # 字号用拖动条：加减按钮太小、也不直观，滑一下就知道大小
-        lab_cap = QLabel("字幕条字号")
-        lab_cap.setObjectName("sub")
-        h.addWidget(lab_cap)
-        self.sld_font = QSlider(Qt.Orientation.Horizontal)
-        self.sld_font.setRange(14, 72)
-        self.sld_font.setSingleStep(1)
-        self.sld_font.setFixedWidth(120)
-        self.sld_font.setToolTip("悬浮字幕条的字号（译文）。原文字号在设置里单独调。")
-        self.sld_font.valueChanged.connect(self._on_font)
-        h.addWidget(self.sld_font)
-        self.lab_font = QLabel("30")
-        self.lab_font.setObjectName("sub")
-        self.lab_font.setMinimumWidth(26)
-        self.lab_font.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        h.addWidget(self.lab_font)
-
-        h.addSpacing(10)
-        btn_log = QPushButton("日志")
-        btn_log.setObjectName("ghost")
-        btn_log.setToolTip("打开 logs/app.log，排查看这里")
-        btn_log.clicked.connect(self.logRequested.emit)
-        h.addWidget(btn_log)
-        btn_set = QPushButton("设置")
-        btn_set.setObjectName("ghost")
-        btn_set.clicked.connect(self.settingsRequested.emit)
-        h.addWidget(btn_set)
-        self.font_hook = None
+        h.addStretch(1)
         return h
 
     # ------------------------------------------------------------------ 状态
@@ -612,12 +781,15 @@ class ControlPanel(QWidget):
         except Exception:
             pass
 
-    def _on_stream_font(self, px: int) -> None:
-        self.stream_font_px = int(px)
-        self.lab_stream_font.setText(str(px))
+    def _on_stream_font(self) -> None:
+        self.stream_source_font_px = self.sld_source_font.value()
+        self.stream_font_px = self.sld_stream_font.value()
+        self.lab_source_font.setText(str(self.stream_source_font_px))
+        self.lab_stream_font.setText(str(self.stream_font_px))
+        self.cfg.ui.stream_source_font_px = self.stream_source_font_px
         self.cfg.ui.stream_font_px = self.stream_font_px
         for item in self._flat:
-            item.apply_font(self.stream_font_px)
+            item.apply_font(self.stream_font_px, self.stream_source_font_px)
         # 字号变了，一行能放的字数也变了，必须重新折行
         self._reflow_all()
         self._save_ui()
@@ -645,19 +817,20 @@ class ControlPanel(QWidget):
         return QFontMetrics(font).horizontalAdvance
 
     def _block_sentences(self) -> int:
-        """每块几句。**固定 1 句**——这是 iTour 的样子，也是"每块都从句首起"的前提。
+        """每块几句。**英文本 2 句，中文 1 句**（`caption_unit_sentences`）。
 
-        以前按源语言给 3 句（拉丁）/ 2 句（中文），前提是"行里装的都是完整句"。
-        可识别层拿云端在停顿处补的句号当句末，行本身就被切在半句上，
-        再按 3 句分块，一块里就是"两句半 + 下一句的前半截"，怎么排都不齐。
+        以前按源语言给 3 句（拉丁）/ 2 句（中文），前提是"行里装的都是完整句"；
+        可识别层把云端在停顿处补的句号当句末，行本身就被切在半句上，再按 3 句
+        分块，一块里就是"两句半 + 下一句的前半截"。后来改成一句一块。
 
-        现在行（RowAssembler）只在真句末换行，这里一句一块，块边界天然落在句号上。
-        改 2 或 3 也不会切错句，只是块变高——要更省屏幕再把这里放开。
+        现在行（`RowAssembler`）只在真句末换行，块边界天然落在句号上，
+        按 2 句分块不会切错句，只是块变高——要的就是这个：英文讲者语速快、
+        停顿不规律，一句一块会让上一句还没读完就被下一句顶走，接不上上下文。
 
-        值必须和字幕条共用 `textflow.BLOCK_SENTENCES`：两个视图口径不同，
-        观众看到的就是"上面一大坨、下面一段段"。
+        值必须和字幕条共用同一个判据（`subtitle.caption_unit_sentences`）：
+        两个视图口径不同，观众看到的就是"上面一大坨、下面一段段"。
         """
-        return BLOCK_SENTENCES
+        return caption_unit_sentences(self.cfg) * BLOCK_SENTENCES
 
     def _queue_reflow(self, seg_id: int) -> None:
         """把这一行标脏，50ms 后统一重排（逐字 partial 用）。"""
@@ -670,27 +843,234 @@ class ControlPanel(QWidget):
         for seg_id in dirty:
             self._reflow(seg_id)
 
+    def _caption_blocks(
+        self, seg_id: int, src: str, dst: str, draft: bool, preview: Event | None,
+    ) -> tuple[list[str], list[str], list[bool]]:
+        """Match translations to source units before wrapping them to the panel width."""
+        units = live_caption_units(src, self.cfg)
+        covered = self._dst_cover.get(seg_id, "")
+        covered_units = live_caption_units(covered, self.cfg) if translation_fits(self.cfg, covered, src) else []
+        targets = align_sentences(covered_units, dst, strict=True, partial=draft)
+        src_blocks, dst_blocks, draft_flags = [], [], []
+        measure_src = self._measure(self.stream_source_font_px)
+        measure_dst = self._measure(self.stream_font_px)
+        width = self._text_width()
+        for index, unit in enumerate(units):
+            target = ""
+            if index < len(targets) and translation_fits(self.cfg, covered_units[index], unit):
+                target = targets[index]
+            target, unit_draft = caption_target(
+                self.cfg, index, unit, target, draft, self._order.dst_seq.get(seg_id, 0),
+                self._dst_parts.get(seg_id, {}).get(index), preview,
+            )
+            sources, translations = align_blocks(unit, target, measure_src, measure_dst, width,
+                                                 self.block_lines, max_sentences=max(1, len(split_sentences(unit))))
+            src_blocks.extend(sources)
+            dst_blocks.extend(translations or [""] * len(sources))
+            draft_flags.extend([unit_draft] * len(sources))
+        if dst and covered_units and not targets:
+            # A whole-row translation without matching sentence boundaries stays together.
+            src_blocks.append("")
+            dst_blocks.append(dst)
+            draft_flags.append(draft)
+        return src_blocks, dst_blocks, draft_flags
+
     def _reflow(self, seg_id: int) -> None:
         """按当前字号和宽度，把这一段的原文/译文重新摊成若干块。"""
-        src, src_ph = self._src_raw.get(seg_id, ("", False))
+        if seg_id not in self._src_raw:
+            return
+        src, src_ph = self._src_raw[seg_id]
         dst, dst_draft = self._dst_raw.get(seg_id, ("", False))
-        src_chunks, dst_chunks = align_blocks(
-            src,
-            dst,
-            self._measure(round(self.stream_font_px * 0.88)),
-            self._measure(self.stream_font_px),
-            self._text_width(),
-            self.block_lines,
-            max_sentences=self._block_sentences(),
-        )
-        items = self._resize_blocks(seg_id, len(src_chunks))
+        preview = self._mt_preview
+        if preview is not None and preview.seg_id != seg_id:
+            preview = None
+        captioned = caps.uses_live_caption_units(self.cfg)
+        segment = uses_local_mt(self.cfg)
+        if (
+            not segment and not captioned and preview is not None
+            and len(split_sentences(src)) == 1
+            and is_prefix_version(preview.meta.get("cover_text") or "", src)
+            and not self._order.stale_translation(seg_id, preview.meta)
+            and (not dst or dst_draft or self._order.newer_than_shown(seg_id, preview.meta))
+        ):
+            dst, dst_draft = preview.text, True
+        azure = self.cfg.asr.provider == "azure_translate"
+        dst_chunks = []
+        draft_flags = []
+        if segment:
+            preview = self._local_previews.visible(seg_id, self._order.dst_seq.get(seg_id, 0))
+            units, targets, dst_draft = local_caption_groups(
+                src, self._dst_cover.get(seg_id, ""), dst, dst_draft, preview,
+                self._local_previews.confirmed_source.get(seg_id, "") if self.cfg.asr.provider == "google" else None,
+                cfg=self.cfg,
+            )
+            src_chunks = []
+            for index, unit in enumerate(units):
+                target = targets[index] if index < len(targets) else ""
+                sources, translations = align_blocks(
+                    unit, target, self._measure(self.stream_source_font_px),
+                    self._measure(self.stream_font_px), self._text_width(), self.block_lines,
+                    max_sentences=max(1, len(split_sentences(unit))),
+                )
+                src_chunks.extend(sources)
+                dst_chunks.extend(translations or [""] * len(sources))
+            dst = " ".join(chunk.strip() for chunk in targets if chunk)
+        elif captioned:
+            if preview is not None and "caption_index" not in preview.meta and (
+                len(split_sentences(preview.meta.get("cover_text") or "")) != 1
+                or self._order.stale_translation(seg_id, preview.meta)
+            ):
+                preview = None
+            src_chunks, dst_chunks, draft_flags = self._caption_blocks(seg_id, src, dst, dst_draft, preview)
+        elif azure and dst:
+            src_chunks, _, dst_chunks = azure_sentence_pairs(
+                src, self._dst_cover.get(seg_id, ""), dst, self._azure_evidence.get(seg_id),
+                allow_new_cuts=dst_draft, cfg=self.cfg,
+            )
+        if not captioned and not dst_chunks:
+            src_chunks, dst_chunks = align_blocks(
+                src,
+                "" if azure else dst,
+                self._measure(self.stream_source_font_px),
+                self._measure(self.stream_font_px),
+                self._text_width(),
+                self.block_lines,
+                max_sentences=self._block_sentences(),
+                # 译文只落到它真翻过的块上：行还在长时多出来的块留空，
+                # 与悬浮字幕条的 `…` 同一个口径（否则一边有字、一边空着）。
+                covered="" if azure else self._dst_cover.get(seg_id, ""),
+                # 草稿还在流：比原文短时只往前发，不把上一句的译文借给新块。
+                partial=dst_draft,
+            )
+        if segment and self._draft_handoff.waiting(seg_id, any(dst_chunks)):
+            return
+        paired = None
+        if caption_unit_sentences(self.cfg) == 2 and len(src_chunks) == 1:
+            target = dst_chunks[0] if dst_chunks else ""
+            if target and "".join(target.split()) == "".join(dst.split()):
+                target = dst
+            cell = RowCaption(src, src_ph, target,
+                              draft_flags[0] if draft_flags else dst_draft)
+            paired = self._pairs.project(seg_id, cell)
+            if paired:
+                seg_id, second, cell = paired
+                self._resize_blocks(second, 0)
+                src, src_ph, dst, dst_draft = cell
+                width = self._text_width()
+                src_chunks = ["\n".join(wrap_lines(src, self._measure(self.stream_source_font_px), width))]
+                dst_chunks = ["\n".join(wrap_lines(dst, self._measure(self.stream_font_px), width))]
+                draft_flags = [dst_draft]
+        else:
+            other = self._pairs.drop(seg_id)
+            if other is not None:
+                self._queue_reflow(other)
+        live_google = segment and self.cfg.asr.provider == "google"
+        previous_height = sum(item.height() for item in self._blocks.get(seg_id, ())) if live_google else 0
+        self._remember_history_anchor(seg_id)
+        items = self._resize_blocks(seg_id, min(len(src_chunks), self.stream_keep))
+        probe_src = probe_dst = None
+        # Native row timing joins require an exact row/source identity.
+        if bench.ENABLED and not paired and len(items) == len(src_chunks):
+            if src_chunks:
+                probe_src = self._display_probe(
+                    seg_id, "src", src, items, src_chunks,
+                    color=SegmentItem._SRC_PLACEHOLDER_COLOR if src_ph else "",
+                )
+            if dst_chunks and any(dst_chunks):
+                if captioned:
+                    dst = " ".join(chunk.strip() for chunk in dst_chunks if chunk)
+                    dst_draft = any(flag for chunk, flag in zip(dst_chunks, draft_flags) if chunk)
+                probe_dst = self._display_probe(
+                    seg_id, "dst", dst, items, dst_chunks, draft=dst_draft,
+                    color=SegmentItem._DST_DRAFT_COLOR if dst_draft else SegmentItem._DST_FINAL_COLOR,
+                    block_colors=[SegmentItem._DST_DRAFT_COLOR if flag else SegmentItem._DST_FINAL_COLOR
+                                  for flag in draft_flags],
+                )
         w = self._text_width()
-        for i, item in enumerate(items):
-            item.set_source(src_chunks[i] if i < len(src_chunks) else "", placeholder=src_ph)
-            item.set_target(dst_chunks[i] if i < len(dst_chunks) else "", draft=dst_draft)
+        # 历史裁的是最早的块，剩余控件仍然承接这一行的末尾（包括独立译文）。
+        for i, item in enumerate(items, start=len(src_chunks) - len(items)):
+            item.set_source(
+                src_chunks[i] if i < len(src_chunks) else "",
+                placeholder=src_ph,
+                probe=probe_src,
+            )
+            item.set_target(
+                dst_chunks[i] if i < len(dst_chunks) else "",
+                draft=draft_flags[i] if draft_flags else dst_draft,
+                probe=probe_dst,
+            )
             # 文本变了就得重算高度：QLabel 的 sizeHint 在 wordWrap 下会少报一行，
             # 三行的原文只显示两行，末行被直接裁掉
             item.fit_height(w)
+        margins = self.stream.contentsMargins()
+        padding = 0
+        if live_google and self._stick and self.scroll.verticalScrollBar().maximum() > 0:
+            # A shorter final frees space below the live row. Keep it there so
+            # earlier sentences stay put, then consume it as the next text grows.
+            freed = previous_height - sum(item.height() for item in items)
+            padding = min(self.scroll.viewport().height() // 3, max(0, margins.bottom() + freed))
+        if margins.bottom() != padding:
+            self.stream.setContentsMargins(margins.left(), margins.top(), margins.right(), padding)
+        if live_google and self._stick and self.scroll.isVisible():
+            # QScrollArea updates its range on the next layout pass. Commit the
+            # new content height before the revised labels can paint at the old offset.
+            self.stream.activate()
+            body = self.scroll.widget()
+            body.resize(body.width(), max(self.scroll.viewport().height(), self.stream.minimumSize().height()))
+        if self._history_anchor is not None and not self._history_anchor_timer.isActive():
+            self._history_anchor_timer.start()
+
+    def _display_probe(
+        self, seg_id: int, which: str, text: str,
+        items: list[SegmentItem], chunks: list[str], *, color: str, draft: bool = False,
+        block_colors: list[str] | None = None,
+    ) -> dict:
+        """建立行版本和待验证的块。相同外观可沿用该块已有的绘制证据。"""
+        shown = (self._shown_src if which == "src" else self._shown_dst)
+        vers = (self._src_ver if which == "src" else self._dst_ver)
+        prev = shown.get(seg_id, "")
+        vid = int(self._src_vid.get(seg_id) or 0) if which == "src" else 0
+        # 译文还要看 `kind`：草稿转定稿时文本可能一字不差，但那是**新的一版**
+        # （观众看到它从灰变黑）。只看文本会让这一版没有绘制记录，L6 配不上。
+        kind = ""
+        if which == "dst":
+            kind = "draft" if draft else "final"
+            if kind != self._dst_kind.get(seg_id, ""):
+                self._dst_kind[seg_id] = kind
+                vers[seg_id] = vers.get(seg_id, 0) + 1
+                shown[seg_id] = text
+                prev = text
+        if text != prev:
+            shown[seg_id] = text
+            vers[seg_id] = vers.get(seg_id, 0) + 1
+        state = self._paint_state.setdefault((seg_id, which), {"v": 0, "text": ""})
+        probe = {
+            # 原文用事件带来的 `vid`（引擎按行发的输出序号），没有才退回本地计数。
+            # 这样"A→B→A 只画了第三次"时，首条 partial（vid=1）配不上第三次（vid=3）。
+            "v": vid or vers.get(seg_id, 0),
+            "n": len(text),
+            "h": bench.digest(text),
+            "text": text,
+            "state": state,
+            "pending": {
+                id(item): (chunk, paint_color)
+                for item, chunk, paint_color in zip(items, chunks, block_colors or [color] * len(chunks))
+                if chunk and item._painted.get(which) != (chunk, paint_color)
+            },
+        }
+        if which == "src":
+            probe["rev"] = int(self._src_rev.get(seg_id) or 0)
+            probe["vid"] = vid or None
+        else:
+            probe["rev"] = int(self._dst_rev.get(seg_id) or 0)
+            probe["src_rev"] = int(self._dst_src_rev.get(seg_id) or 0)
+            # 同 rev 内 A→B→A 会重译三次，rev+指纹都一样；只有 seq 能分开。
+            probe["seq"] = int(self._dst_seq.get(seg_id) or 0)
+            # 同 rev 的草稿和定稿必须分开：只看 rev 会把草稿的绘制配给终译。
+            # 字段名用 `tkind`：`bench.note(kind, **fields)` 的第一个位置参数
+            # 就叫 `kind`，再传 `kind=` 会直接 TypeError。
+            probe["tkind"] = "draft" if draft else "final"
+        return probe
 
     def _reflow_all(self) -> None:
         """字号/行数/窗口宽度变了：把所有还在屏幕上的段重排一遍。"""
@@ -701,11 +1081,18 @@ class ControlPanel(QWidget):
 
     def _resize_blocks(self, seg_id: int, n: int) -> list[SegmentItem]:
         items = self._blocks.setdefault(seg_id, [])
+        if len(items) < n:
+            insert_at = 0
+            for row_id in self._src_raw:
+                insert_at += len(self._blocks.get(row_id, ()))
+                if row_id == seg_id:
+                    break
         while len(items) < n:
-            item = SegmentItem(seg_id, self.stream_font_px)
+            item = SegmentItem(seg_id, self.stream_font_px, self.stream_source_font_px)
             items.append(item)
-            self._flat.append(item)
-            self.stream.insertWidget(self.stream.count() - 1, item)
+            self._flat.insert(insert_at, item)
+            self.stream.insertWidget(insert_at + 1, item)  # 待命提示占第 0 项
+            insert_at += 1
         while len(items) > n:
             self._drop(items.pop())
         if n:
@@ -714,6 +1101,7 @@ class ControlPanel(QWidget):
         return items
 
     def _drop(self, item: SegmentItem) -> None:
+        item.hide()
         if item in self._flat:
             self._flat.remove(item)
         self.stream.removeWidget(item)
@@ -728,105 +1116,277 @@ class ControlPanel(QWidget):
                 if item in items:
                     items.remove(item)
                 if not items:
+                    other = self._pairs.drop(item.seg_id)
+                    if other is not None and not self._blocks.get(other):
+                        self._retract(other)
                     self._blocks.pop(item.seg_id, None)
                     self._src_raw.pop(item.seg_id, None)
                     self._dst_raw.pop(item.seg_id, None)
+                    self._dst_parts.pop(item.seg_id, None)
+                    self._dst_cover.pop(item.seg_id, None)
+                    self._azure_evidence.pop(item.seg_id, None)
+                    self._retired_through = max(self._retired_through, item.seg_id)
+                    # 探针台账随块一起回收：行号可能被复用，残留的 rev/版本号
+                    # 会让新行继承上一行的显示版本（配对错位）。
+                    self._local_previews.drop(item.seg_id)
+                    self._order.drop(item.seg_id)
+                    for store in (
+                        self._src_rev, self._dst_rev, self._dst_src_rev,
+                        self._dst_seq, self._src_vid,
+                        self._shown_src, self._shown_dst, self._dst_kind,
+                        self._src_ver, self._dst_ver,
+                    ):
+                        store.pop(item.seg_id, None)
+                    self._paint_state.pop((item.seg_id, "src"), None)
+                    self._paint_state.pop((item.seg_id, "dst"), None)
             self.stream.removeWidget(item)
+            item.hide()
             item.deleteLater()
 
+    def _retract(self, seg_id: int) -> None:
+        """撤掉一整行：真定稿证明它只是本段的错误预览（A 的反例）。
+
+        和 `_trim_stream` 的回收口径一致：块、原文/译文缓存、绘制台账、版本台账
+        一起清，并把行号标成已退休——迟到事件不再把这一行画回来。
+        """
+        other = self._pairs.drop(seg_id)
+        if other is not None:
+            self._queue_reflow(other)
+        self._draft_handoff.drop(seg_id)
+        self._local_previews.drop(seg_id)
+        for item in self._blocks.pop(seg_id, []):
+            self._drop(item)
+        self._src_raw.pop(seg_id, None)
+        self._dst_raw.pop(seg_id, None)
+        self._dst_cover.pop(seg_id, None)
+        self._dst_parts.pop(seg_id, None)
+        self._azure_evidence.pop(seg_id, None)
+        self._sealed.discard(seg_id)
+        self._dirty.discard(seg_id)
+        self._order.drop(seg_id)
+        for store in (
+            self._src_rev, self._dst_rev, self._dst_src_rev, self._dst_seq,
+            self._src_vid, self._shown_src, self._shown_dst, self._dst_kind,
+            self._src_ver, self._dst_ver,
+        ):
+            store.pop(seg_id, None)
+        self._paint_state.pop((seg_id, "src"), None)
+        self._paint_state.pop((seg_id, "dst"), None)
+        self._retired_through = max(self._retired_through, seg_id)
+        if not self._flat:
+            self.empty.show()
+
     def _follow_tail(self, _minimum: int, maximum: int) -> None:
-        """内容变长时贴着底走；用户翻到上面去了就不动。"""
+        """跟随底部，或在新的滚动范围内保住正在回看的内容。
+
+        贴底时只在 `soft` 下把滚动位置滑过去：块的排版和文本早在事件里落好了，
+        动画期间数据一点没等（见 `_animate_tail`）。往上回看时不碰视口。
+        """
         if self._stick:
-            self.scroll.verticalScrollBar().setValue(maximum)
+            # HY grows the active row token by token. Let its height and the
+            # live viewport settle together instead of chasing each new range.
+            live_google = self.cfg.asr.provider == "google" and uses_local_mt(self.cfg)
+            if enabled(self.cfg) and self.isVisible() and not live_google:
+                self._animate_tail(maximum)
+            else:
+                # 关掉动效、或窗口根本不可见：和旧行为一样直接贴底，
+                # 后台留一段没人看的动画只会变成野指针的温床
+                self._stop_tail_anim()
+                self.scroll.verticalScrollBar().setValue(maximum)
+        elif self._history_anchor is not None:
+            self._restore_history_anchor()
+
+    def _animate_tail(self, maximum: int) -> None:
+        """把滚动条从当前位置平顺地送到 `maximum`。
+
+        只有一条动画：新内容把终点推得更远时只改终点，不重建、不排队——
+        高语速下重建会让动画永远停在第一帧，看起来比硬跳还差。
+        """
+        bar = self.scroll.verticalScrollBar()
+        if bar.value() >= maximum:
+            bar.setValue(maximum)
+            return
+        anim = self._tail_anim
+        if anim is None:
+            anim = QPropertyAnimation(bar, b"value", self)
+            anim.setDuration(MOTION_MS)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._tail_anim = anim
+        if anim.state() == QAbstractAnimation.State.Running:
+            anim.setEndValue(maximum)
+            return
+        anim.setStartValue(bar.value())
+        anim.setEndValue(maximum)
+        anim.start()
+
+    def _stop_tail_anim(self) -> None:
+        anim = self._tail_anim
+        if anim is not None and anim.state() != QAbstractAnimation.State.Stopped:
+            anim.stop()
 
     def _track_stick(self, value: int) -> None:
-        """记住用户是不是还在底部：往上翻看历史时不抢视口。"""
+        """记住用户是不是还在底部：往上翻看历史时不抢视口。
+
+        动画自己在改滚动位置时不算"用户滚动"：中间帧本来就不在底部，
+        照 `valueChanged` 重算会把 `_stick` 打掉，动画下一帧就被自己停掉。
+        值不等于动画当前帧，说明是滚轮/拖动/代码改的——立刻交还视口。
+        """
+        anim = self._tail_anim
+        if anim is not None and anim.state() == QAbstractAnimation.State.Running:
+            if value == anim.currentValue():
+                return
+            anim.stop()
         bar = self.scroll.verticalScrollBar()
         self._stick = value >= bar.maximum() - 8
+
+    def _remember_history_anchor(self, changed_row: int) -> None:
+        """上翻时取一个未被本次改写的可见块，保留它的视口位置。"""
+        if self._history_anchor is not None and self._history_anchor[0].seg_id == changed_row:
+            self._history_anchor = None
+        if self._stick or self._history_anchor is not None or not self.scroll.isVisible():
+            return
+        viewport = self.scroll.viewport()
+        for item in self._flat:
+            if item.seg_id == changed_row or not item.isVisible():
+                continue
+            y = item.mapTo(viewport, QPoint()).y()
+            if -item.height() < y < viewport.height():
+                self._history_anchor = (item, y, self.scroll.verticalScrollBar().value())
+                return
+
+    def _restore_history_anchor(self) -> None:
+        anchor, self._history_anchor = self._history_anchor, None
+        self._history_anchor_timer.stop()
+        if anchor is None or self._stick:
+            return
+        item, y, old_value = anchor
+        bar = self.scroll.verticalScrollBar()
+        if bar.value() != old_value or item not in self._flat:
+            return
+        target = old_value + item.mapTo(self.scroll.viewport(), QPoint()).y() - y
+        if bar.minimum() <= target <= bar.maximum():
+            bar.setValue(target)
 
     def resizeEvent(self, ev) -> None:  # noqa: N802 (Qt 命名)
         super().resizeEvent(ev)
         if getattr(self, "_blocks", None):
             self._reflow_timer.start()
 
-    def _on_font(self, px: int) -> None:
-        self.lab_font.setText(str(px))
-        if self.font_hook:
-            self.font_hook(px)
+    def hideEvent(self, ev) -> None:  # noqa: N802 (Qt 命名)
+        """面板藏起来就收掉贴底动画：没有观众，别让动画在后台空转。"""
+        anim = self._tail_anim
+        if anim is not None and anim.state() == QAbstractAnimation.State.Running:
+            anim.stop()
+            if self._stick:
+                bar = self.scroll.verticalScrollBar()
+                bar.setValue(bar.maximum())
+        super().hideEvent(ev)
 
-    def sync_font_px(self, px: int) -> None:
-        """外部（右键菜单/设置页）改了字号后，把滑块拨过去。"""
-        self.sld_font.blockSignals(True)
-        self.sld_font.setValue(int(px))
-        self.sld_font.blockSignals(False)
-        self.lab_font.setText(str(int(px)))
+    def closeEvent(self, ev) -> None:  # noqa: N802 (Qt 命名)
+        """关窗交给 Application：排空中要先等收尾，不能直接退。
 
-    def _set_pill(self, text: str, bg: str, fg: str) -> None:
+        钩子返回前已经把 accept/ignore 定好；没有钩子（独立打开面板的脚本）
+        就保持原来的默认行为。
+        """
+        hook = getattr(self, "close_hook", None)
+        if hook is not None:
+            hook(ev)
+            return
+        super().closeEvent(ev)
+
+    def _set_pill(self, text: str, bg: str, fg: str, icon: str) -> None:
+        self.status_icon.setPixmap(ui_icon(icon, fg).pixmap(QSize(16, 16), self.devicePixelRatioF()))
         self.pill.setText(text)
         self.pill.setStyleSheet(f"background:{bg};color:{fg};border-radius:9px;padding:3px 10px;font-size:11px;")
 
     def _sync_from_config(self) -> None:
         self.btn_loop.setChecked(self.cfg.audio.source == "loopback")
         self.btn_mic.setChecked(self.cfg.audio.source == "mic")
-        self.refresh_devices()
-        idx = self.cmb_engine.findData(self.cfg.asr.provider)
-        if idx >= 0:
-            self.cmb_engine.blockSignals(True)
-            self.cmb_engine.setCurrentIndex(idx)
-            self.cmb_engine.blockSignals(False)
-        idx = self.cmb_mt.findData(self.cfg.mt.provider)
-        if idx >= 0:
-            self.cmb_mt.blockSignals(True)
-            self.cmb_mt.setCurrentIndex(idx)
-            self.cmb_mt.blockSignals(False)
+        self._sync_engine_choices()
         (self.btn_mode_asr if self.cfg.mode == "asr" else self.btn_mode_interp).setChecked(True)
         self._fill_langs()
         self.btn_start.setText(f"开始{self._verb()}")
-        self.sync_font_px(self.cfg.ui.overlay_font_px)
         for sld, val in (
+            (self.sld_source_font, self.stream_source_font_px),
             (self.sld_stream_font, self.stream_font_px),
             (self.sld_lines, self.block_lines),
         ):
             sld.blockSignals(True)
             sld.setValue(int(val))
             sld.blockSignals(False)
+        self.lab_source_font.setText(str(self.stream_source_font_px))
         self.lab_stream_font.setText(str(self.stream_font_px))
         self.lab_lines.setText(f"{self.block_lines} 行")
 
-    def refresh_devices(self) -> None:
-        from ..audio.devices import list_devices_threaded
+    def _sync_engine_choices(self) -> None:
+        model = self.cfg.local_mt.model if self.cfg.mt.provider == "llamacpp" else None
+        if model and self.cmb_local_mt.findData(model) < 0:
+            self.cmb_local_mt.blockSignals(True)
+            self.cmb_local_mt.addItem(model, model)
+            self.cmb_local_mt.blockSignals(False)
+        for combo, provider in ((self.cmb_engine, self.cfg.asr.provider),
+                                (self.cmb_local_asr, self.cfg.asr.provider),
+                                (self.cmb_mt, self.cfg.mt.provider), (self.cmb_local_mt, model)):
+            combo.blockSignals(True)
+            combo.setCurrentIndex(combo.findData(provider))
+            combo.blockSignals(False)
+            # Qt caches property-based style rules, including currentIndex.
+            combo.style().unpolish(combo)
+            combo.style().polish(combo)
+            combo.update()
 
+    def refresh_devices(self) -> None:
+        if self._enumerating:
+            return
+        self._enumerating = True
+        self.btn_refresh.setEnabled(False)
+
+        def enumerate_devices():
+            try:
+                from ..audio.devices import list_devices_threaded
+
+                return list_devices_threaded(), ""
+            except Exception as exc:
+                return [], str(exc) or type(exc).__name__
+
+        run_background(self, enumerate_devices, self._on_devices_loaded)
+
+    def _on_devices_loaded(self, result) -> None:
+        self._enumerating = False
+        self._devices, self._device_error = result
+        self.btn_refresh.setEnabled(True)
+        self._show_devices()
+
+    def _show_devices(self) -> None:
+        loopback = self.cfg.audio.source == "loopback"
+        devices = [d for d in self._devices if (d.kind == "loopback") == loopback]
         self.cmb_dev.blockSignals(True)
         self.cmb_dev.clear()
-        try:
-            devs = [
-                d
-                for d in list_devices_threaded()
-                if (d.kind == "loopback") == (self.cfg.audio.source == "loopback")
-            ]
-        except Exception as e:
-            self.cmb_dev.addItem(f"设备枚举失败: {e}", None)
-            self.cmb_dev.blockSignals(False)
-            return
-        if not devs:
-            self.cmb_dev.addItem("没有可用设备", None)
-        for d in devs:
-            self.cmb_dev.addItem(d.label(), d.id)
+        self.cmb_dev.setPlaceholderText(
+            "正在检测设备…" if self._enumerating else
+            "检测失败，请刷新" if self._device_error else "没有可用设备"
+        )
+        self.cmb_dev.setToolTip(self._device_error)
+        if devices:
+            self.cmb_dev.addItem("系统默认设备", None)
+        for device in devices:
+            self.cmb_dev.addItem(device.name, device.id)
+        preferred = self.cmb_dev.findData(self.cfg.audio.device)
+        self.cmb_dev.setCurrentIndex(max(0, preferred) if devices else -1)
+        self.cmb_dev.setEnabled(bool(devices))
         self.cmb_dev.blockSignals(False)
-        if self.cfg.audio.device:
-            idx = self.cmb_dev.findData(self.cfg.audio.device)
-            if idx >= 0:
-                self.cmb_dev.setCurrentIndex(idx)
 
     def _on_source(self, src: str) -> None:
+        if self.cfg.audio.source == src:
+            return
         self.cfg.audio.source = src
         self.cfg.audio.device = None
+        self._show_devices()
         self.sourceChanged.emit(src)
-        self.refresh_devices()
 
-    def _on_device(self, _idx: int) -> None:
+    def _on_device(self, idx: int) -> None:
         dev = self.cmb_dev.currentData()
-        if dev:
+        if idx >= 0 and dev != self.cfg.audio.device:
             self.cfg.audio.device = dev
             self.deviceChanged.emit(dev)
 
@@ -850,7 +1410,9 @@ class ControlPanel(QWidget):
             self.cfg.mode = "asr"
             self.cfg.mt.target_lang = self.cfg.mt.source_lang
             self.btn_mode_asr.setChecked(True)
-        self.btn_mode_interp.setEnabled(self._can_interp())
+        can_interp = self._can_interp()
+        self.btn_mode_interp.setEnabled(can_interp)
+        self.btn_mode_interp.setToolTip("" if can_interp else "请先选择翻译引擎。")
 
         provider = self.cfg.asr.provider
         langs = caps.langs_of(provider)
@@ -873,17 +1435,19 @@ class ControlPanel(QWidget):
             self.cfg.mt.target_lang = src
 
         self._fill_targets()
-        self._sync_lang_hint()
         # 识别器自带译文、或当前是识别模式时，翻译引擎选了也不生效。
         # 置灰但保留当前值，换回只识别的引擎时能立刻接着用。
         builtin = caps.has_builtin_translation(provider)
-        can_pick = (not builtin) and self.cfg.mode != "asr"
+        can_pick = not builtin
         self.cmb_mt.setEnabled(can_pick)
+        self.cmb_local_mt.setEnabled(can_pick)
+        self.cloud_usage.setVisible(provider not in caps.LOCAL_ASR)
         self.cmb_mt.setToolTip(
             "当前识别引擎自带译文，翻译引擎不生效"
             if builtin
-            else ("识别模式没有译文" if self.cfg.mode == "asr" else "")
+            else ("翻译模型将在同传模式下使用" if self.cfg.mode == "asr" else "")
         )
+        self.cmb_local_mt.setToolTip(self.cmb_mt.toolTip())
         # 设置页把翻译层改成"不翻译"时，上面可能已经把模式掰回识别，
         # 按钮文案要跟着变，否则会显示"开始同传"却只做识别。
         if not self.running:
@@ -909,68 +1473,45 @@ class ControlPanel(QWidget):
         self.cmb_dst.clear()
         for code in targets:
             self.cmb_dst.addItem(caps.label(code), code)
+        # 识别模式会把 target 掰成和 source 一样；切回同传时优先恢复上次的方向，
+        # 而不是每次都退回列表里的第一个（中→英 切到识别再切回来还是 中→英）。
+        remembered = (self.cfg.ui.last_target_lang or "").strip()
         want = (
             self.cfg.mt.target_lang if self.cfg.mt.target_lang in targets
+            else remembered if remembered in targets
             else (targets[0] if targets else None)
         )
         if want is not None:
             self.cmb_dst.setCurrentIndex(max(0, self.cmb_dst.findData(want)))
             self.cfg.mt.target_lang = self.cmb_dst.currentData()
+            if self.cfg.mt.target_lang and self.cfg.mt.target_lang != src:
+                self.cfg.ui.last_target_lang = self.cfg.mt.target_lang
         self.cmb_dst.blockSignals(False)
         self.cmb_dst.setEnabled(bool(targets))
 
-    def _sync_lang_hint(self) -> None:
-        provider = self.cfg.asr.provider
-        names = "、".join(caps.label(c) for c in caps.langs_of(provider))
-        can_interp = self._can_interp()
-        # 同传按钮置灰时必须说明为什么，否则用户只会觉得"点了没反应"
-        self.btn_mode_interp.setToolTip(
-            "" if can_interp
-            else "还没接翻译引擎：到「设置 → 翻译」选一个，或换「Azure 识别+翻译一体」"
-        )
-        self.lab_lang.setStyleSheet("")
-        if self.cfg.mode == "interp" and can_interp:
-            if caps.has_builtin_translation(provider):
-                cap = caps.cap_of(provider)
-                if cap is not None and cap.auto_source:
-                    # 这类引擎的源语言是服务端自己听的：左边那栏不影响识别，
-                    # 只改本地断句节奏。设反方向的用户全栽在这里，必须写明白。
-                    self.lab_lang.setText(
-                        "译文由识别引擎直接给出，源语言自动检测——左边的语言只决定断句节奏，"
-                        "右边的目标语言才是输出语种（要英文字幕就把右边选「英文」）"
-                    )
-                else:
-                    self.lab_lang.setText(f"译文由识别引擎直接给出 · 可听：{names}")
-            else:
-                self.lab_lang.setText(f"本引擎可听：{names} · 译文由翻译层生成")
-            return
-        if not can_interp:
-            self.lab_lang.setStyleSheet("color:#b06a00;font-size:12px;")
-            self.lab_lang.setText(f"本引擎可听：{names}；同传要先在「设置 → 翻译」接一个翻译引擎")
-            return
-        self.lab_lang.setText(f"本引擎可听：{names}")
-
-    def _on_engine(self, _idx: int) -> None:
-        val = self.cmb_engine.currentData()
+    def _on_engine(self, val: str) -> None:
         if not val or val == self.cfg.asr.provider:
             return
         self.cfg.asr.provider = val
+        self._sync_engine_choices()
         # 引擎换了，语言可能已经听不了：_fill_langs 会落到该引擎的默认语言，
         # 而不是保留一个非法值继续跑（那正是"空白结果"的来源）。
         self._fill_langs()
         self.engineChanged.emit()
 
-    def _on_mt(self, _idx: int) -> None:
-        """首页切翻译引擎。和识别引擎一样：换完就重启，不重启等于没换。"""
-        val = self.cmb_mt.currentData()
-        if not val or val == self.cfg.mt.provider:
+    def _on_local_mt(self, model: str) -> None:
+        if model:
+            changed = self.cfg.local_mt.model != model
+            self.cfg.local_mt.model = model
+            self._on_mt("llamacpp", model_changed=changed)
+
+    def _on_mt(self, val: str, *, model_changed: bool = False) -> None:
+        if not val or (val == self.cfg.mt.provider and not model_changed):
             return
         self.cfg.mt.provider = val
-        # 翻译层换了，目标语种列表要重建（各家支持的语言不一样）；
-        # 当前目标若不在新列表里，_fill_targets 会自动落到第一个
-        self._fill_targets()
-        self._sync_lang_hint()
-        self._apply_mode()      # 内部 emit modeChanged → 主窗口保存配置并重启引擎
+        self._sync_engine_choices()
+        self._fill_langs()
+        self.modeChanged.emit()
 
     def _on_mode(self, mode: str) -> None:
         if self.cfg.mode == mode:
@@ -978,12 +1519,51 @@ class ControlPanel(QWidget):
         if mode == "interp" and not self._can_interp():
             # 按钮本身已置灰，这里兜住键盘/代码触发的情况
             self.btn_mode_asr.setChecked(True)
-            self._sync_lang_hint()
             return
         self.cfg.mode = mode
+        # 代码直接调 `_on_mode`（字幕条上的模式按钮）时，两个分段按钮的
+        # 选中态不会自己变——不补这一下，面板上显示的还是上一个模式。
+        (self.btn_mode_asr if mode == "asr" else self.btn_mode_interp).setChecked(True)
         self._fill_langs()
         self.btn_start.setText(("停止" if self.running else "开始") + self._verb())
         self.modeChanged.emit()
+
+    def toggle_mode(self) -> bool:
+        """字幕条上的「同传 ⇄ 识别」。返回是否真的换了模式。"""
+        before = self.cfg.mode
+        self._on_mode("asr" if before == "interp" else "interp")
+        if self.cfg.mode == before:
+            self.lab_engine.setText(
+                "没有可用的翻译引擎，暂时不能切到同传。请先在设置里选一家翻译。"
+            )
+            self.lab_engine.setVisible(True)
+            return False
+        return True
+
+    def swap_languages(self) -> bool:
+        """同传模式互换源语言和目标语言，识别模式轮换识别语言。"""
+        provider = self.cfg.asr.provider
+        src = (self.cfg.mt.source_lang or "").strip()
+        if self.cfg.mode == "asr":
+            # 识别模式没有目标语言：在引擎听得懂的语言之间轮换，
+            # 让这个按钮在"只识别"时仍然有用（换的是听什么，不是翻成什么）。
+            langs = caps.langs_of(provider)
+            if len(langs) < 2:
+                return False
+            index = langs.index(src) if src in langs else -1
+            nxt = langs[(index + 1) % len(langs)]
+            self.cfg.mt.source_lang = nxt
+            self.cfg.mt.target_lang = nxt
+        else:
+            dst = (self.cfg.mt.target_lang or "").strip()
+            if not caps.can_reverse_direction(provider, self.cfg.mt.provider, src, dst):
+                return False
+            self.cfg.mt.source_lang, self.cfg.mt.target_lang = dst, src
+            self.cfg.ui.last_target_lang = self.cfg.mt.target_lang
+        self._fill_langs()
+        self.btn_start.setText(("停止" if self.running else "开始") + self._verb())
+        self.modeChanged.emit()
+        return True
 
     def _on_src(self, _idx: int) -> None:
         code = self.cmb_src.currentData()
@@ -993,7 +1573,6 @@ class ControlPanel(QWidget):
             self.cfg.mt.target_lang = self.cfg.mt.source_lang
         # 源语言变了，目标列表要去掉新源，否则会出现"中译中"
         self._fill_targets()
-        self._sync_lang_hint()
         self._apply_mode()
 
     def _on_dst(self, _idx: int) -> None:
@@ -1024,52 +1603,25 @@ class ControlPanel(QWidget):
     def refresh_engine_hint(self) -> None:
         """设置页保存后调用：引擎、翻译层都可能换了，语言下拉要跟着重建。"""
         self.clear_notice()
+        self._sync_engine_choices()
         self._fill_langs()
 
     def _refresh_hint(self) -> None:
         provider = self.cfg.asr.provider
-        name = engine_label(provider)
         src = self.cfg.mt.source_lang
-        dst = self.cfg.mt.target_lang
-        src_name = caps.label(src)
-        dst_name = caps.label(dst)
+        error = ""
         if provider == "aliyun" and not self.cfg.aliyun.resolved_app_key():
-            # 中文、英文是两个独立项目。缺哪个就明确说哪个，别等点了开始才报错
-            need = "英文" if src.startswith("en") else "中文"
-            self.lab_engine.setStyleSheet("color:#c22f34;font-size:12px;")
-            self.lab_engine.setText(
-                f"⚠ 阿里云还没填「{need}」项目的 AppKey，"
-                "中英是两个项目、两个 Appkey，请到设置里补齐"
-            )
-            return
-        if self.cfg.mode != "asr" and src == dst:
-            # 目标下拉已经排除了与源相同的项，走到这里只可能是手改了配置
-            self.lab_engine.setStyleSheet("color:#c22f34;font-size:12px;")
-            self.lab_engine.setText(
-                f"⚠ 源语言和目标语言都是{src_name}，不会有译文。请换一个目标语言"
-            )
-            return
-        self.lab_engine.setStyleSheet("")
-        if self.cfg.mode == "asr":
-            self.lab_engine.setText(f"引擎：{name} · 只出原文（{src_name}）")
-            return
-        if caps.has_builtin_translation(provider):
-            cap = caps.cap_of(provider)
-            # 自动检测源语言的引擎，把左边那栏写成"自动检测"，
-            # 否则会显示成「英文→中文」这种用户根本没选过的组合
-            head = "自动检测" if (cap is not None and cap.auto_source) else src_name
-            self.lab_engine.setText(
-                f"引擎：{name} · {head}→{dst_name}（识别器自带译文）"
-            )
-            return
-        mt, mt_ok = self._mt_status()
-        self.lab_engine.setText(f"引擎：{name} · {src_name}→{dst_name} → {mt}")
-        if not mt_ok:
-            self.lab_engine.setStyleSheet("color:#c22f34;font-size:12px;")
-            self.lab_engine.setText(
-                f"⚠ 翻译引擎{mt}还没配好，只会出原文——"
-                "到「设置 → 翻译」填账号，或换成大模型翻译"
-            )
+            language = "英文" if src.startswith("en") else "中文"
+            error = f"请在设置中填写阿里云{language}项目的 AppKey。"
+        elif self.cfg.mode == "interp":
+            if src == self.cfg.mt.target_lang:
+                error = "源语言和目标语言相同，请更换目标语言。"
+            elif not caps.has_builtin_translation(provider):
+                mt, ready = self._mt_status()
+                if not ready:
+                    error = f"请在设置中补全{mt}的账号信息。"
+        self.lab_engine.setText(error)
+        self.lab_engine.setVisible(bool(error))
 
     def _mt_status(self) -> tuple[str, bool]:
         """翻译层当前是谁、能不能用。识别器自带译文的不走这里。"""
@@ -1078,7 +1630,10 @@ class ControlPanel(QWidget):
             return "未接翻译引擎", False
         if p == "baidu":
             return "百度翻译", bool(self.cfg.fanyi.ready())
-        return p, True
+        if p == "llamacpp":
+            return self.cfg.local_mt.model, True
+        cap = caps.MT_CAPS.get(p)
+        return cap.short if cap else p, True
 
     def _on_action(self) -> None:
         if self.running:
@@ -1086,29 +1641,80 @@ class ControlPanel(QWidget):
         else:
             self.startRequested.emit()
 
+    def set_busy(self, text: str) -> None:
+        self.btn_start.setEnabled(False)
+        self.btn_start.setIcon(ui_icon("status-working", disabled="#2155c3"))
+        self.btn_start.setText(text)
+
     def set_running(self, running: bool, note: str = "") -> None:
+        self.btn_start.setIcon(ui_icon("session-stop" if running else "session-start", "#ffffff"))
         self.running = running
         self.btn_start.setText(("停止" if running else "开始") + self._verb())
         self.btn_start.setObjectName("danger" if running else "primary")
         self.btn_start.style().unpolish(self.btn_start)
         self.btn_start.style().polish(self.btn_start)
         if running:
-            self._set_pill("运行中", "#e8f3ec", "#1a7f45")
+            self._set_pill("运行中", "#e8f3ec", "#1a7f45", "status-working")
             self._dropped_shown = False
         elif note == "error":
-            self._set_pill("异常", "#fdecec", "#c22f34")
+            self._set_pill("异常", "#fdecec", "#c22f34", "status-error")
         else:
-            self._set_pill("就绪", "#eef2f8", "#6b7684")
+            self._set_pill("就绪", "#eef2f8", "#6b7684", "status-ready")
 
     # ------------------------------------------------------------------ 事件
     def apply_event(self, ev: Event) -> None:
+        if ev.meta.get("caption_only") and ev.meta.get("caption_previous"):
+            if (not self._order.stale_translation(ev.seg_id, ev.meta)
+                    and self._pairs.store_translation(ev, self._src_raw)):
+                self._queue_reflow(ev.seg_id)
+            return
+        if ev.meta.get("caption_only"):
+            if (ev.kind in ("translation", "draft_translation") and ev.seg_id in self._src_raw
+                    and store_caption(self._dst_parts, self.cfg, self._src_raw[ev.seg_id][0], ev)):
+                self._queue_reflow(ev.seg_id)
+            return
+        if ev.meta.get("stream_preview") or ev.meta.get("stream_end"):
+            self._apply_mt_preview(ev)
+            return
         if ev.kind in ("partial", "final"):
+            if ev.seg_id <= self._retired_through and ev.seg_id not in self._src_raw:
+                return
+            # **迟到旧原文不许回退显示**：旧原文最后抵达时，若不拦，
+            # 带条件的新原文会被旧正文覆盖，随后新版译文就配到旧原文上。
+            if self._order.stale_source(ev.seg_id, ev.meta):
+                return
             # final 可能是"占位"（云端真 final 还没回来），压暗一档区分
+            prev_src = self._src_raw.get(ev.seg_id, ("", False))[0]
+            if uses_local_mt(self.cfg):
+                if self.cfg.asr.provider == "google" and ev.kind == "final" and not ev.meta.get("placeholder"):
+                    self._local_previews.confirmed_source[ev.seg_id] = ev.text
+                correcting = self._order.same_confirmed_segment(ev.seg_id, ev.meta)
+                if any((row._dst_color == row._DST_DRAFT_COLOR or correcting) and row.dst.text()
+                       for row in self._blocks.get(ev.seg_id, ())):
+                    self._draft_handoff.arm(ev.seg_id)
+            paired_azure = self.cfg.asr.provider == "azure_translate" and ev.seg_id in self._dst_raw
             self._src_raw[ev.seg_id] = (
                 ev.text,
                 ev.kind == "final" and bool(ev.meta.get("placeholder")),
             )
-            if ev.kind == "partial":
+            # 版本台账无条件维护：拦旧译、拦旧原文都靠它，不是测量口径。
+            # 原文升版后旧译要一并清掉，否则「新原文 + 旧译文」照样错配；
+            # 但**单纯变长**不清：云端每秒都给整句全文，清一次就是一段空白。
+            drop = self._order.note_source(ev.seg_id, ev.meta, prev_text=prev_src, new_text=ev.text)
+            if uses_local_mt(self.cfg) and not ev.meta.get("placeholder"):
+                covered = self._dst_cover.get(ev.seg_id)
+                drop = bool(covered) and not is_prefix_version(covered, ev.text)
+            if drop:
+                self._dst_raw.pop(ev.seg_id, None)
+                self._dst_cover.pop(ev.seg_id, None)
+            # 原文又长了 = 这一行重新打开：解除封口，让随后的草稿译文能上屏。
+            # 不解除的话，第一次静默 1.5 秒之后这行就永久只剩终译，
+            # 长句中间再也没有"边说边译"。
+            self._sealed.discard(ev.seg_id)
+            other = self._pairs.note_source(ev, self._src_raw)
+            if other is not None:
+                self._queue_reflow(other)
+            if ev.kind == "partial" or paired_azure:
                 self._queue_reflow(ev.seg_id)
             else:
                 self._dirty.discard(ev.seg_id)
@@ -1116,18 +1722,70 @@ class ControlPanel(QWidget):
         elif ev.kind in ("translation", "draft_translation"):
             if ev.seg_id not in self._src_raw:
                 return
-            # 已经有定稿译文了，迟到的草稿一律不许覆盖。
-            # 慢接口（百度 0.5–2.3s）下草稿排队很久才回来，回来时这句早就定稿了；
-            # 原来照样写入，译文就从黑字退回灰字、内容还变了——用户说的
-            # "译文一直定不下来"有一半是这个。定稿是终态，草稿只是过程。
+            # **迟到旧译不许上屏**：译文事件带的是"受理那一刻"的原文版本/序号。
+            # 原文已经更到新版（rev 更大），这条旧译再写进来，就会出现
+            # "带条件的新原文 + 无条件的旧译文"同一行（A 的并发反例）。
+            if self._order.stale_translation(ev.seg_id, ev.meta):
+                return
+            if uses_local_mt(self.cfg) and (covered := ev.meta.get("cover_text")):
+                if not is_prefix_version(covered, self._src_raw[ev.seg_id][0]):
+                    return
+            azure_source = ""
+            if self.cfg.asr.provider == "azure_translate":
+                current = self._src_raw[ev.seg_id][0]
+                azure_source = ev.meta.get("cover_text") or current
+                if azure_source != current and not is_prefix_version(azure_source, current):
+                    return
+            # 终译是终态：**原文没变**时，迟到草稿不许把它改回灰字。
+            # 但原文在那之后又长了（`newer_than_shown`），草稿覆盖的是更长的
+            # 那句，属于正常推进——不放行的话，一行只要落过一次终译，
+            # 后面十几秒就再也没有"边说边译"（iTour 654 正是临时译文继续更新）。
             prev = self._dst_raw.get(ev.seg_id)
             if ev.kind == "draft_translation" and (
-                (prev is not None and not prev[1]) or ev.seg_id in self._sealed
+                (
+                    prev is not None
+                    and not prev[1]
+                    and not self._order.newer_than_shown(ev.seg_id, ev.meta)
+                )
+                or ev.seg_id in self._sealed
             ):
                 return
-            self._dst_raw[ev.seg_id] = (ev.text, ev.kind == "draft_translation")
-            self._dirty.discard(ev.seg_id)
-            self._reflow(ev.seg_id)
+            # 草稿只是把上一版终译往后接（同一句继续翻）时，保留终译样式：
+            # 否则说话期间译文每秒黑→灰闪一次，比"稍旧"更难看。
+            draft_flag = ev.kind == "draft_translation"
+            if (
+                draft_flag
+                and prev is not None
+                and not prev[1]
+                and extends(prev[0], ev.text)
+            ):
+                draft_flag = False
+            self._dst_raw[ev.seg_id] = (ev.text, draft_flag)
+            self._dst_cover[ev.seg_id] = ev.meta.get("cover_text") or self._src_raw[ev.seg_id][0]
+            if azure_source:
+                if {self.cfg.azure.language, self.cfg.mt.target_lang} == {"zh", "en"}:
+                    evidence = self._azure_evidence.setdefault(ev.seg_id, AzureSentenceEvidence())
+                    if ev.kind == "draft_translation":
+                        evidence.note(azure_source, ev.text, speech_pause_ms=ev.meta.get("speech_pause_ms", 0))
+            # `seq` 无条件跟踪：乱序判断要用它；`rev`/`src_rev` 只作探针
+            self._order.note_translation(ev.seg_id, ev.meta)
+            if bench.ENABLED:
+                for key, store in (
+                    ("rev", self._dst_rev),
+                    ("src_rev", self._dst_src_rev),
+                ):
+                    if ev.meta.get(key) is not None:
+                        try:
+                            store[ev.seg_id] = int(ev.meta[key])
+                        except (TypeError, ValueError):
+                            pass
+            if ev.kind == "draft_translation":
+                # 一体引擎（Azure/Qwen）的中间译文每秒能来十几次：走 50ms 攒批，
+                # 否则每一条都整行重排，字幕条会抖、CPU 也吃不消。
+                self._queue_reflow(ev.seg_id)
+            else:
+                self._dirty.discard(ev.seg_id)
+                self._reflow(ev.seg_id)
         elif ev.kind == "sealed":
             # 这一行不会再变了：记下来，迟到的草稿到此为止
             self._sealed.add(ev.seg_id)
@@ -1135,6 +1793,10 @@ class ControlPanel(QWidget):
                 self._sealed = set(sorted(self._sealed)[-1000:])
             self._dirty.discard(ev.seg_id)
             self._reflow(ev.seg_id)
+        elif ev.kind == "retract":
+            # 整行都不作数：真定稿证明这一行只是本段的错误预览（上一行收口后
+            # 另起的空行）。撤块 + 标退休，迟到事件不再上屏。
+            self._retract(ev.seg_id)
         elif ev.kind == "metric":
             m = ev.meta
             if "首字_ms" in m:
@@ -1148,7 +1810,7 @@ class ControlPanel(QWidget):
             if "可见_ms" in m:
                 self.m_e2e.set(m["可见_ms"])
         elif ev.kind == "error":
-            self._set_pill("异常", "#fdecec", "#c22f34")
+            self._set_pill("异常", "#fdecec", "#c22f34", "status-error")
             # 错误原文要看得见：以前只变个红点，用户根本不知道是鉴权失败还是网络断了
             scope = {"asr": "识别", "mt": "翻译", "capture": "音频"}.get(
                 ev.meta.get("scope", ""), ""
@@ -1162,14 +1824,14 @@ class ControlPanel(QWidget):
             # 这个数以前只存在于引擎内部，出了"字幕少一句"根本没人能归因。
             dropped = float(ev.meta.get("dropped_ms") or 0)
             if dropped >= 200:
-                self._set_pill(f"丢音 {dropped / 1000:.1f}s", "#fff4e5", "#b26a00")
+                self._set_pill(f"丢音 {dropped / 1000:.1f}s", "#fff4e5", "#b26a00", "status-error")
                 self.pill.setToolTip(
                     f"队列/未连接共丢掉 {dropped / 1000:.1f} 秒音频。\n"
                     "偶发一次多半是设备抖动；持续增长说明送不进识别服务。"
                 )
                 self._dropped_shown = True
             elif self._dropped_shown:
-                self._set_pill("运行中", "#e8f3ec", "#1a7f45")
+                self._set_pill("运行中", "#e8f3ec", "#1a7f45", "status-working")
                 self._dropped_shown = False
         elif ev.kind == "status" and ev.text == "silent_capture":
             # 选错端点/独占模式时，用户看到的只是"一直没字幕"，必须给一句能照着做的话
@@ -1211,7 +1873,41 @@ class ControlPanel(QWidget):
         self.empty.setText(self.EMPTY_TIP)
         self.empty.show()
 
+    def _apply_mt_preview(self, ev: Event) -> None:
+        if uses_local_mt(self.cfg):
+            source = self._src_raw.get(ev.seg_id)
+            if source and self._local_previews.apply(ev, source[0], self._order):
+                self._queue_reflow(ev.seg_id)
+            return
+        previous = self._mt_preview
+        if ended := ev.meta.get("stream_end"):
+            self._closed_mt_stream = max(self._closed_mt_stream, ended)
+            if previous is not None and previous.meta["stream_preview"] == ended:
+                self._mt_preview = None
+                self._queue_reflow(previous.seg_id)
+            return
+        stream_id = ev.meta["stream_preview"]
+        if stream_id <= self._closed_mt_stream or ev.seg_id not in self._src_raw:
+            return
+        if "caption_index" in ev.meta:
+            units = live_caption_units(self._src_raw[ev.seg_id][0], self.cfg)
+            index = ev.meta["caption_index"]
+            if not 0 <= index < len(units) or not translation_fits(self.cfg, ev.meta["caption_source"], units[index]):
+                return
+        if previous is not None and (stream_id, ev.meta["seq"]) <= (
+            previous.meta["stream_preview"], previous.meta["seq"],
+        ):
+            return
+        self._mt_preview = ev
+        if previous is not None and previous.seg_id != ev.seg_id:
+            self._queue_reflow(previous.seg_id)
+        self._queue_reflow(ev.seg_id)
+
     def clear_stream(self) -> None:
+        self._stop_tail_anim()
+        # 换场/清屏：拦截台账原地清空（外面还持有这些 dict 的别名，不能换对象）
+        self._order.reset()
+        self.stream.setContentsMargins(0, 0, 4, 0)
         for w in self._flat:
             self.stream.removeWidget(w)
             w.deleteLater()
@@ -1219,5 +1915,19 @@ class ControlPanel(QWidget):
         self._blocks.clear()
         self._src_raw.clear()
         self._dst_raw.clear()
+        self._mt_preview = None
+        self._closed_mt_stream = 0
+        self._dst_cover.clear()
+        self._dst_parts.clear()
+        self._azure_evidence.clear()
+        self._retired_through = -1
+        self._history_anchor_timer.stop()
+        self._history_anchor = None
+        self._dirty_timer.stop()
+        self._dirty.clear()
+        self._draft_handoff.clear()
+        self._pairs.clear()
+        self._local_previews.clear()
+        self._sealed.clear()
         self._stick = True
         self.clear_notice()

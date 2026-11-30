@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 
 from echobridge import capabilities as caps
@@ -70,6 +71,38 @@ def test_build_uses_tencent_section() -> None:
     t._client.close()
 
 
+def test_build_passes_prompt_layout() -> None:
+    """布局开关必须传到混元：只换 key/端点、布局仍吃默认值，开关等于失效。
+
+    A 用真实工厂复现过：配置 `separate` 后，`tencent_mt` 仍生成旧格式请求。
+    根因是 `build()` 自己拼了一个 `MtConfig`，新字段没搬过去。
+    """
+    import json
+
+    cfg = _cfg(api_key="sk-test")
+    cfg.mt.prompt_layout = "separate"
+    t = build_translator(cfg)
+    assert t.cfg.prompt_layout == "separate"
+
+    msgs = t._messages("hello", [("上一句", "previous")], None)
+    payload = json.loads(msgs[1]["content"])
+    assert payload["text"] == "hello"
+    assert payload["history"] == [{"source": "上一句", "translation": "previous"}]
+    assert "【数据边界】" in msgs[0]["content"]
+    t._client.close()
+
+
+def test_build_keeps_legacy_layout_by_default() -> None:
+    """默认不选布局时，混元的请求与旧版一致（不含新声明）。"""
+    cfg = _cfg(api_key="sk-test")
+    t = build_translator(cfg)
+    assert t.cfg.prompt_layout == "legacy"
+    msgs = t._messages("hello", None, None)
+    assert "【数据边界】" not in msgs[0]["content"]
+    assert msgs[1]["content"] == "【待译原文】\nhello"
+    t._client.close()
+
+
 def test_build_defaults_when_fields_blank() -> None:
     cfg = _cfg(api_key="sk-test", model="", base_url="")
     t = build_translator(cfg)
@@ -96,3 +129,104 @@ def test_redacted_hides_key() -> None:
     cfg = _cfg(api_key="sk-abcdefghijklmnop")
     shown = cfg.redacted()["tencent"]["api_key"]
     assert "abcdefghijklmnop" not in shown
+
+
+def test_live_streaming_is_opt_in() -> None:
+    for enabled in (False, True):
+        cfg = _cfg(api_key="sk-test")
+        if enabled:
+            cfg.tencent.streaming = True
+        mt = build_translator(cfg)
+        try:
+            assert mt.streaming is enabled
+        finally:
+            mt._client.close()
+
+
+def test_stream_reads_only_translation_text_and_returns_the_full_response() -> None:
+    import json
+
+    mt = build_translator(_cfg(api_key="sk-test"))
+    events = [
+        {"choices": [{"delta": {"role": "assistant", "reasoning_content": "内部"}}]},
+        {"choices": [{"delta": {"content": "Keep the"}}]},
+        {"choices": [{"delta": {"content": " valve open."}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"total_tokens": 20}},
+    ]
+    drained = []
+
+    class Body(httpx.SyncByteStream):
+        def __iter__(self):
+            yield "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+            yield b"data: [DONE]\n\n"
+            drained.append(True)
+
+    def handle(request):
+        assert json.loads(request.content)["stream"] is True
+        return httpx.Response(200, stream=Body(), headers={"content-type": "text/event-stream"})
+
+    mt._client.close()
+    with httpx.Client(base_url=DEFAULT_BASE, transport=httpx.MockTransport(handle)) as client:
+        mt._client = client
+        previews = []
+        out = mt.translate_stream("阀门保持开启。", [], on_progress=previews.append)
+    assert previews == ["Keep the", "Keep the valve open."]
+    assert out == previews[-1]
+    assert drained == [True]
+
+
+def test_truncated_stream_cannot_be_promoted_to_final() -> None:
+    mt = build_translator(_cfg(api_key="sk-test"))
+    body = 'data: {"choices":[{"delta":{"content":"Keep the"}}]}\n\n'
+    mt._client.close()
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body))
+    with httpx.Client(base_url=DEFAULT_BASE, transport=transport) as client:
+        mt._client = client
+        previews = []
+        with pytest.raises(TranslationError, match="完成前断开"):
+            mt.translate_stream("阀门保持开启。", [], on_progress=previews.append)
+    assert previews == ["Keep the"]
+
+
+def test_live_stream_timeout_is_local_to_the_request() -> None:
+    mt = build_translator(_cfg(api_key="sk-test"))
+    timeouts = []
+
+    def handle(request):
+        timeouts.append(request.extensions["timeout"])
+        if len(timeouts) == 1:
+            raise httpx.ReadTimeout("no first chunk", request=request)
+        return httpx.Response(200, text=(
+            'data: {"choices":[{"delta":{"content":"译文"},"finish_reason":"stop"}]}\n\n'
+            'data: [DONE]\n\n'
+        ))
+
+    mt._client.close()
+    with httpx.Client(base_url=DEFAULT_BASE, transport=httpx.MockTransport(handle)) as client:
+        mt._client = client
+        with pytest.raises(TranslationError, match="ReadTimeout"):
+            mt.translate_stream("An old sentence.", [], on_progress=lambda _: None, read_timeout_s=3.5)
+        assert mt.translate_stream("The next sentence.", [], on_progress=lambda _: None) == "译文"
+    assert (timeouts[0]["read"], timeouts[0]["connect"]) == (3.5, 2.5)
+    assert timeouts[1]["read"] == 5.0
+
+@pytest.mark.parametrize("failure,retries", [(httpx.ConnectTimeout, 1), (httpx.ReadTimeout, 0)])
+def test_batch_reconnects_only_when_no_request_was_sent(failure, retries):
+    mt = build_translator(_cfg(api_key="sk-test"))
+    seen = []
+    def handle(request):
+        seen.append(request.content)
+        if len(seen) == 1:
+            raise failure("timeout", request=request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Ready."}}]})
+    mt._client.close()
+    with httpx.Client(base_url=DEFAULT_BASE, transport=httpx.MockTransport(handle)) as client:
+        mt._client = client
+        if retries:
+            assert mt.translate("准备好了。", []) == "Ready."
+            assert seen[0] == seen[1]
+        else:
+            with pytest.raises(TranslationError):
+                mt.translate("准备好了。", [])
+        assert len(seen) == 1 + retries

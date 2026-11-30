@@ -113,6 +113,13 @@ class SubtitlePolicy:
     cased: bool = True
     min_silence_ms: int = 0          # 0 = 用全局 vad.min_silence_ms
     max_segment_s: float = 0.0       # 0 = 用全局 vad.max_segment_s
+    #: **中文/日韩**的段上限，覆盖 `max_segment_s`。0 = 沿用 `max_segment_s`。
+    #:
+    #: 中英的"切碎"代价不一样：英文硬切只断在词间（有空格、译出来还能读），
+    #: 中文硬切会把词劈开，模型还会给半句补一个句号——实测 7.5 秒切出
+    #: "...组织对各子公司开展了全。/ 覆盖的检查评价。"，看着像错字。
+    #: 所以整段解码的引擎可以给英文收上限、让中文按自然停顿走到全局兜底。
+    max_segment_s_cjk: float = 0.0
     max_chars: int = 800
     max_s: float = 120.0
     #: 识别结果末尾带**真句号**时要不要立刻落句。
@@ -155,11 +162,29 @@ class SubtitlePolicy:
     #: （`soft_break_ms`，默认 200ms）再切，最多多等 1.5 秒。
     #:
     #: 中文连续讲话时 `max_segment_s` 那一刀常落在词中间（"嫉妒" → "极。/妒？"），
-    #: 等一个短停顿切点就落在词/短语边界。**只对中文走**（英文硬切本来就有
-    #: `cut_grace_ms`，而且词间有空格，劈开也能读）。
+    #: 等一个短停顿切点就落在词/短语边界。英文默认不走这里——整段解码的本地引擎
+    #: 另用 `cut_at_pause_latin` 单独打开（云端引擎有 `cut_grace_ms` 兜着，
+    #: 而且它们本来就不靠本地这一刀断句）。
     cut_at_pause: bool = True
-
-
+    #: 英文/拉丁语系也「硬切等软停顿」。默认关。
+    #:
+    #: 整段解码的本地引擎把段长压到 6 秒后，英文也会被劈在词中间：实测医学素材
+    #: 的下一段从 "onary artery disease" 起头，模型把它接成 "Cardio-artery
+    #: disease" / "Cardiary artery disease"——每个错都是段首丢了半个词。
+    #: 打开后到点先等一个 200ms 词间停顿再切（最多多等 1.5 秒）。
+    cut_at_pause_latin: bool = False
+    pause_window_s: float = 0.0  # 硬切前可等自然停顿的时长，适用于中英文。
+    #: **接受"前缀版本"的译文**（累积型识别器专用，默认关）。
+    #:
+    #: 火山 / 阿里 / Qwen 一个字幕行会一路长到底，而一次翻译往返要 0.5–2 秒：
+    #: 译文回来时原文通常又长了一两版。旧译文翻的是当前正文的**前缀**，仍然
+    #: 成立（随后被新版覆盖），应该受理。
+    #:
+    #: 反过来，要求"译文对应的原文 == 当前正文"就等于要求翻译比说话快：实测
+    #: 火山英文 32 秒、38 条定稿只剩 1 条译文（11-04 基线是 31 条），整条译文流
+    #: 被饿死。这条只对**行会持续变长**的引擎打开；百度 / Azure / Google 的行
+    #: 到硬切就封口，仍走严格核对，行为不变。
+    mt_accept_prefix: bool = False
 #: **未知引擎的兜底**：按"云端断句 + 有标点"这套最保守的默认走。
 #: 真正的引擎一律用下面各自的对象——共用同一个实例就等于"改一处、两家一起变"，
 #: 之前火山和阿里就是这么绑在一起的，加一个字段得同时验两个引擎。
@@ -178,13 +203,13 @@ CLOUD_SENTENCE = SubtitlePolicy(tail_grace_ms=900)
 #:
 #: 服务端的判停阈值（`end_window_size`）必须**早于**本地 VAD，否则我们先切、
 #: 它后判停，这一句的定稿就会落到下一段头上——见 `asr/volc_asr.py`。
-VOLC_SENTENCE = SubtitlePolicy(tail_grace_ms=900)
+VOLC_SENTENCE = SubtitlePolicy(tail_grace_ms=900, mt_accept_prefix=True)
 
 #: 阿里云 NLS：同样是云端标点，但它的 `SentenceEnd` 给的是**本段累积全文**，
 #: 行装配靠 `extends` 一路续写——一行会一直长到底（这是"一行到底"的根因）。
 #: 以后要让"一行几句"落到这里（`max_row_sentences` 那套），**只改这个对象**，
 #: 不要动 `VOLC_SENTENCE`：火山是按 utterance 增量给的，行本来就会自然断开。
-ALIYUN_SENTENCE = SubtitlePolicy(tail_grace_ms=900)
+ALIYUN_SENTENCE = SubtitlePolicy(tail_grace_ms=900, mt_accept_prefix=True)
 
 #: 百度：流式接口只回全小写裸文本，没有标点、没有句首大写。
 #: 停顿阈值压到 280ms（快语速英文句子之间常只停 100–300ms），
@@ -223,6 +248,27 @@ SERVER_SENTENCE = SubtitlePolicy(
     max_segment_s=30.0,
     tail_grace_ms=900,
     reveal_cps=40.0,
+    mt_accept_prefix=True,
+)
+
+#: Google Speech-to-Text V2（chirp_3）流式。
+#: 它的 `is_final` 是**音频片段级**的，不是句子级：32.5 秒实测 63 条 final，
+#: 内容是同一句的逐版改写（`But let me just set.` → `set the record.` →
+#: `set the record straight.`），每条还都被 `enable_automatic_punctuation`
+#: 补了一个句号。照着标点落句 = 63 次落句、11 行碎字幕。
+#: 所以关掉 `punct_end`，让本地 VAD / 时长决定句界；`_final` 在适配层累积。
+#:
+#: 6 秒后优先在停顿收口。没有停顿时保留有界的连续语音窗口。
+GOOGLE_CHUNK = SubtitlePolicy(
+    punct_end=False,
+    min_silence_ms=800,
+    min_silence_ms_cjk=620,
+    pause_window_s=14.0,
+    max_segment_s=6.0,
+    max_chars=600,
+    cut_is_boundary=True,
+    cut_grace_ms=250,
+    tail_grace_ms=1200,
 )
 
 #: Azure Speech / Speech-Translate。
@@ -234,25 +280,6 @@ SERVER_SENTENCE = SubtitlePolicy(
 #:
 #: 所以它和百度同一类：**本地补标点 + 靠停顿断句**（`cloud_punct=False`
 #: 会让 `factory` 包上 `RulePunctuatedAsr`，段首大写、段末补句号）。
-#: Google Speech-to-Text V2（chirp_3）流式。
-#: 它的 `is_final` 是**音频片段级**的，不是句子级：32.5 秒实测 63 条 final，
-#: 内容是同一句的逐版改写（`But let me just set.` → `set the record.` →
-#: `set the record straight.`），每条还都被 `enable_automatic_punctuation`
-#: 补了一个句号。照着标点落句 = 63 次落句、11 行碎字幕。
-#: 所以关掉 `punct_end`，让本地 VAD / 时长决定句界；`_final` 在适配层累积。
-#:
-#: 8 秒太长了：一段连续讲话会被并成两三句话一块，译文也跟着整段重翻。
-#: 收到 6 秒 + 硬切封行，块就停在一到两句上。
-GOOGLE_CHUNK = SubtitlePolicy(
-    punct_end=False,
-    min_silence_ms=300,
-    max_segment_s=6.0,
-    max_chars=600,
-    cut_is_boundary=True,
-    cut_grace_ms=250,
-    tail_grace_ms=1200,
-)
-
 AZURE_SENTENCE = SubtitlePolicy(
     cloud_punct=False,
     cased=False,
@@ -268,6 +295,54 @@ AZURE_SENTENCE = SubtitlePolicy(
     cut_grace_ms=300,
     tail_grace_ms=900,
 )
+
+# 一体式的原文和译文来自同一个 SDK 句段，不能再用中文标点或本地 VAD 拆开。
+AZURE_TRANSLATE_SENTENCE = SubtitlePolicy(
+    cased=False,
+    punct_end=False,
+    phrase_mode=False,
+    tail_grace_ms=1200,
+)
+
+#: 本地 Rumble-2-Flash（`asr/local.py`，0.5B，CPU **整段**解码）。
+#:
+#: 段内累计音频送流式识别供预览，段末仍以整段重新解码。预览标点不触发切段。
+#: 段长每多一秒，预填充就多 14 个音频 token（`107 tokens / 7.5 s`），
+#: 落句延迟跟着涨约 0.13 秒。
+#:
+#: 2026-11-28 重新标定（i3-12100 / 4 线程，与本地 HY-MT3 Q4 同时跑，
+#: 素材 `test video/eng 医学.mp4` 与 `ch-金融.mp4`）：
+#:
+#: | 素材 | 段上限 | 段数 | 落句 mean | 段首文字 |
+#: | 英文 75s | 7.5s 硬切 | 11 | 948 ms | 缺主语的半句 |
+#: | 英文 75s | 6.0s 硬切 | 13 | **787 ms** | "onary artery" → "Cardio-artery" |
+#: | 英文 75s | **6.0s 等软停顿** | 11 | 816 ms | 词完整 |
+#: | 中文 75s | 12.0s（旧 `inf`→全局） | 6 | 1650 ms | — |
+#: | 中文 75s | 8.0s | 8 | 1263 ms | — |
+#: | 中文 75s | **6.0s 等软停顿** | 10 | **1043 ms** | 断在短语边界 |
+#:
+#: 「落句」是句尾音频 → 字幕出现的墙钟差，只受段长与解码速度影响。
+#: 全长复测（英文 304s / 51 段、中文 576s / 72 段）落句 mean 694 / 918 ms、
+#: p90 773 / 1015 ms，无一条报错、停机各 2.2 秒排空。
+#:
+#: 中英都要**等软停顿**，只是理由不同：
+#: - 中文 7.5 秒硬切会把"全覆盖"劈成"全。/ 覆盖的"，模型还给半句补句号。
+#: - 英文 6 秒硬切劈在词中，下一段从 "onary artery disease" 起头，模型接成
+#:   "Cardio-artery disease" / "Cardiary artery disease"——医学素材里全是术语，
+#:   这种错比慢 0.15 秒刺眼。（`cut_at_pause_latin`）
+#:
+#: 其余字段保持云端默认：模型自带标点与句首大写；硬切**不**算句界——
+#: 这一刀后面还有话，封行会把一句劈成两块。
+RUMBLE_SENTENCE = SubtitlePolicy(max_segment_s=6.0, max_segment_s_cjk=6.0,
+                                 cut_at_pause_latin=True)
+
+#: 本地 Qwen3-ASR-1.7B（同一条 llama.cpp 路线，模型更大）。
+#:
+#: Qwen 仍在段末整段解码，段长直接影响出字延迟，
+#: 所以英文同样收到 7.5 秒；中文不跟着收（7.5 秒会把词劈开，模型还会补句号）。
+#: 单独一个对象而不是复用 `RUMBLE_SENTENCE`：两个模型大小差 3 倍，
+#: 以后按模型调段长时不该互相牵连。
+QWEN_ASR_SENTENCE = SubtitlePolicy(max_segment_s=7.5, max_segment_s_cjk=float("inf"))
 
 
 # ---------------------------------------------------------------- 能力记录
@@ -309,6 +384,8 @@ class AsrCap:
 
 
 # 顺序 = 界面里的排列顺序。config.asr.provider 的取值就是这里的 key。
+LOCAL_ASR = ("rumble2_flash", "qwen3_asr")
+
 ASR_CAPS: dict[str, AsrCap] = {
     "volc": AsrCap(
         key="volc",
@@ -341,7 +418,7 @@ ASR_CAPS: dict[str, AsrCap] = {
         langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
         translation="builtin",
         needs=("azure.api_key", "azure.region"),
-        subtitle=AZURE_SENTENCE,
+        subtitle=AZURE_TRANSLATE_SENTENCE,
     ),
     "qwen_translate": AsrCap(
         key="qwen_translate",
@@ -369,12 +446,10 @@ ASR_CAPS: dict[str, AsrCap] = {
         needs=("google.service_account_file",),
         subtitle=GOOGLE_CHUNK,
     ),
-    "sherpa_online": AsrCap(
-        key="sherpa_online",
-        short="本机离线 sherpa",
-        langs=("zh", "en"),
-        needs=("asr.model_dir",),
-    ),
+    "qwen3_asr": AsrCap(key="qwen3_asr", short="本地 Qwen3-ASR 1.7B",
+                        langs=LANG_ORDER, streaming=False, subtitle=QWEN_ASR_SENTENCE),
+    "rumble2_flash": AsrCap(key="rumble2_flash", short="本地 Rumble-2-Flash",
+                            langs=LANG_ORDER, streaming=True, subtitle=RUMBLE_SENTENCE),
     # ---- 以下不进界面下拉，但注册表里保留，工厂/降级还要用 ----
     "azure_mai": AsrCap(
         key="azure_mai",
@@ -424,6 +499,10 @@ MT_CAPS: dict[str, MtCap] = {
         # 模型本身支持 33 种，这里只放开项目里有的短码（粤语未实测）
         targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru"),
     ),
+    "deepseek": MtCap(key="deepseek", short="DeepSeek Flash 文字翻译",
+                      targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru")),
+    "llamacpp": MtCap(key="llamacpp", short="本地混元翻译（llama.cpp）",
+                      targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru")),
     "baidu": MtCap(
         key="baidu",
         short="百度翻译",
@@ -475,6 +554,11 @@ def targets_of(provider: str, mt_provider: str) -> tuple[str, ...]:
     return mt.targets if mt else ()
 
 
+def can_reverse_direction(provider: str, mt_provider: str, src: str, dst: str) -> bool:
+    """反向后，识别引擎必须能听原目标语言，翻译引擎必须能输出原源语言。"""
+    return src != dst and dst in langs_of(provider) and src in targets_of(provider, mt_provider)
+
+
 def can_interp(provider: str, mt_provider: str) -> bool:
     """同传能不能真的产出译文。"""
     if has_builtin_translation(provider):
@@ -486,6 +570,16 @@ def subtitle_policy(provider: str) -> SubtitlePolicy:
     """这个引擎的字幕策略。未知引擎按云端断句那套（最保守）。"""
     cap = ASR_CAPS.get(provider)
     return cap.subtitle if cap else CLOUD_SENTENCE
+
+
+def uses_live_caption_units(cfg: Any) -> bool:
+    """字幕条按可见句块送译，并按句块归属接收流式译文。"""
+    if cfg.mode != "interp" or cfg.mt.provider not in ("tencent_mt", "deepseek"):
+        return False
+    pair = (cfg.mt.source_lang, cfg.mt.target_lang)
+    if cfg.asr.provider == "google":
+        return pair in (("en", "zh"), ("zh", "en"))
+    return cfg.asr.provider == "volc" and pair == ("en", "zh")
 
 
 def engine_choices() -> list[tuple[str, str]]:

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
+  <title>用户头像</title>
+  <circle cx="12" cy="6.4" r="4.5"/>
+  <path fill-rule="evenodd" d="M3 19a7.3 7.3 0 0 1 7.3-7.3h3.4A7.3 7.3 0 0 1 21 19v1q0 1.5-1.5 1.5h-15Q3 21.5 3 20z"/>
+</svg>

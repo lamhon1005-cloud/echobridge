@@ -85,7 +85,9 @@ def test_stable_index_growing_text():
         (0.34, "各位同事今天"),
         (0.46, "各位同事今天上午"),
     )
-    assert bench.stable_index(s) == 2
+    # 稳定点要求观察满 300ms：序列在 0.46s 结束，须显式给出句尾 0.70s，
+    # 否则最后一条之后只观察到 120ms，不能算 window。
+    assert bench.stable_index(s, t_end=0.70) == 2
 
 
 def test_stable_index_rejects_rewrite():
@@ -97,7 +99,7 @@ def test_stable_index_rejects_rewrite():
         (0.40, "个位同事今天上午"),
         (0.52, "个位同事今天上午我们"),
     )
-    assert bench.stable_index(s) == 2
+    assert bench.stable_index(s, t_end=0.80) == 2
 
 
 def test_stable_index_ignores_trailing_punctuation():
@@ -107,7 +109,8 @@ def test_stable_index_ignores_trailing_punctuation():
         (0.22, "we should focus on"),
         (0.34, "we should focus on the"),
     )
-    assert bench.stable_index(s) == 0
+    # 同上：须给出句尾，证明这 400ms 真的被观察到
+    assert bench.stable_index(s, t_end=0.50) == 0
     assert bench.norm_key("we should focus.") == "we should focus"
 
 

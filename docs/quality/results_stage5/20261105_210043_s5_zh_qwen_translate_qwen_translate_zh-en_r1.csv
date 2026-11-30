@@ -1,0 +1,3 @@
+﻿round,row,born_by,segments,dur_s,a_on,a_off,L1_first_char_ms,L2_stable_ms,L3_final_ms,L3p_placeholder_ms,L4_mt_first_ms,L4_kind,L4_applicable,L4_failed,L4_na_reason,L5_mt_final_ms,mt_paired,L6_paint_after_partial_ms,L6_paint_after_mt_ms,L3_minus_engine_ms,R1_prefix_stable,R1_rewritten,R1_compared,R2_final_rewrites,n_partial,n_final,n_draft_mt,n_final_mt,src_len,dst_len,placeholder_only,clock_ok
+1,1,partial,15,21.5,0.04,86.04,984.7,4045.0,3682.4,,1024.8,draft,True,False,,3682.4,True,,,0.8,0.98,5,253,4,254,15,25,6,109,216,False,True
+1,4,draft_translation,9,21.5,64.54,120.0,,,1987.0,,,,False,False,born_by_final,1987.1,True,,,20.6,0.986,1,73,3,74,9,15,4,5,69,False,True

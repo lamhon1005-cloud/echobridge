@@ -2,21 +2,34 @@
 
 from __future__ import annotations
 
+import httpx
+
 from ..config import AppConfig, MtConfig, TencentMtConfig
 from .base import TranslationError
-from .llm import LlmTranslator
+from .llm import StreamingLlmTranslator
 
 DEFAULT_BASE = "https://tokenhub.tencentmaas.com/v1"
 DEFAULT_MODEL = TencentMtConfig.model
 
 
-class TencentMtTranslator(LlmTranslator):
+class TencentMtTranslator(StreamingLlmTranslator):
     """复用 LLM 那套 prompt 与 HTTP 客户端，只是配置来源不同。"""
 
     name = "tencent_mt"
+    display_name = "腾讯混元"
 
-    def __init__(self, cfg: MtConfig) -> None:  # noqa: D107 - 与父类同签名
+    def __init__(self, cfg: MtConfig, *, streaming: bool = False) -> None:
         super().__init__(cfg)
+        self.streaming = streaming
+
+    def translate(self, text: str, context=None, *, terms=None) -> str:
+        # 连接未建立，请求正文尚未发出。重连一次可保住定稿。
+        try:
+            return super().translate(text, context, terms=terms)
+        except TranslationError as exc:
+            if not isinstance(exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout)):
+                raise
+        return super().translate(text, context, terms=terms)
 
 
 def build(cfg: AppConfig, on_error=None) -> TencentMtTranslator:
@@ -36,5 +49,8 @@ def build(cfg: AppConfig, on_error=None) -> TencentMtTranslator:
         target_lang=cfg.mt.target_lang,
         context_turns=cfg.mt.context_turns,
         timeout_s=cfg.mt.timeout_s,
+        # 请求布局必须跟着主配置走：只把 key/端点换成腾讯的，布局仍用默认值，
+        # 用户在设置里选了 separate，混元那边还是旧格式（A 用真实工厂复现）。
+        prompt_layout=cfg.mt.prompt_layout,
     )
-    return TencentMtTranslator(shim)
+    return TencentMtTranslator(shim, streaming=t.streaming)

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import threading
 
+import pytest
+
 from echobridge.asr.base import join_text
 
 
@@ -41,25 +43,12 @@ class _Resp:
 
 
 def _bare_google():
-    import queue
-
     from echobridge.asr.google_grpc import GoogleGrpcAsr
 
     g = object.__new__(GoogleGrpcAsr)
-    g._lock = threading.Lock()
-    g._final = ""
-    g._partial = ""
-    g._shown = ""
-    g._last_partial_t = 0.0
-    g._decode_ms = 0.0
-    # 非阻塞落句那套状态：段号 / 已认领段 / 迟到增量 / sink
-    g._seg = 0
-    g._claimed = set()
-    g._late = {}
-    g._sink = None
-    # accept() 要把音频塞进发送队列；这里用真队列但不启动发送线程
-    g._q = queue.Queue(maxsize=600)
-    g._dropped = 0
+    from echobridge.config import GoogleConfig
+    g.cfg = GoogleConfig(model="long")
+    g._init_turns()
     g.on_error = lambda m: None
     return g
 
@@ -89,7 +78,7 @@ def test_google_display_never_shrinks_when_cloud_splits_sentences():
     assert seen[2].startswith("各位同事，今天上午我们讨论三件事。第")
     assert seen[-1].endswith("第二，隐患整改的完成率。")
     # 落句时不能丢掉最后一片还没定稿的 partial
-    g._partial = "第三"
+    g._turn.partial = "第三"
     assert g.result().endswith("第三")
 
 
@@ -111,8 +100,8 @@ def np_zero():
 
 def test_google_result_keeps_trailing_partial():
     g = _bare_google()
-    g._final = "Good morning everyone."
-    g._partial = "Today we will"
+    g._turn.confirmed = "Good morning everyone."
+    g._turn.partial = "Today we will"
     assert g.result() == "Good morning everyone. Today we will"
     assert g.result() == "", "取过一次就清空，不会重复投递"
 
@@ -148,6 +137,7 @@ def test_azure_speech_display_accumulates_finals_and_partial():
 
 # ---------------------------------------------------------------- Azure 一体
 def _bare_azure_translate():
+    from types import SimpleNamespace
     from echobridge.asr.azure_translate import AzureTranslateAsr
 
     a = object.__new__(AzureTranslateAsr)
@@ -157,24 +147,196 @@ def _bare_azure_translate():
     a._claimed = set()
     a._partial = ""
     a._partial_mt = ""
+    a._pause_boundary = None
+    a._partial_off = -1.0
+    a._partial_end_s = -1.0
+    a._ends = {}
+    a._drafts = {}
+    a._handoff_s = None
+    a._fed_s = 7.0
+    a._seg_start_s = {1: 0.0}
+    a._sink = None
+    a._sdk = SimpleNamespace(ResultReason=SimpleNamespace(TranslatedSpeech=1, RecognizedSpeech=2))
+    a.target, a.target_locale = "zh", "zh-Hans"
+    a.on_error = lambda message: pytest.fail(message)
     return a
 
 
-def test_azure_translate_display_accumulates_finals_in_segment():
-    a = _bare_azure_translate()
-    a._finals[1] = [(0.0, "各位同事，今天上午我们讨论三件事。", "Hello everyone.")]
-    a._partial = "第二"
-    assert a._display_locked() == "各位同事，今天上午我们讨论三件事。第二"
+def _azure_result(text, offset, dst="", duration=1):
+    from types import SimpleNamespace
+    return SimpleNamespace(result=SimpleNamespace(
+        text=text, offset=round(offset * 1e7), duration=round(duration * 1e7),
+        translations={"zh-Hans": dst} if dst else {}, reason=1,
+    ))
 
 
-def test_azure_translate_take_final_falls_back_to_partial():
-    """一句都没定稿就收句：用当前临时结果顶上，别让整句丢掉。"""
+def test_azure_roll_preserves_the_next_paired_preview_after_a_late_final():
     a = _bare_azure_translate()
-    a._partial = "各位同事，今天上午"
-    a._partial_mt = "Hello everyone."
-    got = a.take_final(1)
-    assert got == ("各位同事，今天上午", "Hello everyone.")
+    a._on_recognizing(_azure_result("Please close the gate", 0.4, "请关闭大门"))
+    a._on_recognizing(_azure_result("The inspection starts", 2.2, "检查开始"))
+    a._on_recognized(_azure_result("Please close the gate.", 0.4))
+    assert a.take_sentence_flag()
+    assert a.take_final(1) == ("Please close the gate.", "请关闭大门。")
+    a.set_segment(2)
+    a.reset()
+    assert a._pair_locked() == ("The inspection starts", "检查开始")
+    a._on_recognized(_azure_result("The inspection starts.", 2.2))
+    assert a.take_final(2) == ("The inspection starts.", "检查开始。")
+
+
+def test_azure_unrelated_or_rewritten_preview_cannot_be_used_as_final():
+    a = _bare_azure_translate()
+    a._on_recognizing(_azure_result("The valve stays open", 0.4, "阀门保持开启。"))
+    a._on_recognizing(_azure_result("The valve stays closed", 0.4))
+    assert a._pair_locked() == ("The valve stays closed", "")
     assert a.take_final(1) is None
+    received = []
+    a.bind_final_sink(lambda *args: received.append(args))
+    a._on_recognized(_azure_result("The valve stays closed.", 0.4))
+    assert received == [(1, "The valve stays closed.", "")]
+    a._on_recognized(_azure_result("The valve stays closed.", 0.4, "阀门保持关闭。"))
+    assert received[-1] == (1, "The valve stays closed.", "阀门保持关闭。")
+    assert len(a._finals[1]) == 1
+
+
+def test_azure_late_earlier_start_offset_stays_after_the_previous_confirmed_end():
+    a = _bare_azure_translate()
+    a._fed_s = 345.3
+    a._on_recognized(_azure_result("The previous debate is complete.", 314.54, "上一段辩论已结束。", 29.28))
+    a._on_recognizing(_azure_result("The most", 345.04, "最"))
+    assert a.take_final(1)[0] == "The previous debate is complete."
+    a.set_segment(2)
+
+    a._on_recognizing(_azure_result("The most typical case", 344.58, "最典型的情况"))
+    assert a._pair_locked() == ("The most typical case", "最典型的情况")
+    a._on_recognized(_azure_result("The most typical case is similar.", 344.54, "最典型的情况是类似的。", 29.96))
+    assert a.take_sentence_flag()
+    assert a.take_final(2) == ("The most typical case is similar.", "最典型的情况是类似的。")
+
+
+def test_azure_continuous_speech_ignores_local_cut_and_publishes_a_paired_row():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from echobridge.audio.frame import Frame
+    from echobridge.config import AppConfig
+    from echobridge.engine import Engine
+
+    cfg = AppConfig()
+    cfg.mode = "interp"
+    cfg.asr.provider = "azure_translate"
+    seen = []
+    engine = Engine(cfg, seen.append)
+    azure = _bare_azure_translate()
+    azure._seg_id, azure._fed_s, azure._sr, azure._decode_ms = 0, 0.0, 16000, 0.0
+    azure._seg_start_s.clear()
+    azure._stream = SimpleNamespace(write=lambda _pcm: None)
+    engine._asr = azure
+    engine.max_segment_s = 4.5
+    engine._vad = SimpleNamespace(
+        in_speech=True,
+        process=lambda *_: SimpleNamespace(db=-18, ended=False),
+    )
+    engine._begin(100.0, 100.0)
+    azure._on_recognizing(_azure_result("First we checked the equipment, then", 0.04, "我们先检查了设备，然后"))
+    engine._process(Frame(1, 106.0, np.zeros(320, dtype=np.float32)), 106.0, 0.0)
+    assert [ev.kind for ev in seen] == ["partial", "draft_translation"]
+    assert seen[-1].meta["cover_text"] == seen[0].text
+    azure._on_recognized(_azure_result("First we checked the equipment, then signed the report.", 0.04,
+                                       "我们先检查了设备，然后签署了报告。", duration=5.6))
+    engine._process(Frame(2, 106.1, np.zeros(320, dtype=np.float32)), 106.1, 0.0)
+    assert [ev.kind for ev in seen[:4]] == ["partial", "draft_translation", "final", "translation"]
+    finals = [ev for ev in seen if ev.kind in ("final", "translation")]
+    assert [(ev.seg_id, ev.text) for ev in finals] == [
+        (1, "First we checked the equipment, then signed the report."),
+        (1, "我们先检查了设备，然后签署了报告。"),
+    ]
+    assert finals[-1].meta["cover_text"] == finals[0].text
+
+
+def test_azure_requests_a_boundary_only_during_a_sustained_pause_in_a_long_phrase():
+    import numpy as np
+    from echobridge.asr.azure_translate import _PauseBoundary
+
+    pause = _PauseBoundary()
+    spoken = np.full(320, 0.20, dtype=np.float32)
+    quiet = np.full(320, 0.02, dtype=np.float32)
+    source = "我们已经完成了设备检查"
+    target = "We have finished checking the equipment"
+
+    pause.observe(spoken, 0.02)
+    for _ in range(10):
+        pause.observe(quiet, 0.02)
+    assert not pause.ready(14.0, 0.0, 13.0, source, target)
+    assert pause.pause_ms(0.02) == 200
+    for _ in range(4):
+        pause.observe(quiet, 0.02)
+    assert pause.pause_ms(0.02) == 280
+    assert pause.pause_ms(0.30) == 0
+    assert not pause.ready(11.0, 0.0, 10.0, source, target)
+    assert not pause.ready(14.0, 0.0, 12.5, source, target)
+    assert not pause.ready(14.0, 0.0, 13.0, source + "但是", target)
+    assert not pause.ready(14.0, 0.0, 13.0, source, "")
+    assert pause.ready(14.0, 0.0, 13.0, source, target)
+    pause.observe(np.zeros(320, dtype=np.float32), 0.02)
+    assert not pause.ready(14.02, 0.0, 13.0, source, target)
+    pause.requested(14.0)
+    for _ in range(13):
+        pause.observe(quiet, 0.02)
+    assert not pause.ready(14.26, 0.0, 13.1, source, target)
+
+
+def test_azure_english_pause_can_close_a_sentence_but_not_an_unfinished_phrase():
+    import numpy as np
+    from echobridge.asr.azure_translate import _PauseBoundary
+
+    pause = _PauseBoundary("en")
+    pause.observe(np.full(320, 0.20, dtype=np.float32), 0.02)
+    for _ in range(14):
+        pause.observe(np.full(320, 0.02, dtype=np.float32), 0.02)
+
+    assert pause.ready(15.0, 0.0, 14.4, "Doctors make prescribing errors", "医生会开错处方")
+    assert not pause.ready(15.0, 0.0, 14.4, "Now let's talk about", "现在来说说")
+    assert not pause.ready(15.0, 0.0, 14.4, "We can't have names that", "名字不能")
+
+    # 自然停顿先到，快语速下 Azure 的双语草稿晚一拍确认。
+    source = "We can't have names that are similar to each other"
+    target = "我们不能有彼此相似的名字"
+    assert not pause.ready(19.0, 0.0, 17.2, source, target)
+    for _ in range(3):
+        pause.observe(np.full(320, 0.02, dtype=np.float32), 0.02)
+    assert pause.ready(19.06, 0.0, 17.2, source, target)
+    assert not pause.ready(19.24, 0.0, 17.2, source, target)
+    pause.observe(np.full(320, 0.20, dtype=np.float32), 0.02)
+    assert not pause.ready(19.08, 0.0, 17.2, source, target)
+
+
+def test_azure_long_chinese_phrase_can_close_at_a_pause_with_background_sound():
+    import numpy as np
+    from echobridge.asr.azure_translate import _PauseBoundary
+
+    pause = _PauseBoundary("zh")
+    speech = np.full(320, 0.56, dtype=np.float32)
+    pause.observe(speech, 0.02)
+    pause.observe(np.full(320, 0.06, dtype=np.float32), 0.02)
+    background = np.full(320, 0.15, dtype=np.float32)
+    for _ in range(35):
+        pause.observe(background, 0.02)
+
+    source, target = "你不应该骗的人就是你自己", "The person you should not fool is yourself"
+    assert not pause.ready(18.0, 0.0, 17.3, source, target)
+    for _ in range(5):
+        pause.observe(background, 0.02)
+
+    assert pause.pause_ms(0.02) == 0
+    assert not pause.ready(15.5, 0.0, 14.8, source, target)
+    assert not pause.ready(18.1, 0.0, 16.8, source, target)
+    assert not pause.ready(18.1, 0.0, 17.4, "你不应该骗的人就是", target)
+    assert not pause.ready(18.1, 0.0, 17.4, source, "")
+    assert pause.ready(18.1, 0.0, 17.4, source, target)
+    pause.observe(speech, 0.02)
+    assert not pause.ready(18.12, 0.0, 17.4, source, target)
 
 
 # ---------------------------------------------------------------- 接缝拼接（2026-11-02）
@@ -289,7 +451,130 @@ def test_google_late_final_still_rewrites_the_published_row():
     g._consume(_Resp(_Res("But let me just set the record.", True)))
     assert g.take_final(1) == ("But let me just set the record.", "")
 
-    g._consume(_Resp(_Res("It is a privilege.", True)))     # 迟到的一片
-    assert got, "迟到 final 没有回调，这一行永远不会更新"
-    assert got[-1][0] == 1
-    assert got[-1][1] == "But let me just set the record. It is a privilege."
+    old = g._turn
+    g.end_segment(1)
+    g.set_segment(2)
+    g._consume(_Resp(_Res("Next speaker", False)))
+    g._consume(_Resp(_Res("It is a privilege.", True)), old)
+
+    # 两条 RPC 有各自的输入、累积定稿和段号。
+    from types import SimpleNamespace
+    g._client = SimpleNamespace(streaming_recognize=lambda requests: iter(()))
+    g._jobs.put(old)
+    g._jobs.put(None)
+    g._run()
+    assert got == [(1, "But let me just set the record. It is a privilege.")]
+    assert g.accept(np_zero()) == "Next speaker"
+
+
+
+def test_google_preserves_consecutive_results_including_repeated_words():
+    g = _bare_google()
+    g._consume(_Resp(_Res("We know", False), _Res("how it works", False)))
+    assert g.accept(np_zero()) == "We know how it works"
+    g._consume(_Resp(_Res("We know how it works.", True), _Res("Very", False), _Res("very well", False)))
+    assert g.accept(np_zero()) == "We know how it works. Very very well"
+    g._consume(_Resp(_Res("Very very well!", True)))
+    assert g.result() == "We know how it works. Very very well!"
+
+def test_google_short_preserves_the_natural_turn_and_exact_audio():
+    import time
+    from types import SimpleNamespace
+    import numpy as np
+
+    g = _bare_google()
+    g.cfg.model = "short"
+    g._s2 = SimpleNamespace(StreamingRecognizeRequest=lambda **kw: kw)
+    g._recognizer = "local-test"
+    g._streaming_config = lambda: None
+    g.set_segment(7)
+    audio = np.linspace(-0.2, 0.2, 320 * 350, dtype=np.float32)
+    for chunk in np.split(audio, 350):
+        g.accept(chunk)
+    g.take_final(7)
+    g.end_segment(7)
+    turn = g._jobs.get_nowait()
+    assert g._jobs.empty() and turn.seg == 7
+    sent = b"".join(req["audio"] for req in g._requests(turn, time.perf_counter() + 1) if "audio" in req)
+    assert sent == turn.pcm == (audio * 32767).astype("<i2").tobytes()
+
+
+def test_google_short_lost_hypothesis_remains_provisional_until_real_final():
+    from datetime import timedelta
+    g = _bare_google()
+    g.cfg.model = "short"
+    g.set_segment(9)
+
+    def send(text, end, final=False):
+        r = _Res(text, final)
+        r.result_end_offset = timedelta(seconds=end)
+        g._consume(_Resp(r))
+
+    send("我们今天讨论", 4)
+    send("这。", 5)
+    send("这件事。", 5.5)
+    assert g._turn.text() == "我们今天讨论这件事。"
+    send("我们今天讨论了这件事。", 5.7, True)
+    assert g._turn.text() == "我们今天讨论了这件事。"
+
+
+def test_google_short_correction_requires_coverage_and_keeps_original_row():
+    from echobridge.asr.google_grpc import _fills_short_gap
+    assert not _fills_short_gap("讨论新方案", "天气预报说明天会一直下雨。")
+    assert not _fills_short_gap("保留完整句子", "只给半句")
+    assert _fills_short_gap("我们认为讨论新方案", "我们认为应该先一起讨论新的方案。")
+    g = _bare_google()
+    g.cfg.model = "short"
+    g.set_segment(6)
+    old = g._turn
+    old.confirmed, old.closed, old.claimed, old.finished = "复核晚到的原句。", True, True, True
+    g.set_segment(7)
+    g._turn.partial = "另一句话"
+    got = []
+    g.bind_final_sink(lambda seg, text, dst: got.append((seg, text)))
+    g._deliver(old)
+    g._deliver(old)
+    assert got == [(6, "复核晚到的原句。")]
+    assert g._turn.text() == "另一句话"
+
+
+def test_google_extra_audio_usage_is_taken_once():
+    g = _bare_google()
+    g._extra_audio_s = 6.5
+    assert g.take_extra_audio_seconds() == 6.5
+    assert g.take_extra_audio_seconds() == 0.0
+
+
+@pytest.mark.parametrize("second_fails", [False, True])
+def test_short_recheck_combines_both_halves_only_after_success(monkeypatch, second_fails):
+    from types import SimpleNamespace
+    import numpy as np
+    from echobridge.asr import google_grpc as module
+
+    g = _bare_google()
+    g.cfg.model = "short"
+    g.set_segment(4)
+    turn = g._turn
+    turn.pcm = bytearray(np.repeat(np.array([100, -100], dtype="<i2"), 8 * 16000).tobytes())
+    turn.partial = "我们同意。可以开始。"
+    errors = []
+    g.on_error = errors.append
+    g._recognizer = "test"
+    g._streaming_config = lambda: SimpleNamespace(config=g.cfg)
+    monkeypatch.setattr(module, "_ffmpeg_exe", lambda: "test")
+    monkeypatch.setattr(module.subprocess, "run", lambda cmd, **kw: SimpleNamespace(stdout=kw["input"]))
+
+    def recognize(**kw):
+        assert kw["config"].model == "short" and kw["retry"] is None
+        pcm = np.frombuffer(kw["content"][4800:-19200], dtype="<i2")
+        if np.mean(pcm) > 0:
+            return _Resp(_Res("我们都同意这次的安排。", True))
+        if second_fails:
+            raise TimeoutError
+        return _Resp(_Res("现在可以开始讨论。", True))
+
+    g._client = SimpleNamespace(recognize=recognize)
+    g._recover_short_turn(turn)
+    expected = "我们同意。可以开始。" if second_fails else "我们都同意这次的安排。现在可以开始讨论。"
+    assert turn.text() == expected and bool(errors) == second_fails
+    assert g.take_extra_audio_seconds() == pytest.approx(17.5)

@@ -1,0 +1,142 @@
+{
+  "run_id": "s5-mt-tencent_mt-zh-en",
+  "eval_version": "p4-eval-v1.0",
+  "harness_version": "p4-harness-v1.0",
+  "provider": "tencent_mt",
+  "model": "tencent_mt",
+  "dir": "zh>en",
+  "switches": {
+    "glossary": false,
+    "context": false
+  },
+  "counts": {
+    "total": 60,
+    "ok": 55,
+    "empty": 0,
+    "timeout": 0,
+    "error": 5,
+    "ambiguous_excluded": 1
+  },
+  "coverage": {
+    "ok_rate": 0.9167,
+    "failure_rate": 0.0833
+  },
+  "latency_ms": {
+    "complete": {
+      "n": 55,
+      "p50": 956.5,
+      "p95": 1107.0,
+      "scope": "warm_calls_only",
+      "cold_start_excluded": true
+    },
+    "cold_start": {
+      "n": 1,
+      "status": "error",
+      "value_ms": 340.7,
+      "included_in_warm": false
+    }
+  },
+  "diagnostics": {
+    "note": "惩罚统计与失败明细只作诊断，不作默认替换门槛",
+    "timeout_penalty": {
+      "n": 55,
+      "p50": 956.5,
+      "p95": 1107.0,
+      "scope": "warm_calls_only",
+      "cold_start_excluded": true,
+      "timeout_ceiling": 12000,
+      "kind": "penalty",
+      "note": "按超时上限填充的惩罚统计，不是实际完成耗时 P95，也不是最坏上界"
+    },
+    "timeout_detail": [],
+    "failures": {
+      "empty": [],
+      "timeout": [],
+      "error": [
+        {
+          "item_id": "FIN-Z-001",
+          "error": "TranslationError: 翻译接口 429: {\"error\":{\"message\":\"The request rate exceeds the current model RPM limit 60. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit.\",\"message_zh\":\"请求速率超过当前模型 "
+        },
+        {
+          "item_id": "FIN-Z-002",
+          "error": "TranslationError: 翻译接口 429: {\"error\":{\"message\":\"The request rate exceeds the current model RPM limit 60. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit.\",\"message_zh\":\"请求速率超过当前模型 "
+        },
+        {
+          "item_id": "FIN-Z-003",
+          "error": "TranslationError: 翻译接口 429: {\"error\":{\"message\":\"The request rate exceeds the current model RPM limit 60. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit.\",\"message_zh\":\"请求速率超过当前模型 "
+        },
+        {
+          "item_id": "FIN-Z-004",
+          "error": "TranslationError: 翻译接口 429: {\"error\":{\"message\":\"The request rate exceeds the current model RPM limit 60. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit.\",\"message_zh\":\"请求速率超过当前模型 "
+        },
+        {
+          "item_id": "FIN-Z-016",
+          "error": "TranslationError: 翻译接口 429: {\"error\":{\"message\":\"The request rate exceeds the current model RPM limit 60. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit.\",\"message_zh\":\"请求速率超过当前模型 "
+        }
+      ]
+    }
+  },
+  "terms": {
+    "status": "pending_p4_05",
+    "strict": null,
+    "preferred": null
+  },
+  "suspected": {
+    "status": "pending_p4_05"
+  },
+  "human": {
+    "status": "pending",
+    "n": 0,
+    "faithfulness_mean": null,
+    "severe_rate": null
+  },
+  "rewrite": null,
+  "stage5_checks": {
+    "terms": {
+      "strict": {
+        "hit": 35,
+        "denom": 49,
+        "rate": 0.7143
+      },
+      "excluded": 0,
+      "missing": [
+        "FIN-Z-001:B 轮融资→Series B",
+        "FIN-Z-003:百分点→percentage points",
+        "FIN-Z-010:美国国债→Treasury",
+        "FIN-Z-013:前收盘价→prior close",
+        "FIN-Z-016:央行→central bank",
+        "FIN-Z-019:浮动利率→floating rate",
+        "MED-Z-005:肾功能→renal function",
+        "MED-Z-008:原始毒株→parent strain",
+        "MED-Z-009:标准治疗→standard care",
+        "MED-Z-011:美国食品药品监督管理局→FDA",
+        "TECH-Z-001:向后兼容→backward compatible",
+        "TECH-Z-009:时钟频率→clock speed",
+        "TECH-Z-013:密钥集→key set",
+        "TECH-Z-015:托管服务→hosted service"
+      ]
+    },
+    "numbers": {
+      "value_present": {
+        "hit": 40,
+        "denom": 47,
+        "rate": 0.8511
+      },
+      "note": "只查数值是否还在；角色错配/极性/归属不判",
+      "missing": [
+        "FIN-Z-001:12 亿美元",
+        "FIN-Z-001:18%",
+        "FIN-Z-003:9.1%",
+        "FIN-Z-003:2.3 个百分点",
+        "FIN-Z-004:6 亿美元",
+        "FIN-Z-004:2027 年",
+        "FIN-Z-016:3.5%"
+      ]
+    },
+    "chrf": {
+      "n": 54,
+      "mean": 0.766,
+      "note": "字符 n-gram 表面相似度，不是语义评分"
+    }
+  }
+}

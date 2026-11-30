@@ -1,0 +1,12 @@
+﻿round,row,born_by,segments,dur_s,a_on,a_off,L1_first_char_ms,L2_stable_ms,L3_final_ms,L3p_placeholder_ms,L4_mt_first_ms,L4_kind,L4_applicable,L4_failed,L4_na_reason,L5_mt_final_ms,mt_paired,L6_paint_after_partial_ms,L6_paint_after_mt_ms,L3_minus_engine_ms,R1_prefix_stable,R1_rewritten,R1_compared,R2_final_rewrites,n_partial,n_final,n_draft_mt,n_final_mt,src_len,dst_len,placeholder_only,clock_ok
+1,1,partial,1,6.22,0.1,6.32,700.3,900.3,-19.6,,3735.0,draft,True,False,,1256.8,True,,,-19.6,0.682,7,22,,23,1,4,1,76,35,False,True
+1,2,final,4,0.52,6.32,22.38,,,-19.5,,,,False,False,born_by_final,657.0,True,,,-19.5,0.667,13,39,0,40,4,0,4,3,58,False,True
+1,6,partial,1,6.06,24.38,30.44,300.5,300.5,-18.2,,1911.5,draft,True,False,,759.8,True,,,-18.2,0.522,11,23,,24,1,8,1,75,26,False,True
+1,7,partial,2,1.6,30.44,32.04,1080.3,1340.3,521.0,,1498.0,draft,True,False,,1199.1,True,,,0.2,0.75,1,4,0,5,2,2,2,30,14,False,True
+1,8,partial,1,6.26,34.3,40.56,840.3,840.3,-20.1,,2833.9,draft,True,False,,571.7,True,,,-20.1,0.647,6,17,,18,1,3,1,75,19,False,True
+1,9,partial,5,0.92,40.56,64.9,140.2,140.2,-19.6,,1014.8,draft,True,False,,1300.7,True,,,-19.6,0.451,39,71,1,72,5,2,5,89,128,False,True
+1,13,final,1,0.0,64.9,64.8,,,492.5,,,,False,False,born_by_final,2438.5,True,,,0.3,,,,,0,1,0,1,9,5,False,True
+1,14,partial,2,5.24,67.04,80.58,320.5,660.5,-19.2,,2768.9,draft,True,False,,944.6,True,,,-19.2,0.703,11,37,1,38,2,7,2,80,40,False,True
+1,16,partial,2,0.68,80.58,81.26,668.7,,506.7,,1319.0,final,True,False,,1018.3,True,,,-4.0,1.0,0,1,0,2,2,0,2,6,6,False,True
+1,17,partial,1,6.26,83.48,89.74,300.1,440.5,-19.6,,2758.7,draft,True,False,,431.3,True,,,-19.6,0.522,11,23,,24,1,8,1,63,24,False,True
+1,18,partial,3,0.76,89.74,98.44,100.2,500.0,456.9,,1288.4,draft,True,False,,1182.6,True,,,0.4,0.913,2,23,0,24,3,1,3,23,39,False,True

@@ -268,6 +268,23 @@ def test_google_requires_credentials():
     assert "服务账号" in str(ei.value)
 
 
+def test_google_uses_windows_proxy_and_respects_explicit_routes(monkeypatch):
+    from echobridge import netprobe
+
+    host = "us-speech.googleapis.com"
+    monkeypatch.setattr(netprobe.sys, "platform", "win32")
+    for name in ("grpc_proxy", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(netprobe, "getproxies", lambda: {"https": "http://localhost:7890"})
+    monkeypatch.setattr(netprobe, "proxy_bypass", lambda host: False)
+    assert netprobe.grpc_proxy_options(host) == [("grpc.http_proxy", "http://localhost:7890")]
+    monkeypatch.setenv("grpc_proxy", "http://localhost:8123")
+    assert netprobe.grpc_proxy_options(host) == []
+    monkeypatch.delenv("grpc_proxy")
+    monkeypatch.setattr(netprobe, "proxy_bypass", lambda host: True)
+    assert netprobe.grpc_proxy_options(host) == []
+
+
 def test_google_locale_mapping():
     """普通话必须是 cmn-Hans-CN，zh-CN 在 Google 上不是合法代码。"""
     from echobridge.asr.google_grpc import LOCALE

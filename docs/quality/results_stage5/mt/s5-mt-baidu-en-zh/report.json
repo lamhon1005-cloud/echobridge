@@ -1,0 +1,123 @@
+{
+  "run_id": "s5-mt-baidu-en-zh",
+  "eval_version": "p4-eval-v1.0",
+  "harness_version": "p4-harness-v1.0",
+  "provider": "baidu",
+  "model": "baidu",
+  "dir": "en>zh",
+  "switches": {
+    "glossary": false,
+    "context": false
+  },
+  "counts": {
+    "total": 60,
+    "ok": 59,
+    "empty": 0,
+    "timeout": 0,
+    "error": 1,
+    "ambiguous_excluded": 2
+  },
+  "coverage": {
+    "ok_rate": 0.9833,
+    "failure_rate": 0.0167
+  },
+  "latency_ms": {
+    "complete": {
+      "n": 58,
+      "p50": 536.5,
+      "p95": 3129.5,
+      "scope": "warm_calls_only",
+      "cold_start_excluded": true
+    },
+    "cold_start": {
+      "n": 1,
+      "status": "ok",
+      "value_ms": 6467.3,
+      "included_in_warm": false
+    }
+  },
+  "diagnostics": {
+    "note": "惩罚统计与失败明细只作诊断，不作默认替换门槛",
+    "timeout_penalty": {
+      "n": 58,
+      "p50": 536.5,
+      "p95": 3129.5,
+      "scope": "warm_calls_only",
+      "cold_start_excluded": true,
+      "timeout_ceiling": 12000,
+      "kind": "penalty",
+      "note": "按超时上限填充的惩罚统计，不是实际完成耗时 P95，也不是最坏上界"
+    },
+    "timeout_detail": [],
+    "failures": {
+      "empty": [],
+      "timeout": [],
+      "error": [
+        {
+          "item_id": "FIN-E-006",
+          "error": "TranslationError: 百度翻译请求失败：ReadTimeout: The read operation timed out"
+        }
+      ]
+    }
+  },
+  "terms": {
+    "status": "pending_p4_05",
+    "strict": null,
+    "preferred": null
+  },
+  "suspected": {
+    "status": "pending_p4_05"
+  },
+  "human": {
+    "status": "pending",
+    "n": 0,
+    "faithfulness_mean": null,
+    "severe_rate": null
+  },
+  "rewrite": null,
+  "stage5_checks": {
+    "terms": {
+      "strict": {
+        "hit": 32,
+        "denom": 47,
+        "rate": 0.6809
+      },
+      "excluded": 0,
+      "missing": [
+        "FIN-E-003:net asset value→净资产值",
+        "FIN-E-006:operating margin→营业利润率",
+        "FIN-E-006:basis points→基点",
+        "FIN-E-011:Treasury→美国国债",
+        "MED-E-001:twice daily→每日两次",
+        "MED-E-006:safety signal→安全性信号",
+        "MED-E-009:standard care→标准治疗",
+        "MED-E-015:lots→批次",
+        "MED-E-015:sterility test→无菌检测",
+        "MED-E-016:hepatic impairment→肝功能不全",
+        "TECH-E-004:origin→源站",
+        "TECH-E-007:load balancer→负载均衡器",
+        "TECH-E-009:clock speed→时钟频率",
+        "TECH-E-016:throttled→限流",
+        "TECH-E-020:writes→写操作"
+      ]
+    },
+    "numbers": {
+      "value_present": {
+        "hit": 47,
+        "denom": 50,
+        "rate": 0.94
+      },
+      "note": "只查数值是否还在；角色错配/极性/归属不判",
+      "missing": [
+        "FIN-E-006:12%",
+        "FIN-E-006:$4.8 billion",
+        "FIN-E-006:150 basis points"
+      ]
+    },
+    "chrf": {
+      "n": 57,
+      "mean": 0.5437,
+      "note": "字符 n-gram 表面相似度，不是语义评分"
+    }
+  }
+}

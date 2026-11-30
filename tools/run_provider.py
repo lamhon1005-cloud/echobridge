@@ -17,6 +17,7 @@ import numpy as np
 
 from echobridge.audio.util import blocks, load_wav
 from echobridge.config import AppConfig
+from echobridge.drain import stop_and_wait, timeout_note
 from echobridge.engine import Engine
 from echobridge.events import Event
 
@@ -32,7 +33,7 @@ def _opt(name: str, default: str = "") -> str:
 
 def main() -> int:
     if len(sys.argv) < 3:
-        print("用法: run_provider.py <provider> <wav> [--no-mt] [--lang=zh] [--mt=baidu]")
+        print("用法: run_provider.py <provider> <wav> [--no-mt] [--lang=zh] [--mt=baidu] [--mt-model=hy-mt3:7b]")
         return 2
     provider, wav = sys.argv[1], sys.argv[2]
     no_mt = "--no-mt" in sys.argv
@@ -64,6 +65,9 @@ def main() -> int:
     mt = _opt("mt")
     if mt:
         cfg.mt.provider = mt
+    mt_model = _opt("mt-model") or _opt("ollama-model")   # 旧名保留，脚本还能跑
+    if mt_model:
+        cfg.local_mt.model = mt_model
     if no_mt:
         cfg.mt.provider = "passthrough"
     # 工作模式决定翻译层建不建：`asr` 模式下就算选了翻译引擎也不会出译文。
@@ -106,7 +110,21 @@ def main() -> int:
         time.sleep(0.02)
     time.sleep(max(2.0, tail))
     asr_ref = getattr(eng, "_asr", None)   # stop() 会把它清空
-    eng.stop()
+    # 宿主总预算：从发起停止起算，覆盖 close/排空/收尾。
+    # 超时不假装成功：打印 drain_timeout（含待译条数），退出码非 0。
+    try:
+        drain_budget = float(_opt("drain-timeout", "12"))
+    except ValueError:
+        drain_budget = 12.0
+    drain = stop_and_wait(eng, drain_budget)
+    # 一行结案账：真机校准要用它记“发起停止 → 结案”的耗时与积压
+    print(
+        f"\n停机结案 drain_ok={drain['drain_ok']} drain_ms={drain['drain_ms']} "
+        f"budget_ms={drain['budget_ms']} queued={drain['queued']} "
+        f"queued_finals={drain['queued_finals']} inflight={drain['inflight']}"
+    )
+    if not drain["drain_ok"]:
+        print(f"\n{timeout_note(drain)}")
 
     for ev in seen:
         ts = ev.t - t0
@@ -115,7 +133,7 @@ def main() -> int:
         elif ev.kind == "final":
             mark = "■草稿" if ev.meta.get("placeholder") else "■"
             print(f"  {ts:7.2f}s  {mark} #{ev.seg_id} {ev.text}   {ev.meta}")
-        elif ev.kind in ("translation", "draft_translation"):
+        elif ev.kind in ("translation", "draft_translation") and ev.text:
             tag = "译" if ev.kind == "translation" else "译·临时"
             print(f"  {ts:7.2f}s  {tag} #{ev.seg_id} {ev.text}")
 
@@ -125,7 +143,10 @@ def main() -> int:
     if events_out:
         import json
 
-        keep = ("placeholder", "rev", "closed", "dur_s", "finalize_ms", "seg", "source")
+        keep = (
+            "placeholder", "rev", "closed", "dur_s", "finalize_ms", "seg", "source",
+            "seq", "cover_rev", "attach_rev", "cover_text", "stream_preview", "stream_end",
+        )
         path = Path(events_out)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8", newline="\n") as fh:
@@ -170,7 +191,7 @@ def main() -> int:
 
         bench.close()
         print(f"\n旁路已写：{shadow}")
-    return 0
+    return 0 if drain["drain_ok"] else 3
 
 
 if __name__ == "__main__":

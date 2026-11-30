@@ -18,6 +18,7 @@ import time
 import numpy as np
 
 from echobridge.config import AppConfig
+from echobridge.drain import stop_and_wait
 from echobridge.engine import Engine
 
 
@@ -147,7 +148,7 @@ def _run_finalize_wait(asr_factory) -> dict:
         time.sleep(0.02)
     drained = time.perf_counter() - t0
     done.set()
-    eng.stop()
+    stop_and_wait(eng)
     return {
         "fed_ms": round(fed * 1000),
         "drained_ms": round(drained * 1000),
@@ -231,7 +232,7 @@ def probe_stop_flush() -> dict:
         eng.push(sig[i : i + n])
     time.sleep(0.3)               # 说话中，但远没到 VAD 的静音阈值
     t_stop = time.perf_counter()
-    eng.stop()
+    stop_and_wait(eng)
     stop_ms = (time.perf_counter() - t_stop) * 1000
 
     finals = [e for e in events if e.kind == "final"]
@@ -281,7 +282,7 @@ def _run_first_utterance(asr_factory) -> dict:
         time.sleep(0.02)
     drained = time.perf_counter() - t0
     stop_mon.set()
-    eng.stop()
+    stop_and_wait(eng)
 
     block_ms = cfg.audio.block_ms
     out = {

@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QSlider
 
-ACCENT = "#1a6dff"
-ACCENT_DIM = "#5b93ff"
-TEXT = "#141a23"
-TEXT_SUB = "#6b7684"
-LINE = "#e6e9ef"
-BG = "#f6f8fb"
+ACCENT = "#2155c3"
+ACCENT_DIM = "#7294dc"
+TEXT = "#17263b"
+TEXT_SUB = "#53637a"
+LINE = "#dce4ef"
+BG = "#edf2f8"
 CARD = "#ffffff"
+COMBO_ARROW = Path(__file__).with_name("combo-chevron.png").as_posix()
 
 OVERLAY_BG = "rgba(14,18,26,0.92)"
 # 原文是次要信息，但不能暗到看不清——原来 #8e9aab 在亮画面上几乎糊掉
@@ -24,18 +27,24 @@ OVERLAY_DRAFT = "#b9d1f5"
 PANEL_QSS = f"""
 QWidget#root {{ background: {BG}; }}
 QLabel {{ color: {TEXT}; }}
-QLabel#title {{ font-size: 17px; font-weight: 600; }}
+QLabel#title {{ font-size: 23px; font-weight: 700; color: #132849; }}
 QLabel#sub {{ color: {TEXT_SUB}; font-size: 12px; }}
-QLabel#cardTitle {{ color: {TEXT_SUB}; font-size: 12px; font-weight: 600; letter-spacing: .5px; }}
-QLabel#metricValue {{ font-size: 20px; font-weight: 600; }}
-QLabel#metricUnit {{ color: {TEXT_SUB}; font-size: 11px; }}
+QLabel#cardTitle {{ color: {TEXT}; font-size: 13px; font-weight: 600; }}
+QLabel#metricValue {{ font-size: 16px; font-weight: 600; }}
+QLabel#metricUnit {{ color: {TEXT_SUB}; font-size: 12px; }}
+QLabel#emptyState {{ color: {TEXT_SUB}; font-size: 14px; padding: 35px 12px; }}
 QFrame#card {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 12px; }}
 QComboBox, QLineEdit {{
     background: {CARD}; border: 1px solid {LINE}; border-radius: 8px;
     padding: 6px 10px; min-height: 20px; font-size: 13px; color: {TEXT};
 }}
+QLabel#modeError {{ color: #ad3339; font-size: 12px; }}
+QComboBox#modelChoice[currentIndex="-1"] {{ color: #6f7984; placeholder-text-color: #6f7984; background: #f7f8fa; }}
 QComboBox:focus, QLineEdit:focus {{ border-color: {ACCENT}; }}
+QComboBox {{ padding-right: 25px; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox::down-arrow {{ image: url("{COMBO_ARROW}"); width: 12px; height: 12px; }}
+QComboBox:disabled {{ color: {TEXT_SUB}; background: #f5f7fa; }}
 /* 下拉列表必须是不透明实体：半透明弹层叠在窗口上看不清字，
    长列表里还会糊成一片。底色、边框、行高全部显式给。 */
 QComboBox QAbstractItemView {{
@@ -59,12 +68,17 @@ QPushButton {{
     padding: 7px 14px; font-size: 13px; color: {TEXT};
 }}
 QPushButton:hover {{ border-color: {ACCENT_DIM}; color: {ACCENT}; }}
+QPushButton:focus {{ border-color: {ACCENT}; }}
 QPushButton#primary {{
     background: {ACCENT}; border: none; color: white; font-size: 14px; font-weight: 600;
-    padding: 12px 18px; border-radius: 10px;
+    padding: 8px 16px; border-radius: 8px; border: 1px solid {ACCENT};
 }}
-QPushButton#primary:hover {{ background: #0f5ee6; }}
-QPushButton#danger {{ background: #e5484d; border: none; color: white; font-weight: 600; }}
+QPushButton#primary:hover {{ background: #1644a7; }}
+QPushButton#primary:focus {{ border-color: #a5bcf2; }}
+QPushButton#danger {{ background: #a22c38; border: 1px solid #a22c38; color: white; font-weight: 600; }}
+QPushButton#danger:hover {{ background: #87232d; }}
+QPushButton#primary:disabled, QPushButton#danger:disabled {{ background: #e4eaf3; border-color: #d2dce9; color: {TEXT_SUB}; }}
+QPushButton#seg:disabled, QPushButton#ghost:disabled {{ color: #7b8799; }}
 QPushButton#ghost {{ background: transparent; border: none; color: {TEXT_SUB}; padding: 4px 6px; }}
 QPushButton#ghost:hover {{ color: {ACCENT}; }}
 /* 字号加减按钮要做成"看得见、点得到"的实体按钮：
@@ -111,7 +125,7 @@ QSlider::handle:horizontal:pressed {{
 }}
 QPushButton#seg {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 8px; padding: 8px 14px; color: {TEXT_SUB}; }}
 QPushButton#seg:checked {{ background: #eaf1ff; border-color: {ACCENT}; color: {ACCENT}; font-weight: 600; }}
-QLabel#pill {{ border-radius: 9px; padding: 3px 10px; font-size: 11px; }}
+QLabel#pill {{ border-radius: 9px; padding: 4px 10px; font-size: 12px; }}
 QLabel#itemSrc {{ color: {TEXT_SUB}; font-size: 13px; }}
 QLabel#itemDst {{ color: {TEXT}; font-size: 17px; }}
 QCheckBox {{ font-size: 13px; color: {TEXT}; spacing: 8px; }}
@@ -203,8 +217,7 @@ def install_wheel_guard(app) -> None:
     app._wheel_guard = guard
 
 
-def overlay_qss(font_px: int, opacity_bg: str) -> str:
-    src = max(12, int(font_px * 0.52))
+def overlay_qss(opacity_bg: str) -> str:
     return f"""
 QWidget#overlay {{
     background: {opacity_bg};

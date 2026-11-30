@@ -1,8 +1,7 @@
 """落句水位（交付进度）的判定候选：精确锚点优先，模糊候选兜底。
 
-**本模块目前只用于只读观测**：`Engine._diff_text()` 的输出一个字都不改，
-这里算出来的"本会剥掉哪一段"只写进旁路 JSONL。是否真的启用，等
-`docs/quality/STAGE2_ISSUE_01_落句重复.md` 的内容保全验收通过后再申请。
+文本锚点只用于只读观测和离线重放。运行时的受控剥离需要阿里回包证明
+同一段音频已交付，独立于本模块的文本判据。
 
 为什么不用"整段文本精确前缀"
 --------------------------
@@ -16,10 +15,8 @@
 
 两条判据，按优先级
 ------------------
-1. `exact`：锚点的骨架（去标点空白）在 `text` 前窗里**唯一**出现 → 直接切。
-   唯一性是硬要求：说话人真的重复同一句时会出现两次，这时**不切**。
-2. `fuzzy`：精确找不到（云端改了几个字）才启用，用半全局编辑距离对齐，
-   同样要求候选唯一且在容差内。多个候选一律视为歧义，**不切**。
+1. `exact`：全文找精确锚点，仅报告通过前缀校验的单一切点。
+2. `fuzzy`：精确找不到才做有预算的编辑距离对齐，要求通过校验的切点唯一。
 
 拿不准就不切——多重复一行看得见，少一个字看不出来。
 """
@@ -33,7 +30,7 @@ from .subtitle import _IGNORE, _skeleton
 
 #: 判定实现版本。每条 shadow 记录都带上它——不然"证据是哪一版算的"说不清
 #: （本轮就踩过：采集时的 #6 是旧判据的 unsafe_prefix，重放后变成精确唯一）。
-VERSION = "2026-11-03c"
+VERSION = "2026-11-08"
 
 #: 锚点最短长度（骨架字符）。太短（"对吧。"）会在正文里到处命中。
 ANCHOR_MIN_CHARS = 6
@@ -54,6 +51,9 @@ GUARD_SHINGLE = 10
 _SENT_TAIL = "。！？!?…"
 #: 记录里最多留几个候选（再多也读不过来）。
 MAX_CANDIDATES = 6
+#: 限制在线旁路的输入和最坏比较量。预算耗尽时整次判定放弃，不能把部分扫描报成唯一。
+MAX_MATCH_CHARS = 4096
+MATCH_WORK_BUDGET = 250_000
 
 
 @dataclass
@@ -148,6 +148,8 @@ def plan(delivered: list[str], text: str, *, allow_fuzzy: bool = True) -> Plan:
     """
     if not delivered or not text:
         return Plan("no_watermark", 0)
+    if len(text) + sum(len(part or "") for part in delivered) > MAX_MATCH_CHARS:
+        return Plan("budget_exceeded", unique=False)
     anchor = (delivered[-1] or "").strip()
     skel = _skeleton(anchor)
     if len(skel) < ANCHOR_MIN_CHARS:
@@ -156,6 +158,22 @@ def plan(delivered: list[str], text: str, *, allow_fuzzy: bool = True) -> Plan:
     s, idx = _skeleton_index(text)
     head = _skeleton("".join(delivered[:-1]))
     head_shingles = _shingles(head)
+    matches_head = len(head) <= GUARD_SHINGLE or s[:GUARD_SHINGLE] in head_shingles
+    length_slack = max(4, int(len(head) * 0.2))
+    max_prefix = len(head) + length_slack if head else 0
+    work_left = MATCH_WORK_BUDGET
+
+    def alike(old: str, new: str) -> bool:
+        nonlocal work_left
+        work_left -= len(old) * len(new)
+        return work_left >= 0 and SequenceMatcher(None, old, new).ratio() >= PREFIX_RATIO
+
+    def possible(p: int) -> bool:
+        if not p:
+            return True
+        if p > max_prefix or (p >= GUARD_SHINGLE and not matches_head):
+            return False
+        return p >= TAIL_MIN_CHARS or abs(p - len(head)) <= length_slack
 
     def usable(p: int) -> bool:
         """锚点前面那截，像不像「已交付内容」？
@@ -174,20 +192,13 @@ def plan(delivered: list[str], text: str, *, allow_fuzzy: bool = True) -> Plan:
         那句话就是全文；它出现在文本中间，说明前面还有新说的话——切了就是误删。
         （这条以前是"放行"，于是"新句子 + 上一句"会把新句子整句删掉。）
         """
-        got = s[:p]
-        if not got:
+        if not p:
             return True
-        if not head:
-            return False
-        if len(got) >= GUARD_SHINGLE and len(head) > GUARD_SHINGLE:
-            if got[:GUARD_SHINGLE] not in head_shingles:
-                return False
-        if TAIL_MIN_CHARS <= len(got) <= len(head):
-            if SequenceMatcher(None, head[-len(got) :], got).ratio() >= PREFIX_RATIO:
+        got = s[:p]
+        if TAIL_MIN_CHARS <= p <= len(head):
+            if alike(head[-p:], got):
                 return True
-        if abs(len(got) - len(head)) > max(4, int(len(head) * 0.2)):
-            return False
-        return SequenceMatcher(None, head, got).ratio() >= PREFIX_RATIO
+        return abs(p - len(head)) <= length_slack and alike(head, got)
 
     # ---- 1. 精确：**全文统计，不截断** ----
     # 两处截断都去过：
@@ -201,7 +212,12 @@ def plan(delivered: list[str], text: str, *, allow_fuzzy: bool = True) -> Plan:
     while at >= 0:
         hits.append(at)
         at = s.find(skel, at + 1)
-    kept = [h for h in hits if usable(h)]
+    kept = []
+    for h in hits:
+        if possible(h) and usable(h):
+            kept.append(h)
+        if work_left < 0:
+            return Plan("budget_exceeded", anchor=anchor, unique=False)
     if len(kept) == 1:
         return Plan(
             "exact_ok",
@@ -231,14 +247,18 @@ def plan(delivered: list[str], text: str, *, allow_fuzzy: bool = True) -> Plan:
         return Plan("none", None, anchor)
     tol = max(1, min(TOL_MAX, int(len(skel) * TOL_RATIO)))
     raw: list[tuple[int, int, tuple[int, ...]]] = []   # (骨架起点, 距离, 同分结束位置)
-    # **全段扫，不设预算**：以前只扫到 `已交付长度 × 1.5`，第二处近似锚点落在
-    # 预算之外就看不见，于是"唯一"是假的。这里的位置本来也不多（一句话的长度），
-    # 这点开销远小于"误判唯一→多删一段"的代价。
-    for p in range(0, len(s) - len(skel) + 1):
-        got = _align(skel, s, p, tol)
-        if got is None or not usable(p):
+    # 先筛不可能是已交付前缀的位置，再计算编辑距离。超预算整次放弃。
+    for p in range(min(max_prefix, len(s) - len(skel)) + 1):
+        if not possible(p):
             continue
-        raw.append((p, got[0], got[1]))
+        work_left -= len(skel) * min(len(s) - p, len(skel) + tol)
+        if work_left < 0:
+            return Plan("budget_exceeded", anchor=anchor, unique=False)
+        got = _align(skel, s, p, tol)
+        if got is not None and usable(p):
+            raw.append((p, got[0], got[1]))
+        if work_left < 0:
+            return Plan("budget_exceeded", anchor=anchor, unique=False)
     # 相邻的 p 会一起命中同一个锚点（对齐从不同位置都能对齐上）。
     # 按"间隔小于锚点长度的三分之一"聚成一簇，每簇只留最优的那个。
     span = max(2, len(skel) // 3)
@@ -309,8 +329,7 @@ def _cut_after(idx: list[int], text: str, skel_end: int) -> int:
 SHADOW = False
 
 #: **受控剥离**开关。默认 False——关着就等于本模块不存在。
-#: 只有显式打开、且 `provider == aliyun`（`Engine.__init__` 里再判一次）才生效。
-#: 打开后 `_diff_text` 用 `plan().cut` 顶替旧的整段前缀水位。
+#: 只有显式打开、且实际识别器是阿里 NLS 才生效。切点取自已交付回包的字符边界。
 STRIP = False
 
 
@@ -345,6 +364,7 @@ class Shadow:
             version=VERSION,
             n=self.n,
             provider=self.provider,
+            text_only=True,
             verdict=p.kind,
             unique=p.unique,
             delivered_chars=len("".join(delivered)),

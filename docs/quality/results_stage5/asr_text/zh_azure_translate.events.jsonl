@@ -1,0 +1,226 @@
+{"t": 1.88, "kind": "partial", "seg_id": 1, "text": "北", "meta": {"seg": 1}}
+{"t": 1.88, "kind": "draft_translation", "seg_id": 1, "text": "North", "meta": {}}
+{"t": 2.26, "kind": "partial", "seg_id": 1, "text": "北极", "meta": {"seg": 1}}
+{"t": 2.26, "kind": "draft_translation", "seg_id": 1, "text": "The North Pole", "meta": {}}
+{"t": 2.78, "kind": "partial", "seg_id": 1, "text": "北极星资本完", "meta": {"seg": 1}}
+{"t": 2.78, "kind": "draft_translation", "seg_id": 1, "text": "Polaris Capital is finished", "meta": {}}
+{"t": 3.24, "kind": "partial", "seg_id": 1, "text": "北极星资本完成了", "meta": {"seg": 1}}
+{"t": 3.24, "kind": "draft_translation", "seg_id": 1, "text": "Polaris Capital has completed it", "meta": {}}
+{"t": 3.76, "kind": "partial", "seg_id": 1, "text": "北极星资本完成了b轮融资", "meta": {"seg": 1}}
+{"t": 3.76, "kind": "draft_translation", "seg_id": 1, "text": "Polaris Capital completed its Series B financing", "meta": {}}
+{"t": 5.06, "kind": "partial", "seg_id": 1, "text": "北极星资本完成了b轮融资估值", "meta": {"seg": 1}}
+{"t": 5.06, "kind": "draft_translation", "seg_id": 1, "text": "Polaris Capital completed its Series B valuation", "meta": {}}
+{"t": 5.26, "kind": "partial", "seg_id": 1, "text": "北极星资本完成了b轮融资估值12亿", "meta": {"seg": 1}}
+{"t": 5.26, "kind": "draft_translation", "seg_id": 1, "text": "Polaris Capital completed a Series B financing round valued at 1.2 billion yuan", "meta": {}}
+{"t": 5.78, "kind": "partial", "seg_id": 1, "text": "北极星资本完成了b轮融资估值12亿美元", "meta": {"seg": 1}}
+{"t": 5.78, "kind": "draft_translation", "seg_id": 1, "text": "Polaris Capital completed a Series B financing round valued at $1.2 billion", "meta": {}}
+{"t": 6.28, "kind": "partial", "seg_id": 1, "text": "北极星资本完成了b轮融资估值12亿美元同", "meta": {"seg": 1}}
+{"t": 6.28, "kind": "draft_translation", "seg_id": 1, "text": "Polaris Capital completed a Series B financing round, valued at $1.2 billion", "meta": {}}
+{"t": 6.28, "kind": "final", "seg_id": 1, "text": "北极星资本完成了b轮融资估值12亿美元同。", "meta": {"rev": 1, "closed": true, "dur_s": 6.04, "finalize_ms": 0.0, "seg": 1}}
+{"t": 8.22, "kind": "sealed", "seg_id": 1, "text": "北极星资本完成了b轮融资估值12亿美元同。", "meta": {"rev": 1}}
+{"t": 8.222, "kind": "sealed", "seg_id": 2, "text": "", "meta": {"rev": 0}}
+{"t": 9.8, "kind": "partial", "seg_id": 3, "text": "比增长18%如果毛利", "meta": {"seg": 3}}
+{"t": 9.8, "kind": "draft_translation", "seg_id": 3, "text": "Polaris Capital completed a Series B financing round, valuing $1.2 billion, with a year-over-year increase of 18% in gross margin", "meta": {}}
+{"t": 10.34, "kind": "partial", "seg_id": 3, "text": "比增长18%如果毛利率低", "meta": {"seg": 3}}
+{"t": 10.34, "kind": "draft_translation", "seg_id": 3, "text": "Polaris Capital completed a Series B financing with a valuation of $1.2 billion, up 18% year-over-year, assuming low gross margin", "meta": {}}
+{"t": 11.18, "kind": "partial", "seg_id": 3, "text": "比增长18%如果毛利率低于百分之", "meta": {"seg": 3}}
+{"t": 11.18, "kind": "draft_translation", "seg_id": 3, "text": "Polaris Capital completed a Series B financing round with a valuation of $1.2 billion, up 18% year-over-year, even if gross margin falls below percentage", "meta": {}}
+{"t": 11.36, "kind": "partial", "seg_id": 3, "text": "比增长18%如果毛利率低于百分之", "meta": {"seg": 3}}
+{"t": 11.36, "kind": "draft_translation", "seg_id": 3, "text": "Polaris Capital completed a Series B financing round, valuing it at $1.2 billion, up 18% year-over-year, assuming gross margin is below 30", "meta": {}}
+{"t": 12.8, "kind": "partial", "seg_id": 3, "text": "比增长18%如果毛利率低于30%公司就会", "meta": {"seg": 3}}
+{"t": 12.8, "kind": "draft_translation", "seg_id": 3, "text": "Polaris Capital completed a Series B financing round with a valuation of $1.2 billion, up 18% year-over-year. If gross margin falls below 30%, the company will be affected", "meta": {}}
+{"t": 14.0, "kind": "partial", "seg_id": 3, "text": "比增长18%如果毛利率低于30%公司就会推迟在", "meta": {"seg": 3}}
+{"t": 14.0, "kind": "draft_translation", "seg_id": 3, "text": "Polaris Capital completed a Series B financing round with a valuation of $1.2 billion, up 18% year-on-year. If gross margin falls below 30%, the company will be delayed", "meta": {}}
+{"t": 14.1, "kind": "final", "seg_id": 3, "text": "比增长18%如果毛利率低于30%公司就会推迟在。", "meta": {"rev": 1, "closed": true, "dur_s": 5.76, "finalize_ms": 280.4, "seg": 3}}
+{"t": 15.82, "kind": "partial", "seg_id": 4, "text": "北极星资本完成了b轮融资估值12亿美元同比增长18%如果毛利率低于30%公司就会推迟在法兰克福的上市计划", "meta": {"seg": 4}}
+{"t": 15.82, "kind": "draft_translation", "seg_id": 4, "text": "Polaris Capital completed a Series B financing round with a valuation of $1.2 billion, up 18% year-over-year. If the gross margin falls below 30%, the company will postpone its plans to list in Frankfurt", "meta": {}}
+{"t": 16.909, "kind": "partial", "seg_id": 4, "text": "北极星资本完成了b轮融资估值12亿美元同比增长18%如果毛利率低于30%公司就会推迟在法兰克福的上市计划", "meta": {"seg": 4}}
+{"t": 16.909, "kind": "draft_translation", "seg_id": 4, "text": "Foundation", "meta": {}}
+{"t": 16.909, "kind": "sealed", "seg_id": 3, "text": "比增长18%如果毛利率低于30%公司就会推迟在。", "meta": {"rev": 1}}
+{"t": 17.726, "kind": "partial", "seg_id": 4, "text": "北极星资本完成了b轮融资估值12亿美元同比增长18%如果毛利率低于30%公司就会推迟在法兰克福的上市计划", "meta": {"seg": 4}}
+{"t": 17.726, "kind": "draft_translation", "seg_id": 4, "text": "No", "meta": {}}
+{"t": 17.726, "kind": "final", "seg_id": 4, "text": "该基金。", "meta": {"rev": 1, "closed": true, "dur_s": 1.76, "finalize_ms": 486.3, "seg": 4}}
+{"t": 17.726, "kind": "final", "seg_id": 5, "text": "没有增加。", "meta": {"rev": 1, "closed": true, "dur_s": 1.76, "finalize_ms": 486.3, "seg": 5}}
+{"t": 18.588, "kind": "final", "seg_id": 4, "text": "对房地产。", "meta": {"rev": 2, "closed": true, "dur_s": 1.76, "finalize_ms": 1348.4, "seg": 4}}
+{"t": 19.463, "kind": "partial", "seg_id": 6, "text": "行业的场。", "meta": {"seg": 6}}
+{"t": 19.463, "kind": "draft_translation", "seg_id": 6, "text": "Industry", "meta": {}}
+{"t": 20.798, "kind": "partial", "seg_id": 6, "text": "行业的场。百二点。", "meta": {"seg": 6}}
+{"t": 20.799, "kind": "final", "seg_id": 6, "text": "行业的场。", "meta": {"rev": 1, "closed": true, "dur_s": 3.08, "finalize_ms": 479.2, "seg": 6}}
+{"t": 20.799, "kind": "final", "seg_id": 7, "text": "百二点。", "meta": {"rev": 1, "closed": true, "dur_s": 3.08, "finalize_ms": 479.2, "seg": 7}}
+{"t": 21.386, "kind": "final", "seg_id": 6, "text": "四亿元。", "meta": {"rev": 2, "closed": true, "dur_s": 3.08, "finalize_ms": 1066.2, "seg": 6}}
+{"t": 22.268, "kind": "partial", "seg_id": 8, "text": "转。", "meta": {"seg": 8}}
+{"t": 22.268, "kind": "draft_translation", "seg_id": 8, "text": "Transfer", "meta": {}}
+{"t": 22.268, "kind": "sealed", "seg_id": 4, "text": "对房地产。", "meta": {"rev": 2}}
+{"t": 22.269, "kind": "final", "seg_id": 8, "text": "转。", "meta": {"rev": 1, "closed": true, "dur_s": 1.14, "finalize_ms": 809.6, "seg": 8}}
+{"t": 23.689, "kind": "final", "seg_id": 8, "text": "投了。", "meta": {"rev": 2, "closed": true, "dur_s": 1.14, "finalize_ms": 2229.8, "seg": 8}}
+{"t": 24.999, "kind": "partial", "seg_id": 9, "text": "第三。", "meta": {"seg": 9}}
+{"t": 24.999, "kind": "draft_translation", "seg_id": 9, "text": "He did", "meta": {}}
+{"t": 25.338, "kind": "sealed", "seg_id": 6, "text": "四亿元。", "meta": {"rev": 2}}
+{"t": 26.754, "kind": "partial", "seg_id": 9, "text": "第三。度营收。", "meta": {"seg": 9}}
+{"t": 26.754, "kind": "draft_translation", "seg_id": 9, "text": "Crossing the camp", "meta": {}}
+{"t": 28.053, "kind": "sealed", "seg_id": 8, "text": "投了。", "meta": {"rev": 2}}
+{"t": 28.22, "kind": "final", "seg_id": 9, "text": "第三。", "meta": {"rev": 1, "closed": true, "dur_s": 4.82, "finalize_ms": 280.5, "seg": 9}}
+{"t": 28.22, "kind": "final", "seg_id": 10, "text": "度营收。", "meta": {"rev": 1, "closed": true, "dur_s": 4.82, "finalize_ms": 280.5, "seg": 10}}
+{"t": 28.6, "kind": "partial", "seg_id": 11, "text": "八点", "meta": {"seg": 11}}
+{"t": 28.6, "kind": "draft_translation", "seg_id": 11, "text": "Eight o'clock", "meta": {}}
+{"t": 29.02, "kind": "partial", "seg_id": 11, "text": "8.6亿元", "meta": {"seg": 11}}
+{"t": 29.02, "kind": "draft_translation", "seg_id": 11, "text": "860 million yuan", "meta": {}}
+{"t": 29.5, "kind": "partial", "seg_id": 11, "text": "8.6亿元环比下", "meta": {"seg": 11}}
+{"t": 29.5, "kind": "draft_translation", "seg_id": 11, "text": "860 million yuan month-on-month", "meta": {}}
+{"t": 29.8, "kind": "final", "seg_id": 11, "text": "8.6亿元环比下。", "meta": {"rev": 1, "closed": true, "dur_s": 1.2, "finalize_ms": 280.9, "seg": 11}}
+{"t": 30.08, "kind": "sealed", "seg_id": 9, "text": "第三。", "meta": {"rev": 1}}
+{"t": 32.1, "kind": "sealed", "seg_id": 11, "text": "8.6亿元环比下。", "meta": {"rev": 1}}
+{"t": 32.56, "kind": "partial", "seg_id": 12, "text": "管", "meta": {"seg": 12}}
+{"t": 32.56, "kind": "draft_translation", "seg_id": 12, "text": "Manage", "meta": {}}
+{"t": 32.64, "kind": "draft_translation", "seg_id": 12, "text": "Management", "meta": {}}
+{"t": 32.68, "kind": "partial", "seg_id": 12, "text": "管理", "meta": {"seg": 12}}
+{"t": 33.06, "kind": "partial", "seg_id": 12, "text": "管理层", "meta": {"seg": 12}}
+{"t": 33.56, "kind": "partial", "seg_id": 12, "text": "管理层预计", "meta": {"seg": 12}}
+{"t": 33.56, "kind": "draft_translation", "seg_id": 12, "text": "Management expects", "meta": {}}
+{"t": 34.06, "kind": "partial", "seg_id": 12, "text": "管理层预计明年资本", "meta": {"seg": 12}}
+{"t": 34.06, "kind": "draft_translation", "seg_id": 12, "text": "Management expects capital next year", "meta": {}}
+{"t": 34.6, "kind": "partial", "seg_id": 12, "text": "管理层预计明年资本开支", "meta": {"seg": 12}}
+{"t": 34.6, "kind": "draft_translation", "seg_id": 12, "text": "Management expects capital expenditures next year", "meta": {}}
+{"t": 35.08, "kind": "partial", "seg_id": 12, "text": "管理层预计明年资本开支约为", "meta": {"seg": 12}}
+{"t": 35.08, "kind": "draft_translation", "seg_id": 12, "text": "Management expects capital expenditure next year to be approximately", "meta": {}}
+{"t": 35.62, "kind": "partial", "seg_id": 12, "text": "管理层预计明年资本开支约为15亿", "meta": {"seg": 12}}
+{"t": 35.62, "kind": "draft_translation", "seg_id": 12, "text": "Management expects capital expenditure next year to be around 1.5 billion", "meta": {}}
+{"t": 36.46, "kind": "partial", "seg_id": 12, "text": "管理层预计明年资本开支约为15亿元", "meta": {"seg": 12}}
+{"t": 36.46, "kind": "draft_translation", "seg_id": 12, "text": "Management expects capital expenditure next year to be around 1.5 billion yuan", "meta": {}}
+{"t": 36.62, "kind": "partial", "seg_id": 12, "text": "管理层预计明年资本开支约为15亿元其", "meta": {"seg": 12}}
+{"t": 36.62, "kind": "draft_translation", "seg_id": 12, "text": "Management expects capital expenditure next year to be about 1.5 billion yuan", "meta": {}}
+{"t": 37.16, "kind": "partial", "seg_id": 12, "text": "管理层预计明年资本开支约为15亿元其中1/3", "meta": {"seg": 12}}
+{"t": 37.16, "kind": "draft_translation", "seg_id": 12, "text": "Management expects capital expenditure next year to be about 1.5 billion yuan, of which one-third will be affected", "meta": {}}
+{"t": 37.16, "kind": "final", "seg_id": 12, "text": "管理层预计明年资本开支约为15亿元其中1/3。", "meta": {"rev": 1, "closed": true, "dur_s": 6.02, "finalize_ms": 0.0, "seg": 12}}
+{"t": 40.18, "kind": "sealed", "seg_id": 12, "text": "管理层预计明年资本开支约为15亿元其中1/3。", "meta": {"rev": 1}}
+{"t": 40.181, "kind": "sealed", "seg_id": 13, "text": "", "meta": {"rev": 0}}
+{"t": 40.601, "kind": "partial", "seg_id": 14, "text": "用于数据中心这笔", "meta": {"seg": 14}}
+{"t": 40.601, "kind": "draft_translation", "seg_id": 14, "text": "Management expects capital expenditure next year to be about 1.5 billion yuan, with one-third allocated to data centers", "meta": {}}
+{"t": 41.14, "kind": "partial", "seg_id": 14, "text": "用于数据中心这笔交易", "meta": {"seg": 14}}
+{"t": 41.14, "kind": "draft_translation", "seg_id": 14, "text": "Management expects capital expenditure next year to be about 1.5 billion yuan, with one-third allocated to the data center transaction", "meta": {}}
+{"t": 41.6, "kind": "partial", "seg_id": 14, "text": "用于数据中心这笔交易仍需", "meta": {"seg": 14}}
+{"t": 41.6, "kind": "draft_translation", "seg_id": 14, "text": "Management expects capital expenditure next year to be about 1.5 billion yuan, with one-third allocated to data centers, and this transaction still needs to be used", "meta": {}}
+{"t": 42.141, "kind": "partial", "seg_id": 14, "text": "用于数据中心这笔交易仍需通过", "meta": {"seg": 14}}
+{"t": 42.141, "kind": "draft_translation", "seg_id": 14, "text": "Management expects capital expenditure next year to be about 1.5 billion yuan, with one-third allocated to data centers, and the deal still needs approval", "meta": {}}
+{"t": 43.0, "kind": "partial", "seg_id": 14, "text": "用于数据中心这笔交易仍需通过反垄断审查", "meta": {"seg": 14}}
+{"t": 43.0, "kind": "draft_translation", "seg_id": 14, "text": "Management expects capital expenditure next year to be about 1.5 billion yuan, with one-third allocated to data centers, and this transaction still needs to pass antitrust review", "meta": {}}
+{"t": 43.62, "kind": "partial", "seg_id": 14, "text": "用于数据中心这笔交易仍需通过反垄断审查最", "meta": {"seg": 14}}
+{"t": 44.48, "kind": "partial", "seg_id": 14, "text": "用于数据中心这笔交易仍需通过反垄断审查最迟在202", "meta": {"seg": 14}}
+{"t": 44.48, "kind": "draft_translation", "seg_id": 14, "text": "Management expects capital expenditure next year to be about 1.5 billion yuan, with one-third allocated to data centers, and this transaction still needs to pass antitrust review by 2020 at the latest", "meta": {}}
+{"t": 44.66, "kind": "partial", "seg_id": 14, "text": "用于数据中心这笔交易仍需通过反垄断审查最迟在2027", "meta": {"seg": 14}}
+{"t": 44.66, "kind": "draft_translation", "seg_id": 14, "text": "Management expects capital expenditure next year to be about 1.5 billion yuan, with one-third allocated to data centers, and this transaction still needs to pass antitrust review by 2027 at the latest", "meta": {}}
+{"t": 44.76, "kind": "final", "seg_id": 14, "text": "用于数据中心这笔交易仍需通过反垄断审查最迟在2027。", "meta": {"rev": 1, "closed": true, "dur_s": 5.46, "finalize_ms": 280.7, "seg": 14}}
+{"t": 46.913, "kind": "partial", "seg_id": 15, "text": "患者。", "meta": {"seg": 15}}
+{"t": 46.913, "kind": "draft_translation", "seg_id": 15, "text": "Trouble", "meta": {}}
+{"t": 47.996, "kind": "partial", "seg_id": 15, "text": "患者。了每天。", "meta": {"seg": 15}}
+{"t": 47.996, "kind": "draft_translation", "seg_id": 15, "text": "Understood", "meta": {}}
+{"t": 48.732, "kind": "partial", "seg_id": 15, "text": "患者。了每天。不用二十。", "meta": {"seg": 15}}
+{"t": 48.732, "kind": "draft_translation", "seg_id": 15, "text": "No need", "meta": {}}
+{"t": 48.732, "kind": "final", "seg_id": 15, "text": "患者。", "meta": {"rev": 1, "closed": true, "dur_s": 2.18, "finalize_ms": 412.5, "seg": 15}}
+{"t": 48.732, "kind": "final", "seg_id": 16, "text": "了每天。", "meta": {"rev": 1, "closed": true, "dur_s": 2.18, "finalize_ms": 412.5, "seg": 16}}
+{"t": 48.732, "kind": "final", "seg_id": 17, "text": "不用二十。", "meta": {"rev": 1, "closed": true, "dur_s": 2.18, "finalize_ms": 412.5, "seg": 17}}
+{"t": 49.499, "kind": "final", "seg_id": 15, "text": "博客。", "meta": {"rev": 2, "closed": true, "dur_s": 2.18, "finalize_ms": 1179.3, "seg": 15}}
+{"t": 49.5, "kind": "sealed", "seg_id": 14, "text": "用于数据中心这笔交易仍需通过反垄断审查最迟在2027。", "meta": {"rev": 1}}
+{"t": 50.392, "kind": "partial", "seg_id": 18, "text": "连续12。", "meta": {"seg": 18}}
+{"t": 50.392, "kind": "draft_translation", "seg_id": 18, "text": "Ten consecutive years", "meta": {}}
+{"t": 51.452, "kind": "partial", "seg_id": 18, "text": "连续12。周后腹。", "meta": {"seg": 18}}
+{"t": 51.452, "kind": "draft_translation", "seg_id": 18, "text": "After the Zhou", "meta": {}}
+{"t": 51.452, "kind": "final", "seg_id": 18, "text": "连续12。", "meta": {"rev": 1, "closed": true, "dur_s": 2.4, "finalize_ms": 732.3, "seg": 18}}
+{"t": 51.452, "kind": "final", "seg_id": 19, "text": "周后腹。", "meta": {"rev": 1, "closed": true, "dur_s": 2.4, "finalize_ms": 732.3, "seg": 19}}
+{"t": 52.577, "kind": "sealed", "seg_id": 15, "text": "博客。", "meta": {"rev": 2}}
+{"t": 54.02, "kind": "partial", "seg_id": 21, "text": "低密度脂蛋白", "meta": {"seg": 21}}
+{"t": 54.02, "kind": "draft_translation", "seg_id": 21, "text": "Low-density lipoprotein", "meta": {}}
+{"t": 54.6, "kind": "sealed", "seg_id": 18, "text": "连续12。", "meta": {"rev": 1}}
+{"t": 54.601, "kind": "sealed", "seg_id": 20, "text": "", "meta": {"rev": 0}}
+{"t": 54.62, "kind": "partial", "seg_id": 21, "text": "低密度脂蛋白该", "meta": {"seg": 21}}
+{"t": 54.62, "kind": "draft_translation", "seg_id": 21, "text": "Low-density lipoprotein is", "meta": {}}
+{"t": 55.12, "kind": "partial", "seg_id": 21, "text": "低密度脂蛋白该疗法没有", "meta": {"seg": 21}}
+{"t": 55.12, "kind": "draft_translation", "seg_id": 21, "text": "This therapy does not have low-density lipoprotein", "meta": {}}
+{"t": 55.6, "kind": "partial", "seg_id": 21, "text": "低密度脂蛋白该疗法没有显著降", "meta": {"seg": 21}}
+{"t": 55.6, "kind": "draft_translation", "seg_id": 21, "text": "This therapy did not significantly reduce LDL", "meta": {}}
+{"t": 56.1, "kind": "partial", "seg_id": 21, "text": "低密度脂蛋白该疗法没有显著降低死亡", "meta": {"seg": 21}}
+{"t": 56.1, "kind": "draft_translation", "seg_id": 21, "text": "LDL therapy did not significantly reduce mortality", "meta": {}}
+{"t": 57.54, "kind": "partial", "seg_id": 21, "text": "低密度脂蛋白该疗法没有显著降低死亡率但把", "meta": {"seg": 21}}
+{"t": 57.54, "kind": "draft_translation", "seg_id": 21, "text": "LDL therapy did not significantly reduce mortality, but it did", "meta": {}}
+{"t": 57.64, "kind": "draft_translation", "seg_id": 21, "text": "LDL therapy did not significantly reduce mortality but led to hospitalization", "meta": {}}
+{"t": 57.66, "kind": "partial", "seg_id": 21, "text": "低密度脂蛋白该疗法没有显著降低死亡率但把住院", "meta": {"seg": 21}}
+{"t": 58.14, "kind": "partial", "seg_id": 21, "text": "低密度脂蛋白该疗法没有显著降低死亡率但把住院时间缩短", "meta": {"seg": 21}}
+{"t": 58.14, "kind": "draft_translation", "seg_id": 21, "text": "LDL therapy does not significantly reduce mortality but shortens hospital stays", "meta": {}}
+{"t": 58.34, "kind": "final", "seg_id": 21, "text": "低密度脂蛋白该疗法没有显著降低死亡率但把住院时间缩短。", "meta": {"rev": 1, "closed": true, "dur_s": 5.08, "finalize_ms": 280.6, "seg": 21}}
+{"t": 60.72, "kind": "sealed", "seg_id": 21, "text": "低密度脂蛋白该疗法没有显著降低死亡率但把住院时间缩短。", "meta": {"rev": 1}}
+{"t": 61.48, "kind": "partial", "seg_id": 22, "text": "了1.8天只", "meta": {"seg": 22}}
+{"t": 61.48, "kind": "draft_translation", "seg_id": 22, "text": "LDL therapy did not significantly reduce mortality but shortened hospital stays by only 1.8 days", "meta": {}}
+{"t": 61.66, "kind": "partial", "seg_id": 22, "text": "了1.8天只有在肾", "meta": {"seg": 22}}
+{"t": 61.66, "kind": "draft_translation", "seg_id": 22, "text": "LDL therapy did not significantly reduce mortality but shortened hospital stays by 1.8 days, with only the kidney affected", "meta": {}}
+{"t": 62.14, "kind": "partial", "seg_id": 22, "text": "了1.8天只有在肾功能正常", "meta": {"seg": 22}}
+{"t": 62.14, "kind": "draft_translation", "seg_id": 22, "text": "LDL therapy did not significantly reduce mortality but shortened hospital stays by 1.8 days, only when kidney function was normal", "meta": {}}
+{"t": 63.18, "kind": "partial", "seg_id": 22, "text": "了1.8天只有在肾功能正常且年龄", "meta": {"seg": 22}}
+{"t": 63.18, "kind": "draft_translation", "seg_id": 22, "text": "LDL therapy did not significantly reduce mortality but shortened hospital stays by 1.8 days, only in patients with normal kidney function and age", "meta": {}}
+{"t": 63.98, "kind": "partial", "seg_id": 22, "text": "了1.8天只有在肾功能正常且年龄不超过", "meta": {"seg": 22}}
+{"t": 63.98, "kind": "draft_translation", "seg_id": 22, "text": "LDL therapy did not significantly reduce mortality but shortened hospital stays by 1.8 days, only when kidney function was normal and the age was not exceeded", "meta": {}}
+{"t": 64.14, "kind": "partial", "seg_id": 22, "text": "了1.8天只有在肾功能正常且年龄不超过75", "meta": {"seg": 22}}
+{"t": 64.14, "kind": "draft_translation", "seg_id": 22, "text": "LDL therapy did not significantly reduce mortality but shortened hospital stays by 1.8 days, only in cases with normal kidney function and no older than 75 years", "meta": {}}
+{"t": 64.74, "kind": "partial", "seg_id": 22, "text": "了1.8天只有在肾功能正常且年龄不超过75岁的", "meta": {"seg": 22}}
+{"t": 64.74, "kind": "draft_translation", "seg_id": 22, "text": "LDL This therapy did not significantly reduce mortality but shortened hospital stays by 1.8 days, only in patients with normal kidney function and age under 75", "meta": {}}
+{"t": 65.22, "kind": "partial", "seg_id": 22, "text": "了1.8天只有在肾功能正常且年龄不超过75岁的患者中", "meta": {"seg": 22}}
+{"t": 65.22, "kind": "draft_translation", "seg_id": 22, "text": "LDL therapy did not significantly reduce mortality but shortened hospital stays by 1.8 days, only in patients with normal kidney function and age under 75", "meta": {}}
+{"t": 65.998, "kind": "final", "seg_id": 22, "text": "了1.8天只有在肾功能正常且年龄不超过75岁的患者中。", "meta": {"rev": 1, "closed": true, "dur_s": 6.3, "finalize_ms": 0.0, "seg": 22}}
+{"t": 68.52, "kind": "partial", "seg_id": 24, "text": "影像", "meta": {"seg": 24}}
+{"t": 68.52, "kind": "draft_translation", "seg_id": 24, "text": "Image", "meta": {}}
+{"t": 68.82, "kind": "sealed", "seg_id": 22, "text": "了1.8天只有在肾功能正常且年龄不超过75岁的患者中。", "meta": {"rev": 1}}
+{"t": 68.821, "kind": "sealed", "seg_id": 23, "text": "", "meta": {"rev": 0}}
+{"t": 69.94, "kind": "partial", "seg_id": 24, "text": "影像显示", "meta": {"seg": 24}}
+{"t": 69.94, "kind": "draft_translation", "seg_id": 24, "text": "Image display", "meta": {}}
+{"t": 70.44, "kind": "partial", "seg_id": 24, "text": "影像显示病灶从三点", "meta": {"seg": 24}}
+{"t": 70.44, "kind": "draft_translation", "seg_id": 24, "text": "Imaging shows lesions from three points", "meta": {}}
+{"t": 70.94, "kind": "partial", "seg_id": 24, "text": "影像显示病灶从3.2", "meta": {"seg": 24}}
+{"t": 70.94, "kind": "draft_translation", "seg_id": 24, "text": "Imaging shows lesions from 3.2", "meta": {}}
+{"t": 71.44, "kind": "partial", "seg_id": 24, "text": "影像显示病灶从3.2厘米", "meta": {"seg": 24}}
+{"t": 71.44, "kind": "draft_translation", "seg_id": 24, "text": "Imaging shows lesions from 3.2 centimeters", "meta": {}}
+{"t": 71.96, "kind": "partial", "seg_id": 24, "text": "影像显示病灶从3.2厘米缩小到", "meta": {"seg": 24}}
+{"t": 71.96, "kind": "draft_translation", "seg_id": 24, "text": "Imaging shows the lesion shrinking from 3.2 centimeters to", "meta": {}}
+{"t": 72.48, "kind": "partial", "seg_id": 24, "text": "影像显示病灶从3.2厘米缩小到1.9厘", "meta": {"seg": 24}}
+{"t": 72.48, "kind": "draft_translation", "seg_id": 24, "text": "Imaging shows the lesion shrinking from 3.2 cm to 1.9 cm", "meta": {}}
+{"t": 73.54, "kind": "final", "seg_id": 24, "text": "影像显示病灶从3.2厘米缩小到1.9厘。", "meta": {"rev": 1, "closed": true, "dur_s": 5.8, "finalize_ms": 280.5, "seg": 24}}
+{"t": 75.98, "kind": "partial", "seg_id": 25, "text": "米未见新的转移灶", "meta": {"seg": 25}}
+{"t": 75.98, "kind": "draft_translation", "seg_id": 25, "text": "Imaging showed the lesion shrinking from 3.2 cm to 1.9 cm, with no new metastatic lesions observed", "meta": {}}
+{"t": 76.92, "kind": "sealed", "seg_id": 24, "text": "影像显示病灶从3.2厘米缩小到1.9厘。", "meta": {"rev": 1}}
+{"t": 77.1, "kind": "partial", "seg_id": 25, "text": "米未见新的转移灶新的推理", "meta": {"seg": 25}}
+{"t": 77.1, "kind": "draft_translation", "seg_id": 25, "text": "Imaging shows the lesion shrinking from 3.2 cm to 1.9 cm, with no new metastatic lesions found", "meta": {}}
+{"t": 77.48, "kind": "partial", "seg_id": 25, "text": "米未见新的转移灶新的推理芯片把", "meta": {"seg": 25}}
+{"t": 77.48, "kind": "draft_translation", "seg_id": 25, "text": "Imaging shows lesions shrinking from 3.2 cm to 1.9 cm, with no new metastatic lesions or new inference chips installed", "meta": {}}
+{"t": 78.32, "kind": "partial", "seg_id": 25, "text": "米未见新的转移灶新的推理芯片把功耗", "meta": {"seg": 25}}
+{"t": 78.32, "kind": "draft_translation", "seg_id": 25, "text": "Imaging shows lesions shrinking from 3.2 cm to 1.9 cm, with no new metastases observed. The new inference chip reduces power consumption", "meta": {}}
+{"t": 78.5, "kind": "partial", "seg_id": 25, "text": "米未见新的转移灶新的推理芯片把功耗降低", "meta": {"seg": 25}}
+{"t": 78.5, "kind": "draft_translation", "seg_id": 25, "text": "Imaging shows lesions shrinking from 3.2 cm to 1.9 cm, with no new metastatic lesions observed. The new inference chip reduces power consumption", "meta": {}}
+{"t": 79.0, "kind": "partial", "seg_id": 25, "text": "米未见新的转移灶新的推理芯片把功耗降低了3", "meta": {"seg": 25}}
+{"t": 79.0, "kind": "draft_translation", "seg_id": 25, "text": "Imaging shows lesions shrinking from 3.2 cm to 1.9 cm, with no new metastases found; the new inference chip reduces power consumption by 3", "meta": {}}
+{"t": 79.52, "kind": "partial", "seg_id": 25, "text": "米未见新的转移灶新的推理芯片把功耗降低了35", "meta": {"seg": 25}}
+{"t": 79.52, "kind": "draft_translation", "seg_id": 25, "text": "Imaging shows lesions shrinking from 3.2 cm to 1.9 cm, with no new metastatic lesions; the new inference chip reduces power consumption by 35", "meta": {}}
+{"t": 80.52, "kind": "partial", "seg_id": 25, "text": "米未见新的转移灶新的推理芯片把功耗降低了35%单卡", "meta": {"seg": 25}}
+{"t": 80.52, "kind": "draft_translation", "seg_id": 25, "text": "Imaging shows lesions shrinking from 3.2 cm to 1.9 cm, with no new metastatic lesions observed. The new inference chip reduces power consumption by 35% per card", "meta": {}}
+{"t": 81.02, "kind": "partial", "seg_id": 25, "text": "米未见新的转移灶新的推理芯片把功耗降低了35%单卡吞吐", "meta": {"seg": 25}}
+{"t": 81.02, "kind": "draft_translation", "seg_id": 25, "text": "Imaging shows lesions shrinking from 3.2 cm to 1.9 cm, with no new metastases seen. The new inference chip reduces power consumption by 35% per card for throughput", "meta": {}}
+{"t": 81.02, "kind": "final", "seg_id": 25, "text": "米未见新的转移灶新的推理芯片把功耗降低了35%单卡吞吐。", "meta": {"rev": 1, "closed": true, "dur_s": 6.12, "finalize_ms": 0.0, "seg": 25}}
+{"t": 81.52, "kind": "partial", "seg_id": 26, "text": "影像显示病灶从3.2厘米缩小到1.9厘米未见新的转移灶新的推理芯片把功耗降低了35%单卡吞吐提升到", "meta": {"seg": 26}}
+{"t": 81.52, "kind": "draft_translation", "seg_id": 26, "text": "Imaging shows lesions shrinking from 3.2 cm to 1.9 cm, with no new metastatic lesions observed. The new inference chip reduces power consumption by 35%, and single-card throughput is increased", "meta": {}}
+{"t": 82.12, "kind": "partial", "seg_id": 26, "text": "影像显示病灶从3.2厘米缩小到1.9厘米未见新的转移灶新的推理芯片把功耗降低了35%单卡吞吐提升到每秒一千", "meta": {"seg": 26}}
+{"t": 82.12, "kind": "draft_translation", "seg_id": 26, "text": "Images show the lesion shrinks from 3.2 cm to 1.9 cm, with no new metastatic lesions observed. The new inference chip reduces power consumption by 35%, and single-card throughput increases to 1,000 per second", "meta": {}}
+{"t": 82.269, "kind": "final", "seg_id": 26, "text": "提升到每秒一千。", "meta": {"rev": 1, "closed": true, "dur_s": 0.94, "finalize_ms": 289.6, "seg": 26}}
+{"t": 83.0, "kind": "sealed", "seg_id": 25, "text": "米未见新的转移灶新的推理芯片把功耗降低了35%单卡吞吐。", "meta": {"rev": 1}}
+{"t": 84.961, "kind": "partial", "seg_id": 27, "text": "如果", "meta": {"seg": 27}}
+{"t": 84.961, "kind": "draft_translation", "seg_id": 27, "text": "If", "meta": {}}
+{"t": 85.301, "kind": "sealed", "seg_id": 26, "text": "提升到每秒一千。", "meta": {"rev": 1}}
+{"t": 85.86, "kind": "partial", "seg_id": 27, "text": "如果延迟", "meta": {"seg": 27}}
+{"t": 85.86, "kind": "draft_translation", "seg_id": 27, "text": "If delayed", "meta": {}}
+{"t": 86.36, "kind": "partial", "seg_id": 27, "text": "如果延迟超过二百", "meta": {"seg": 27}}
+{"t": 86.36, "kind": "draft_translation", "seg_id": 27, "text": "If the delay exceeds two hundred", "meta": {}}
+{"t": 86.88, "kind": "partial", "seg_id": 27, "text": "如果延迟超过二百毫秒", "meta": {"seg": 27}}
+{"t": 86.88, "kind": "draft_translation", "seg_id": 27, "text": "If the delay exceeds 200 milliseconds", "meta": {}}
+{"t": 87.88, "kind": "partial", "seg_id": 27, "text": "如果延迟超过二百毫秒系统", "meta": {"seg": 27}}
+{"t": 87.88, "kind": "draft_translation", "seg_id": 27, "text": "If the delay exceeds 200 milliseconds, the system", "meta": {}}
+{"t": 88.4, "kind": "partial", "seg_id": 27, "text": "如果延迟超过二百毫秒系统会自动回", "meta": {"seg": 27}}
+{"t": 88.4, "kind": "draft_translation", "seg_id": 27, "text": "If the delay exceeds 200 milliseconds, the system will automatically revert", "meta": {}}
+{"t": 88.76, "kind": "final", "seg_id": 27, "text": "如果延迟超过二百毫秒系统会自动回。", "meta": {"rev": 1, "closed": true, "dur_s": 4.86, "finalize_ms": 280.7, "seg": 27}}
+{"t": 89.135, "kind": "final", "seg_id": 27, "text": "退到上一版模型。", "meta": {"rev": 2, "closed": true, "dur_s": 4.86, "finalize_ms": 655.3, "seg": 27}}
+{"t": 90.664, "kind": "sealed", "seg_id": 27, "text": "退到上一版模型。", "meta": {"rev": 2}}

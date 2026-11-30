@@ -16,12 +16,13 @@ import re
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from . import bench
 from . import capabilities as caps
+from .asr.aliyun_nls import AliyunNlsAsr, FinalAudio
 from .asr.factory import build_asr
 from .audio.capture import AudioCapture
 from .audio.frame import Frame
@@ -31,7 +32,9 @@ from .usage import UsageTracker
 from .events import Event, SegmentTiming
 from .metrics import LatencyLog
 from .mt.base import TranslationError
+from .mt.context import ContextScope, ContextSnapshot, ContextWindow
 from .mt.factory import build_translator
+from .mt.glossary import Glossary, GlossaryError, InjectionPlan, TermHint, plan_injection
 from .subtitle import (
     PHRASE_BREAK,
     PUNCT_MIN_CHARS,
@@ -42,17 +45,40 @@ from .subtitle import (
     RowAssembler,
     cut_at_sentence as _cut_at_sentence,
     ends_with_sentence,
+    chain_text,
+    cumulative_text,
+    caption_unit_sentences,
+    live_caption_units,
+    single_caption_sentence,
+    is_prefix_version,
+    open_tail,
     phrase_breaks,
-    extends,
     is_meaningful as _meaningful,
     punct_end_index,
+    same_phrase,
     sentence_state,
     stable_prefix,
+    tail_word,
+    extends,
     strip_head,
 )
 
 # 句界规则与文本工具统一放在 subtitle.py（纯逻辑、可单测）。
 # 这里保留同名符号，历史调用点与测试不受影响。
+
+#: 入站缓冲容量（P4-07-B）。**含** feeder 已取出、尚未 put 成功的那 1 条。
+#: 满了就在入口显式失败；这是瞬时未结上限 16 + `_mtq` 12 + 在译 1 = 29 的前半段。
+MT_INBOX_CAP = 16
+#: 草稿一次最多送这么多字。超过就在**句末**截断（不是硬截），
+#: 否则界面按句对齐会把半句译文贴到错块上。
+PROVISIONAL_MAX_CHARS = 360
+
+# 两条通道共用腾讯账号。按各自的最早发送时间限速，历史补译不会抢占当前句的额度。
+# 任意 60 秒内，本引擎最多发 37 条当前句和 20 条历史终译。
+LIVE_CAPTION_INTERVAL_S = 1.65
+LIVE_CAPTION_HISTORY_INTERVAL_S = 3.0
+LIVE_CAPTION_READ_TIMEOUT_S = 3.5
+_EN_COMPOUND_PREFIXES = {"anti", "co", "ex", "non", "post", "pre", "pro", "re"}
 
 
 @dataclass
@@ -64,28 +90,157 @@ class _Segment:
     last_emit_t: float = 0.0
     last_prov_t: float = 0.0
     last_prov_len: int = 0
+    last_prov_text: str = ""   # 上一次真正送翻的草稿原文（截断后），内容没变就不重复调
     last_draft_mt: str = ""   # 上次推送的草稿译文，避免同一句重复刷屏
+    quiet_since: float | None = None
+    peak_db: float = -120.0
+    soft_pause_ms: int = 0
+    pause_peak_db: float = -120.0
     #: 逐字上屏游标（`SubtitlePolicy.reveal_cps`）。服务端整句下发时，
     #: `text` 一下子到齐，这里只决定**屏幕**先显示到第几个字。
     shown: int = 0
     shown_t: float = 0.0
     reveal_carry: float = 0.0   # 逐字上屏的小数余额（速度慢于"每帧一个字"时要攒够再放）
     last_shown: str = ""      # 上一次真正发出去的那段文本
+    aliyun_delivered: tuple[str, FinalAudio] | None = None
+    aliyun_tail_ids: list[int] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _LiveCaption:
+    row: int
+    seg: int
+    rev: int
+    index: int
+    source: str
+    full: str
+    final: bool
+    queued_at: float
+    previous: tuple[int, str] | None = None
+
+
+def glossary_bench_fields(
+    plan: InjectionPlan,
+    *,
+    row: int,
+    seg: int,
+    provider: str,
+    context_sent: int,
+    prepare_ms: float,
+) -> dict:
+    """术语注入的观测字段：**默认不落原词/译法明文**。
+
+    `bench.ALLOW_TEXT=False` 时只写数量、原因码和指纹；只有显式允许文本时才写
+    `terms` 与冲突详情。订阅者收到的是同一份 record，所以脱敏必须在构造字段时完成，
+    不能指望落盘层再过滤。
+    """
+    fields = {
+        "row": row,
+        "seg": seg,
+        "provider": provider,
+        "reason": plan.reason,
+        "selected": plan.selected,
+        "sent": plan.sent,
+        "truncated": plan.truncated,
+        "truncated_mandatory": plan.truncated_mandatory,
+        "context_sent": int(context_sent),
+        "prepare_ms": round(prepare_ms, 1),
+    }
+    if plan.conflict:
+        fields["conflict_code"] = "glossary_conflict"
+        fields["conflict_digest"] = bench.digest(plan.conflict)
+    if bench.ALLOW_TEXT:
+        fields["terms"] = [h.prompt_line() for h in plan.hints]
+        if plan.conflict:
+            fields["conflict"] = plan.conflict
+    else:
+        fields["terms_digest"] = [
+            bench.digest(f"{h.source}\x1f{h.target}\x1f{'|'.join(h.matched)}")
+            for h in plan.hints
+        ]
+    return fields
+
+
+@dataclass(frozen=True)
+class _StopCtx:
+    """一次停止认领下来的**本场**对象。
+
+    收尾全程只用这份快照，不再读 `self._run_no` / `self._asr` / `self._mt_t`：
+    那些字段在停止过程中可能已经被新一场改写，按“届时的当前值”收尾就会去关
+    新场的识别器、并把旧场的 stopped 标成新场的 run。
+    """
+
+    run: int
+    asr: object
+    mt: object
+    cap: object
+    loop_t: object
+    mt_t: object
+    feeder_t: object = None
 
 
 class Engine:
-    def __init__(self, cfg: AppConfig, on_event) -> None:
+    def __init__(self, cfg: AppConfig, on_event, *, clock=None) -> None:
         self.cfg = cfg
         self._on_event = on_event
+        # 计时可注入：单测用可控时钟核对分段归属，生产默认 perf_counter。
+        self._clock = clock or time.perf_counter
         self._q: queue.Queue[Frame] = queue.Queue(maxsize=600)
         # 队列元素带上入队时刻：接口慢时草稿会过期，过期就别再显示（会误导）
         self._mtq: queue.Queue[tuple[int, str, bool, float, int, int]] = queue.Queue(maxsize=12)
+        #: 被 `_prune_obsolete_mt` 实际移除的旧定稿：row/rev/by_rev。
+        #: 只给探针/诊断读，不改进程内事件契约；正常取代不是失败。
+        self._mt_superseded: list[dict] = []
+        #: 关闭会话入队入口的闸门：stop 时先 close ASR（允许它刷尾），
+        #: 再关闸；闸后到达的旧回调直接隔离，不再入队。
+        # 可重入：`_enqueue_mt` 里的上下文快照可能再触发一次入队（测试/嵌套回调）
+        self._mt_gate_lock = threading.RLock()
+        #: 有界入站缓冲（P4-07-B）：ASR 回调只追加，不等待；`_mtq` 前的第二级等待。
+        #: 容量 16 **含** feeder 已取出、尚未 put 成功的那 1 条（`_feeder_held`）。
+        self._mt_inbox: deque[tuple] = deque()
+        self._feeder_held: tuple | None = None
+        #: 入站缓冲有货 / 停止时唤醒 feeder；与 `_mt_gate_lock` 共用一把锁。
+        self._mt_inbox_cv = threading.Condition(self._mt_gate_lock)
+        #: close() 返回之后才置：代表本场不会再有新的 ASR 尾包。
+        #: 只看 `_stop` 会提前退（close 还没交尾包时队列可能恰好为空）。
+        self._feeder_stop = threading.Event()
+        self._feeder_done = threading.Event()
+        self._feeder_t: threading.Thread | None = None
+        self._accept_finals = True
+        #: 已确认（收到非占位定稿）的**音频段**：迟到占位不许再进拼行
+        self._seg_confirmed: set[int] = set()
+        #: 落句的短临界区：同段确认检查 → 拼行 → 原文受理 → 确认登记。
+        #: 四步必须原子，否则占位能在"检查通过"与"拼行提交"之间被真定稿超车，
+        #: 放行后拿到更大的 rev，真定稿的终译在发布核对时被判过期（A 的反例）。
+        #: 只护字段与拼行状态，事件与翻译入队都在锁外。
+        self._publish_lock = threading.RLock()
+        self._mt_stale_dropped = 0
+        #: 已接纳、正在跑（发布/入队）的 ASR 回调数。MT 必须等它归零才能退，
+        #: 否则回调刚通过闸门、还没入队时 MT 就走了，那条定稿没有消费者。
+        self._asr_inflight = 0
+        #: 标记「当前线程是已接纳的 ASR 回调」：闸门关闭后，已接纳回调的入队
+        #: 仍要放行（它属于本场），不能被当成迟到回调丢掉。
+        self._cb_state = threading.local()
+        #: 采集帧/设备错误的接收闸门：收尾时先关它，再等已收帧处理完。
+        self._accept_frames = True
+        self._stale_frames = 0
+        #: 帧验场、入队、关闸共用的一把短锁。分开做的话，旧设备回调可能
+        #: 在“验完 run”与“真正入队”之间被新一场抢走，帧就落进新场的队列。
+        self._frame_lock = threading.Lock()
+        #: 已经 close 过的识别器实例（按 id 记，保留引用防 id 复用）。
+        #: 降级会关旧实例、停止收尾还会再关 ctx 里的那个——同一实例只能关一次。
+        self._closed_asr: set[int] = set()
+        self._closed_asr_refs: list = []
+        #: start/stop 的状态认领锁。只保护字段切换，锁外才做 join/close/emit。
+        # 可重入：`cap.start()` 失败会同步发 error 事件，处理器可能回调 stop()。
+        self._state_lock = threading.RLock()
         self._stop = threading.Event()
         # 停止时不再立刻掐断消费者：先排空队列、把最后一句落完再退。
         # 时间是硬上限，设备卡死时也不能让 stop() 无限等。
         self._drain_deadline = 0.0
         self.dropped_frames = 0    # 队列满被丢掉的帧数（= 用户听不到、识别也不知道的那部分）
         self.lag_ms_max = 0.0      # 采集 → 消费的最大滞后，直接反映主循环被占住的程度
+        self._last_lag_ms = 0.0    # 最近一帧的滞后，状态事件用
         self._push_seq = 0
         self._push_t = 0.0         # 回放用的合成时钟（按块推进，不跟墙钟走）
         # 静音诊断：开了半天一句没听到，多半是选错端点/独占模式，得告诉用户
@@ -96,7 +251,46 @@ class Engine:
         self._loop_t: threading.Thread | None = None
         self._mt_t: threading.Thread | None = None
         self._cap: AudioCapture | None = None
+        # stop 的收尾分两段：`_stop_finalized` = 已认领（只允许一个收尾者），
+        # `_stop_complete` = 收尾真正完成。`close()` 可能阻塞，期间不能让 start() 重开。
+        self._stop_finalized = False
+        self._stop_complete = True
+        #: 每场停止的**实际**完成时刻：run -> monotonic。
+        #: 宿主用 `completed_at <= deadline` 判超时。必须按场保留：下一场开始
+        #: 停止时如果把它清掉，旧场已过期的等待会从 False 翻成 True。
+        self._stop_done: dict[int, float] = {}
+        self._stop_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        #: 场次号：start +1；stopped 事件带上它，界面据此忽略旧场通知。
+        self._run_no = 0
+        #: 识别**连接**号：start 与「降级安装新识别器」各 +1。
+        #: 前缀必须按连接隔离：从阿里降级到本机后，新音频里合法复说的
+        #: 「阀门保持开启。」不能被旧连接已交付的同一句剥掉；旧连接的迟到
+        #: 回调也只能写回旧连接的账（A 的反例）。
+        self._link_no = 0
+        self._asr_closed = False
+        self._invalidate_pending = False
+        self._prod_done = threading.Event()
+        self._prod_done.set()
+        # ASR 的 close() 也可能补交最后一条定稿；close 完成前 MT 不能退。
+        self._mt_exit_ok = threading.Event()
+        self._mt_exit_ok.set()
+        self._mt_busy = False
+        self._mt_stop_signaled = False
+        self._live_caption_cv = threading.Condition()
+        self._live_caption_job: _LiveCaption | None = None
+        self._live_caption_latest = (0, 0)
+        self._live_caption_done = True
+        self._live_caption_next_at = 0.0
+        self._live_caption_history_next_at = 0.0
+        # 测试/探针可调；生产默认 3s 等生产者、2s 等翻译队列。
+        self._producer_timeout_s = 3.0
+        self._mt_drain_timeout_s = 2.0
 
+        #: 原文"第几次输出"：按行记最后一次文本与版本号。绘制端用同一个
+        #: `vid`，A→B→A 时第三次才不会被配成第一次。
+        self._src_vid: dict[int, int] = {}
+        self._src_last: dict[int, str] = {}
         self._seg: _Segment | None = None
         self._seg_id = 0
         #: 硬切宽限的游标：到点了先记下当时的文本长度，等它变长（= 识别器追上了）
@@ -111,6 +305,10 @@ class Engine:
         self._last_keepalive = 0.0
         self._timings: dict[int, SegmentTiming] = {}
         self._context: deque[tuple[str, str]] = deque(maxlen=max(1, cfg.mt.context_turns))
+        # 上下文快照（P4-04-C1）：默认 None = 走旧 deque，行为与旧版一致。
+        # 打开后每个任务入队时取一次快照，并按 会话+语言方向 隔离。
+        self._ctxw: ContextWindow | None = None
+        self._session_no = 0
         self._lat = LatencyLog()
 
         self._asr = None
@@ -121,16 +319,24 @@ class Engine:
         self._silence_cn_base = int(cfg.vad.min_silence_ms)
         self._mt_warm_t = 0.0
         self._mt = None
+        # 术语表只在显式打开时加载；默认 None = 旧请求原样
+        self._glossary = None
         self._provisional_on = False
+        self._mt_stream_serial = 0
         self._translate = cfg.mode != "asr"
         # 本地用量：各家都没有公开的额度查询 API，只能自己记实际送出去的音频时长
         self._usage = UsageTracker()
         # 异步落句：已发过字幕、还在等真 final 的句子（等到了要原地修正）
         self._awaiting: dict[int, tuple[_Segment, float, float]] = {}
+        #: 已经"显示安定"（封口 + 记指标）但**仍接纳迟到真定稿**的段。
+        #: 原来 1.5 秒就把条目摘掉，8 秒兜底永远扫不到；迟到定稿也全被丢。
+        self._settled_awaiting: set[int] = set()
         self._fin_lock = threading.Lock()
         # 所有"这一行现在长什么样"的状态都在这里：原文、译文、版本号、封口。
         # 以前是 _pub_src/_pub_dst 两个裸 dict，只防"同文重发"，防不住乱序。
         self._book = LineBook()
+        self._caption_tail: Event | None = None
+        self._caption_head: Event | None = None
         # 段 → 行：VAD 每停顿一次就切一段，但一行字幕要一直长到出现句末标点。
         # 这一层就是 iTour 的 650/651/652（云端断句）在我们这边的替代品。
         self._rows = self._new_rows()
@@ -141,6 +347,17 @@ class Engine:
         #: 累积型识别器（火山/阿里）的 `take_final` 返回跨句全文，
         #: 不剥增量就把已交付的句子又切了一遍。
         self._delivered = ""
+        #: 全局前缀对应的**已交付音频段**。用段号顺序决定是否推进：
+        #: 空闲时（`_seg is None`）迟到的旧段也不能把水位拉回去（A 的反例）。
+        self._delivered_seg = 0
+        #: 按 **(识别连接, 音频段)** 保存"这一段交付后的**累计**正文"。
+        #: 迟到的真定稿必须拿**本段（或同连接前序段）的前缀**判空增量：
+        #: 全局 `_delivered` 可能已经是被后面确认的段覆盖，或者前一段在本段
+        #: 开口后才交付。连接号见 `_link_no`——降级后新旧连接的账分开放。
+        self._seg_prefix: dict[tuple[int, int], str] = {}
+        #: 已撤掉的行号。行号是界面退休台账；同一段后来真的有新尾句时不能
+        #: 复用这个号（两个界面会按"已退休"丢掉事件），必须换一个新号。
+        self._retired_rows: set[int] = set()
         #: 已交付的**短语列表**（按标点切行后逐条落句的那些）。只给阶段 2 的
         #: 只读水位探针用：整段文本做水位会被云端的一次改写整条打掉，
         #: 而"最后一段说的话结束在哪"这个边界不受前面改写影响。
@@ -191,18 +408,27 @@ class Engine:
         # 引擎的字幕策略里也有一份（无标点的引擎必须切得勤，否则一段能攒 400 字）。
         # 策略显式给了就按策略**收紧**，不给（0）才沿用引擎自述的 preferred_*。
         # 火山/阿里是 0，行为一点不变；百度写的是 20 秒，正是它 20 秒才落一句的原因。
-        pol = caps.subtitle_policy(self.cfg.asr.provider)
-        if pol.max_segment_s:
-            self.max_segment_s = min(self.max_segment_s, float(pol.max_segment_s))
+        # 中文/日韩可以单独一套（`max_segment_s_cjk`）：整段解码的引擎靠"段短"换速度，
+        # 但中文被劈开会留下半个词和假句号，宁可让它按自然停顿走到全局兜底。
+        pol = self._pol
+        cap = float(pol.max_segment_s)
+        if cap:
+            if pol.max_segment_s_cjk and self._source_lang().startswith(("zh", "yue", "ja", "ko")):
+                cap = float(pol.max_segment_s_cjk)
+            self.max_segment_s = min(self.max_segment_s, cap)
         # 断句阈值也一样由识别器提建议。服务端自己断句的引擎（Qwen LiveTranslate）
         # 要求本地别切太碎：本地先切一刀，服务端那一句还没 response.done，
         # 字幕就只能先占位、等迟到改写，观感上是一次明显的闪。
         pref_silence = int(getattr(self._asr, "preferred_min_silence_ms", 0) or 0)
         if pref_silence:
             self.cfg.vad.min_silence_ms = max(self.cfg.vad.min_silence_ms, pref_silence)
-        if hasattr(self._asr, "bind_final_sink"):
-            self._asr.bind_final_sink(self._on_asr_final)
-        self._vad = build_vad(self.cfg.vad, self.cfg.audio.block_ms)
+        self._bind_asr_final()
+        vad = self.cfg.vad
+        if self.cfg.asr.provider == "rumble2_flash" and self._source_lang() == "en":
+            silence_ms = self.cfg.local_inference.rumble_english_silence_ms
+            if silence_ms > 0:
+                vad = replace(vad, min_silence_ms=silence_ms)
+        self._vad = build_vad(vad, self.cfg.audio.block_ms)
         # 识别模式（只要原文）下翻译层整个空转：不建连接、不发草稿。
         # 放在这里而不是每次发事件时判断——省掉一次 TLS 建连和一堆空跑线程。
         self._translate = self.cfg.mode != "asr"
@@ -213,6 +439,56 @@ class Engine:
             self._provisional_on = False
         else:
             self._build_mt()
+        self._build_glossary()
+        self._build_context()
+
+    def _bind_asr_final(self, run: int | None = None) -> None:
+        asr = self._asr
+        if not hasattr(asr, "bind_final_sink"):
+            return
+        #: 连接号在**绑定这一刻**定格：回调带的是它所属的连接，不是回调到达时
+        #: 引擎当前装着谁。降级后旧连接的迟到回调仍按旧连接的账处理，不能
+        #: 把旧正文写进新连接的前缀表（A 的反例）。
+        link = self._link_no
+        if hasattr(asr, "bind_pending_sink"):
+            def pending_draft(seg_id: int, text: str):
+                if self._asr is not asr or not self._accept_finals or run not in (None, self._run_no):
+                    return
+                with self._fin_lock:
+                    entry = self._awaiting.get(seg_id)
+                if entry:
+                    self._publish_final(entry[0], text, entry[1], self._clock(),
+                                        placeholder=True, source_asr=asr, link=link)
+            asr.bind_pending_sink(pending_draft)
+        if isinstance(asr, AliyunNlsAsr):
+
+            def aliyun_final(seg_id: int, src: str, dst: str, audio: FinalAudio | None = None):
+                if run is None:
+                    self._on_asr_final(
+                        seg_id, src, dst, audio=audio, source_asr=asr, link=link
+                    )
+                else:
+                    self._on_asr_final_guarded(
+                        run, seg_id, src, dst, audio=audio, source_asr=asr, link=link,
+                    )
+
+            asr.bind_final_sink(aliyun_final, with_audio=self._dedupe_strip)
+        elif run is None:
+
+            def plain_final(seg_id: int, src: str, dst: str):
+                # **原识别器要一起带下去**：降级后这条迟到回调仍属于旧连接，
+                # 自带的终译要按它的能力交付，不能按当前本机引擎再译一遍。
+                self._on_asr_final(seg_id, src, dst, source_asr=asr, link=link)
+
+            asr.bind_final_sink(plain_final)
+        else:
+
+            def guarded_final(seg_id: int, src: str, dst: str):
+                self._on_asr_final_guarded(
+                    run, seg_id, src, dst, source_asr=asr, link=link
+                )
+
+            asr.bind_final_sink(guarded_final)
 
     def _source_lang(self) -> str:
         """真实源语言。
@@ -245,6 +521,7 @@ class Engine:
             pol.max_s,
             cased=pol.cased,
             cjk=lang.startswith(("zh", "yue", "ja", "ko")),
+            link=self._link_no,
         )
 
     def _resolve_silence(self) -> None:
@@ -295,83 +572,538 @@ class Engine:
         except Exception:
             pass
 
-    def start(self, capture: bool = True) -> None:
-        if self.running:
+    def _build_glossary(self) -> None:
+        """显式打开时才加载术语表；失败只关闭术语注入，不影响翻译。
+
+        关闭（默认）时 `_glossary is None`，`_mt_loop` 走旧签名，
+        请求体与 P4-03 之前逐字节一致。
+        """
+        self._glossary = None
+        if not self.cfg.mt.glossary_enabled:
             return
-        if self._asr is None:
+        if not self._translate or getattr(self._mt, "name", "") == "passthrough":
+            self._emit(
+                Event(
+                    "error",
+                    text="术语注入已开启，但当前不构建独立 MT（识别模式或引擎自带译文），已忽略",
+                    meta={"scope": "mt"},
+                )
+            )
+            return
+        path = (self.cfg.mt.glossary_path or "").strip()
+        if not path:
+            self._emit(
+                Event(
+                    "error",
+                    text="术语注入已开启但未配置 mt.glossary_path，已关闭",
+                    meta={"scope": "mt"},
+                )
+            )
+            return
+        try:
+            glossary = Glossary.load(path)
+            errors = glossary.validate()
+            if errors:
+                raise GlossaryError("；".join(errors[:5]))
+        except Exception as exc:
+            self._emit(
+                Event(
+                    "error",
+                    text=f"术语表加载失败：{exc}｜已关闭术语注入",
+                    meta={"scope": "mt"},
+                )
+            )
+            return
+        self._glossary = glossary
+
+    def _build_context(self) -> None:
+        """上下文快照开关（P4-04-C1）：默认关闭 = 旧 deque 行为原样保留。
+
+        打开后不再用 `self._context`，改成 `ContextWindow`：入队时取快照，
+        按 会话 + 语言方向 隔离，候选只认"译文已覆盖当前原文"的非草稿行。
+        `context_turns` 同时是上限；快照模式下允许 0（= 不带上下文）。
+        `context_budget_chars` 只裁上下文（原文+译文合计），待译正文永远整句送出。
+        """
+        mode = str(getattr(self.cfg.mt, "context_mode", "legacy") or "legacy").strip().lower()
+        if mode != "snapshot":
+            self._ctxw = None
+            return
+        if not self._translate or getattr(self._mt, "name", "") == "passthrough":
+            self._ctxw = None
+            return
+        try:
+            limit = int(self.cfg.mt.context_turns)
+        except (TypeError, ValueError):
+            limit = 2
+        try:
+            budget = int(self.cfg.mt.context_budget_chars)
+        except (TypeError, ValueError):
+            budget = 0
+        # budget 只约束上下文；待译正文永远整句送出，不参与预算
+        self._ctxw = ContextWindow(limit=max(0, limit), budget=max(0, budget))
+
+    def _new_session(self) -> None:
+        """开新一场：会话号 +1，**两种模式都清旧上下文**。
+
+        旧 deque 原来跨场保留（同一进程里停止再启动、甚至换供应商），
+        新会话的第一个请求就会带上上一场的原文和译文。换语向同理：
+        `LANG_NAMES` 变了、历史还是旧语言的句子，模型只能照着上一场翻。
+
+        快照模式额外按**真实边界**重建水位：取此刻书稿里的最大行号
+        （上一场遗留的行都算旧货），不能等第一次翻译时再用当前行反推。
+        """
+        self._session_no += 1
+        # legacy deque 直接清空：会话/语向/供应商切换都走 start() → 这里。
+        self._context.clear()
+        if self._ctxw is not None:
+            self._ctxw.begin(self._ctx_scope(), self._book.context_entries())
+
+    def _ctx_scope(self) -> ContextScope:
+        return ContextScope(
+            session=self._session_no,
+            src_lang=(self._source_lang() or "auto").lower(),
+            dst_lang=(self.cfg.mt.target_lang or "auto").strip().lower(),
+        )
+
+    def _context_snapshot(self, row_id: int) -> ContextSnapshot | None:
+        """入队那一刻的上下文快照；None = 没开快照模式，沿用出队时的旧 deque。
+
+        快照连同 `scope` 一起进队列：出队时如果会话或语言方向已经变了，
+        消费端会显式不用这份上下文（见 `_mt_loop`），而不是退回旧 deque。
+        """
+        if self._ctxw is None:
+            return None
+        if not getattr(self._mt, "supports_context", False):
+            return None
+        scope = self._ctx_scope()
+        # 快照自带本次的裁剪计数：不能回头读窗口的"最近一次"，否则并发入队
+        # 会互相覆盖，切语种还会继承上一个作用域的数。
+        return self._ctxw.snapshot(
+            scope, self._book.context_entries(), exclude=row_id
+        )
+
+    def start(self, capture: bool = True) -> None:
+        with self._state_lock:
+            if self.running:
+                return
+            if not self._stop_complete:
+                raise RuntimeError("上一场仍在排空，请等待停止完成")
+            need_prepare = self._asr is None
+        # 装配（可能连网）放在锁外：不能拿状态锁等网络。
+        if need_prepare:
             self.prepare()
-        self._stop.clear()
-        self.running = True
-        # 重开时清掉上一轮的残留状态，否则会接着上一句继续断句
-        self._seg = None
-        # 行装配也要重置：上一场最后一句没标点时行还开着，
-        # 不重置会把这一场的第一句接到上一场那行后面。
-        self._rows = self._new_rows()
-        self._delivered = ""
-        self._delivered_phrases = []
-        self._pol = caps.subtitle_policy(self.cfg.asr.provider)
-        self._drain_deadline = 0.0
-        self.dropped_frames = 0
-        self.lag_ms_max = 0.0
-        self._t_started = time.perf_counter()
-        self._last_loud_t = 0.0
-        self._silent_notified = False
-        self._preroll.clear()
-        if self._vad is not None:
-            self._vad.reset()
-        self._loop_t = threading.Thread(target=self._loop, name="engine", daemon=True)
-        self._loop_t.start()
-        self._mt_t = threading.Thread(target=self._mt_loop, name="mt", daemon=True)
-        self._mt_t.start()
-        if capture:
-            self._cap = AudioCapture(self.cfg.audio, self._on_block, self._on_error)
-            self._cap.start()
-            self.device_name = self._cap.device_name
+        with self._state_lock:
+            # 装配期间可能有人调过 invalidate/stop：再判一次，绝不并行开第二套线程。
+            if self.running:
+                return
+            if not self._stop_complete:
+                raise RuntimeError("上一场仍在排空，请等待停止完成")
+            # ---- 认领本场：字段切换与线程创建都在锁内，stop() 只能看到完整的一場 ----
+            self._stop.clear()
+            self.running = True
+            # 场次自增与帧闸门重置必须在 `_frame_lock` 里：采集回调也是在这把锁内
+            # 「验 run + 入队」，否则旧回调验完 run 再入队时，帧会落进新场。
+            with self._frame_lock:
+                self._run_no += 1
+                run = self._run_no
+                # 新一场 = 新连接：前缀账不能沿用上一场（同一 provider 也不行，
+                # 上一场的已交付文本和这一场的音频没有对应关系）。
+                self._link_no += 1
+                self._accept_frames = True
+                # 不清 `_q`：回放允许先 `push()` 再 `start()`（基准/回归都这么用）。
+                # 旧场的残留帧已由 loop 在 flush 前排完，闸门关闭后也不会再进来。
+            # 绑定本场专属的 final 回调：旧场 ASR 在 close 后迟到时，
+            # 回调里的 run 号对不上，直接隔离，不能写进新一场。
+            self._bind_asr_final(run)
+            # 新一场：生产者/翻译线程的停机状态全部重置
+            self._stop_finalized = False
+            self._stop_complete = True
+            self._asr_closed = False
+            self._invalidate_pending = False
+            self._prod_done.clear()
+            self._mt_exit_ok.clear()
+            self._mt_busy = False
+            self._mt_stop_signaled = False
+            with self._live_caption_cv:
+                self._live_caption_job = None
+                self._live_caption_latest = (0, 0)
+                self._live_caption_done = not (self._translate and caps.uses_live_caption_units(self.cfg))
+            # 新一场：入站缓冲与 feeder 停机状态一并重置。旧场残留的 held/inbox
+            # 不能流进新场（旧场 stop 已把它们转交完，这里只是兜底清空）。
+            self._feeder_stop.clear()
+            self._feeder_done.clear()
+            self._feeder_held = None
+            self._mt_inbox.clear()
+            self._accept_finals = True
+            self._closed_asr.clear()
+            self._closed_asr_refs.clear()
+            self._asr_inflight = 0
+            self._mt_stale_dropped = 0
+            self._stale_frames = 0
+            self._mt_superseded.clear()
+            # 新一场：上下文快照模式整窗作废（旧 deque 模式保持原样，不清空）
+            self._new_session()
+            # 重开时清掉上一轮的残留状态，否则会接着上一句继续断句
+            self._src_vid.clear()
+            self._src_last.clear()
+            # 等待表与"显示安定"标记都属于上一场；不清会把旧段带进新场
+            self._awaiting.clear()
+            self._settled_awaiting.clear()
+            self._seg = None
+            # 行装配也要重置：上一场最后一句没标点时行还开着，
+            # 不重置会把这一场的第一句接到上一场那行后面。
+            self._rows = self._new_rows()
+            self._caption_tail = self._caption_head = None
+            self._delivered = ""
+            self._delivered_seg = 0
+            self._seg_prefix.clear()
+            self._retired_rows.clear()
+            self._delivered_phrases = []
+            self._pol = caps.subtitle_policy(self.cfg.asr.provider)
+            self._drain_deadline = 0.0
+            self.dropped_frames = 0
+            self.lag_ms_max = 0.0
+            self._last_lag_ms = 0.0
+            self._t_started = time.perf_counter()
+            self._last_loud_t = 0.0
+            self._silent_notified = False
+            self._preroll.clear()
+            if self._vad is not None:
+                self._vad.reset()
+            self._loop_t = threading.Thread(
+                target=self._loop_thread, name="engine", daemon=True
+            )
+            # 两级队列：inbox -> feeder -> _mtq。feeder 先起，MT 后起，避免
+            # 首条定稿已在 inbox 里却迟迟没人转交。
+            self._feeder_t = threading.Thread(
+                target=self._mt_feeder_loop, name="mt-feeder", daemon=True
+            )
+            self._mt_t = threading.Thread(target=self._mt_loop, name="mt", daemon=True)
+            # 采集回调按场绑定：旧设备在 stopped 之后补交的帧/错误不能进新场。
+            self._cap = None
+            cap = None
+            if capture:
+                cap = AudioCapture(
+                    self.cfg.audio,
+                    lambda frame, _run=run: self._on_block_for(_run, frame),
+                    lambda err, _run=run: self._on_error_for(_run, err),
+                )
+                self._cap = cap
+            # 线程/设备在锁内启动，stop() 拿到的线程快照一定是活的
+            self._loop_t.start()
+            self._feeder_t.start()
+            self._mt_t.start()
+            if cap is not None:
+                cap.start()
+                self.device_name = cap.device_name
         self._emit(Event("status", text="started", meta={"device": self.device_name}))
 
-    def stop(self) -> None:
-        if not self.running:
-            return
-        self.running = False
+    def stop(self, run: int | None = None) -> None:
+        """停止当前场次。`run` 非空时只停**这一场**。
+
+        后台 stop 线程可能在重开之后才真正执行（等待线程先超时返回、用户又开了
+        新一场）。不带场次校验的话，这个迟到的请求会把第 2 场停掉。
+        """
+        # 认领停止：与 start() 共用一把短锁，只会有一个线程改 running/run_no/_stop_complete。
+        # 抢不到锁的 start() 会看到 running=True 直接返回，不会在收尾中途再开一场。
+        with self._state_lock:
+            if not self.running:
+                return
+            if run is not None and run != self._run_no:
+                return
+            self.running = False
+            self._stop_finalized = False
+            self._stop_complete = False
+            # 固定本场对象：后面关 ASR、通知 MT、发 stopped 全用这份快照，
+            # 不再读“届时的当前值”——那可能已经是下一场了。
+            ctx = _StopCtx(
+                run=self._run_no,
+                asr=self._asr,
+                mt=self._mt,
+                cap=self._cap,
+                loop_t=self._loop_t,
+                mt_t=self._mt_t,
+                feeder_t=self._feeder_t,
+            )
+            # cap.join 最多 2s，这期间 loop 不能因为 `_stop` 就退——尾帧还在路上。
+            # **先给截止时间再置 `_stop`**：反过来的话，音频线程可能正好在
+            # “已停 + deadline 仍为 0”的空队列分支里直接 break，尾句不落稿也不 flush。
+            self._drain_deadline = time.perf_counter() + 3.0
+            self._stop.set()
+        # 锁外做所有可能阻塞的事：停设备、join、close、通知。
         # 顺序很重要：先停生产者，再让消费者把队列里剩下的音频处理完。
         # 原来的顺序是 `_stop.set()` → 立刻退循环，采集线程最后补的那 0.5 秒静音
         # 和用户正在说的最后一句一起被丢掉：点了停止，最后一句永远等不到 final，
         # 屏幕上只有半条 partial，也没有译文。
-        if self._cap:
-            self._cap.stop()
-            self._cap.join(timeout=2.0)
-            stuck = self._cap.is_alive()
+        if ctx.cap:
+            ctx.cap.stop()
+            ctx.cap.join(timeout=2.0)
+            stuck = ctx.cap.is_alive()
         else:
             stuck = False
         # 生产者已停：队列一空就收尾。只有设备卡死（join 超时）才给一点余量，
         # 否则每次停止都要白等一轮 deadline——那是把"稳"做成了"慢"。
         self._drain_deadline = time.perf_counter() + (1.0 if stuck else 0.0)
-        if self._loop_t:
-            self._loop_t.join(timeout=3.0)
-        self._stop.set()
-        try:
-            self._mtq.put((0, "", False, time.perf_counter(), 0, 0), timeout=0.5)  # 唤醒翻译线程
-        except queue.Full:
-            pass
-        if self._mt_t:
-            self._mt_t.join(timeout=2.0)
-        if hasattr(self._asr, "close"):
+        # 先让音频线程收尾，再让 MT 退。`_stop` 只是“准备停”，MT 还要等
+        # `_prod_done`/`_mt_exit_ok`：ASR 回调可能在音频线程退出、close 刷尾时再交付定稿。
+        if ctx.mt_t:
+            self._await_producer_then_drain(ctx, self._producer_timeout_s)
+        else:
+            self._finish_stop(ctx)
+
+    # ------------------------------------------------------------------ 停机排空
+    def _mt_pending(self) -> dict:
+        """两级等待 + 在译的原子快照。只用于停机状态与探针。
+
+        `queued` 是**两级等待合计**：`inbox(含 held) + _mtq`；`queued_finals`
+        是其中定稿的部分（草稿不进 inbox，只可能在 `_mtq`）。读取在同一把
+        `_mt_gate_lock` 下完成，转交/取件也在锁内提交，三者互斥。
+        """
+        with self._mt_gate_lock:
+            inbox = len(self._mt_inbox) + (1 if self._feeder_held is not None else 0)
+            with self._mtq.mutex:
+                items = [it for it in self._mtq.queue if len(it) > 1 and it[1]]
+            finals = sum(1 for it in items if not it[2])
+            busy = self._mt_busy
+        return {
+            "queued": inbox + len(items),
+            "queued_finals": inbox + finals,
+            "inbox": inbox,
+            "inflight": 1 if busy else 0,
+            "producer_alive": 1 if (self._loop_t and self._loop_t.is_alive()) else 0,
+        }
+
+    def _await_producer_then_drain(self, ctx: _StopCtx, timeout: float) -> None:
+        """先等音频/ASR 生产者结束，再关识别器、通知 MT 退、等队列排空。
+
+        原来只等 MT 2 秒：音频线程还在跑、或 ASR 回调还会交付定稿时，
+        MT 先退出，迟到的定稿就永远没有消费者。生产者的等待超时也只发
+        `draining`，不报 `stopped`；由 watcher 等它真正结束后再收尾。
+        """
+        t = ctx.loop_t
+        deadline = time.perf_counter() + max(0.0, timeout)
+        next_report = 0.0
+        while t is not None and t.is_alive():
+            now = time.perf_counter()
+            if now >= deadline:
+                self._emit(
+                    Event(
+                        "status",
+                        text="draining",
+                        meta={**self._mt_pending(), "timeout": True, "run": ctx.run},
+                    )
+                )
+                threading.Thread(
+                    target=self._finish_after_producer,
+                    args=(ctx, t),
+                    name="producer-drain",
+                    daemon=True,
+                ).start()
+                return
+            if now >= next_report:
+                self._emit(
+                    Event(
+                        "status",
+                        text="draining",
+                        meta={**self._mt_pending(), "timeout": False, "run": ctx.run},
+                    )
+                )
+                next_report = now + 0.25
+            t.join(timeout=0.05)
+        self._prod_done.set()
+        self._close_asr(ctx)
+        self._signal_mt_stop(ctx)
+        self._await_mt_drain(ctx, self._mt_drain_timeout_s)
+
+    def _finish_after_producer(self, ctx: _StopCtx, t: threading.Thread) -> None:
+        t.join()
+        self._prod_done.set()
+        self._close_asr(ctx)
+        self._signal_mt_stop(ctx)
+        self._await_mt_drain(ctx, self._mt_drain_timeout_s)
+
+    def _close_asr_instance(self, asr) -> None:
+        """关闭一个识别器实例；**同一实例只关一次**。
+
+        降级会关掉被替换的旧实例，停止收尾又会关 `_StopCtx` 里那个——
+        没有这层记账，旧实例被关两次、降级装上的新实例反而一次没关。
+        """
+        if asr is None:
+            return
+        with self._close_lock:
+            key = id(asr)
+            if key in self._closed_asr:
+                return
+            self._closed_asr.add(key)
+            # 留引用：否则实例被回收后 id 可能复用，导致新实例被误判为“已关”
+            self._closed_asr_refs.append(asr)
+            if len(self._closed_asr_refs) > 16:
+                self._closed_asr_refs.pop(0)
+        if hasattr(asr, "close"):
             try:
-                self._asr.close()
+                asr.close()
             except Exception:
                 pass
+
+        self._collect_recheck_usage(asr)
+
+    def _collect_recheck_usage(self, asr) -> None:
+        collect = getattr(asr, "take_extra_audio_seconds", None)
+        if collect:
+            self._usage.add(asr.name, collect())
+
+    def _close_asr(self, ctx: _StopCtx) -> None:
+        """关本场识别器（可能阻塞）。只关一次；用认领时的引用，不读当前 `_asr`。"""
+        with self._close_lock:
+            if self._asr_closed:
+                return
+            self._asr_closed = True
+        self._close_asr_instance(ctx.asr)
+
+    def _drop_pending_frames(self) -> None:
+        """丢掉本场队列里没被消费的帧：它们属于旧场，不能流进下一场。"""
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                return
+            self._stale_frames += 1
+
+    def _signal_mt_stop(self, ctx: _StopCtx) -> None:
+        """生产者已结束、识别器已关，才关接收闸并放 feeder/MT 走完。
+
+        `_feeder_stop` 必须等到这里（`close()` 返回之后）才置：停止刚发起、
+        close 还没交尾包时，「inbox 空 + 无 held + 在途 0」可能同时成立，
+        提前置会让 feeder 退掉，下一刻到达的尾包就没人转交（B1a）。
+        """
+        if self._mt_stop_signaled:
+            return
+        self._mt_stop_signaled = True
+        # 先关两道闸：close 已返回，之后到达的 ASR 回调/采集帧一律隔离；
+        # 再通知 feeder 转入退出流程、放 MT 退出。
+        with self._mt_gate_lock:
+            self._accept_finals = False
+            self._feeder_stop.set()
+            self._mt_inbox_cv.notify_all()
+        with self._frame_lock:
+            self._accept_frames = False
+        # 到这一步 loop 已 flush 并退出，队列理论上是空的；仍清一次作兜底。
+        self._drop_pending_frames()
+        self._mt_exit_ok.set()
+        # 哨兵只作尽力唤醒：`_mtq` 满时丢掉也不能影响排空，MT 每 10ms 轮询。
+        try:
+            self._mtq.put_nowait((0, "", False, time.perf_counter(), 0, 0))
+        except queue.Full:
+            pass
+
+    def _await_mt_drain(self, ctx: _StopCtx, timeout: float = 2.0) -> None:
+        """等翻译线程把队列排空；超时就报「仍在排空」，不报 stopped。
+
+        `stopped` 必须等线程真正退出才发：原来 2 秒 join 一到就报停止，
+        但队列里可能还有定稿，界面会允许重开，宿主退出时这些定稿就没了。
+        """
+        t = ctx.mt_t
+        deadline = time.perf_counter() + max(0.0, timeout)
+        next_report = 0.0
+        while t is not None and t.is_alive():
+            now = time.perf_counter()
+            if now >= deadline:
+                self._emit(
+                    Event(
+                        "status",
+                        text="draining",
+                        meta={**self._mt_pending(), "timeout": True, "run": ctx.run},
+                    )
+                )
+                threading.Thread(
+                    target=self._drain_watch,
+                    args=(ctx, t),
+                    name="mt-drain",
+                    daemon=True,
+                ).start()
+                return
+            if now >= next_report:
+                self._emit(
+                    Event(
+                        "status",
+                        text="draining",
+                        meta={**self._mt_pending(), "timeout": False, "run": ctx.run},
+                    )
+                )
+                next_report = now + 0.25
+            t.join(timeout=0.05)
+        self._finish_stop(ctx)
+
+    def _drain_watch(self, ctx: _StopCtx, t: threading.Thread) -> None:
+        t.join()
+        self._finish_stop(ctx)
+
+    def _finish_stop(self, ctx: _StopCtx) -> None:
+        """排空完成后的收尾：关识别器、落用量、发 stopped。只做一次。"""
+        with self._stop_lock:
+            if self._stop_finalized:
+                return
+            self._stop_finalized = True
+        # 兜底：没有 MT 线程的路径不会经过 `_signal_mt_stop`，这里再关一次帧闸门。
+        with self._frame_lock:
+            self._accept_frames = False
+        self._drop_pending_frames()
+        # close() 可能阻塞；这期间 `draining` 必须保持 True，不能 allow start()。
+        self._close_asr(ctx)
         # 关掉的识别器不能再复用（`_closed=True` 之后不会再重连）。
-        # 置空让 `prepared` 变 False，下次 start 必定重新装配——
-        # 不能指望所有调用方都记得先 invalidate()。
-        self._asr = None
+        # 只摘**本场**的引用：万一期间已经被换成新实例，那是新场的，不能动。
+        if self._asr is ctx.asr:
+            self._asr = None
+        self._mt_busy = False
+        # feeder 正常情况下已由 MT 退出条件（`_feeder_done`）保证退出；
+        # 这里兜底 join，避免没有 MT 线程的路径留下孤儿转交线程。
+        feeder = ctx.feeder_t
+        if feeder is not None and feeder.is_alive():
+            feeder.join(timeout=0.5)
+        if self._invalidate_pending:
+            # 排空期间调用过 invalidate：现在线程已退，才能安全丢掉旧 MT。
+            if self._mt is ctx.mt:
+                self._mt = None
+            self._invalidate_pending = False
+        if self._dedupe_strip:
+            # close() 期间交付的独立尾句来不及等下一次静默扫描。
+            with self._fin_lock:
+                tail_ids = [
+                    sid for seg, _, _ in self._awaiting.values() for sid in seg.aliyun_tail_ids
+                ]
+            for sid in tail_ids:
+                self._seal(sid)
         try:
             self._usage.save(force=True)
         except Exception:
             pass
-        self._emit(Event("status", text="stopped", meta={"summary": self._lat.summary()}))
+        # 摘要生成期间 `_stop_complete` 仍为 False：start() 不能抢跑。
+        # 摘要算完才交接启动许可；stopped 带**本场**run，界面能忽略旧场迟到通知。
+        summary = self._lat.summary()
+        with self._state_lock:
+            self._stop_complete = True
+            self._stop_done[ctx.run] = time.monotonic()
+            # 只留最近几场：长进程跑很多轮时别无限长
+            if len(self._stop_done) > 8:
+                for old_run in sorted(self._stop_done)[:-8]:
+                    self._stop_done.pop(old_run, None)
+        self._emit(
+            Event(
+                "status",
+                text="stopped",
+                meta={"summary": summary, "drained": True, "run": ctx.run},
+            )
+        )
 
     def invalidate(self) -> None:
         """配置变更后调用：丢掉已构建的供应商实例，下次 start 重新装配。"""
+        if self.draining:
+            # 旧识别器还在 close/排空，提前摘引用会让 _close_asr 找不到它；
+            # 旧 MT 也还在消费队列。等 _finish_stop 收尾后再清。
+            self._invalidate_pending = True
+            return
+        if not self.running:
+            self._close_asr_instance(self._asr)
         self._asr = None
         self._mt = None
 
@@ -387,6 +1119,64 @@ class Engine:
     def prepared(self) -> bool:
         return self._asr is not None
 
+    @property
+    def run_no(self) -> int:
+        """当前场次号；stopped 事件里的旧场通知可据此忽略。"""
+        return self._run_no
+
+    @property
+    def pending(self) -> dict:
+        """停机还没结案的量。宿主超时时用它报 `queued_finals`。"""
+        return self._mt_pending()
+
+    def wait_drained(
+        self,
+        deadline: float | None = None,
+        run: int | None = None,
+        poll: float = 0.02,
+    ) -> bool:
+        """等**本场**排空完成。`deadline` 是 `time.monotonic()` 绝对时刻。
+
+        与 `draining` 的区别：这里还要判“是不是同一场”。两个边界：
+
+        1. `stop()` 刚发起、还没认领时，`running` 仍是 True、`_stop_complete`
+           仍是 True（运行中的初值）。只看后者会立刻误判“已排空”，所以必须
+           同时要求 `not running`；两个字段都在 `_state_lock` 里读，看不到
+           认领的中间态。
+        2. 等待期间如果已经开了新一场（`run_no` 变了），说明本场早就结束，
+           直接返回 True，不要卡在新场里。
+
+        `deadline` 由宿主在**发起停止时**一次算好，覆盖生产者等待、`close()`、
+        MT 排空和收尾；不要在这里再叠一个“每段各 N 秒”。
+        """
+        target = self._run_no if run is None else run
+        while True:
+            with self._state_lock:
+                done_at = self._stop_done.get(target)
+                if self._run_no != target:
+                    # 本场已经结束并开了新场：有完成时间就按它判，没记录算结束
+                    return True if done_at is None else (
+                        deadline is None or done_at <= deadline
+                    )
+                if not self.running and self._stop_complete:
+                    if deadline is None or done_at is None:
+                        return True
+                    # **用实际完成时刻**判，不是“现在看到它完成了”——
+                    # 轮询被调度拖到 deadline 之后才回来时，不能把超时报成成功。
+                    return done_at <= deadline
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(max(0.001, poll))
+
+    @property
+    def draining(self) -> bool:
+        """已 stop 但排空/收尾还没完成。此时不能重开，也不能报 stopped。
+
+        `close()` 可能阻塞；`_stop_complete` 在 close/落盘/发事件全部结束后才置真。
+        只看线程是否 alive 不够：线程早退了，收尾还卡在 close 里。
+        """
+        return bool(not self.running and not self._stop_complete)
+
     # ------------------------------------------------------------------ 外部输入
     def push(self, samples: np.ndarray) -> None:
         """供文件回放/测试直接灌音频，绕过采集线程。
@@ -394,6 +1184,9 @@ class Engine:
         必须按 block_frames 切块：VAD 是按"每次 process = 一帧 block_ms"计时的，
         长度不齐的数组会让断句时序整体错位（最初这里就吃过这个亏）。
         """
+        if not self._accept_frames and not self.running:
+            self._stale_frames += 1
+            return
         x = np.asarray(samples, dtype=np.float32).reshape(-1)
         n = self.cfg.audio.block_frames
         # 回放不是实时：12 秒的文件几毫秒就灌完了。时间戳必须按块推进，
@@ -411,7 +1204,21 @@ class Engine:
                 return
 
     # ------------------------------------------------------------------ 采集回调
-    def _on_block(self, frame: Frame) -> None:
+    def _on_block_for(self, run: int, frame: Frame) -> None:
+        """按场绑定的采集回调：旧设备在 stopped 之后补交的帧不能进新场。
+
+        **验场、入队必须在同一把 `_frame_lock` 里**：分开做的话，旧设备回调
+        验完 run 后被暂停，新一场把 run 加上去，它恢复时这一帧就落进了新场
+        的队列。只判 run 也不够：停止宽限期内 `_accept_frames` 还开着（尾帧
+        要收），收尾关闸后才拒收。
+        """
+        with self._frame_lock:
+            if run != self._run_no or not self._accept_frames:
+                self._stale_frames += 1
+                return
+            self._put_frame(frame)
+
+    def _put_frame(self, frame: Frame) -> None:
         try:
             self._q.put_nowait(frame)
         except queue.Full:
@@ -419,11 +1226,40 @@ class Engine:
             # 事后谁也说不清"少的那几句"是识别不准还是根本没送进去。
             self.dropped_frames += 1
 
-    def _on_error(self, e: Exception) -> None:
+    def _on_block(self, frame: Frame) -> None:
+        """无场次的旧入口（回放/测试）。正常采集走 `_on_block_for`。"""
+        self._put_frame(frame)
+
+    def _on_error_for(self, run: int, e: Exception) -> None:
+        """设备错误同样按场绑定：旧场设备在 stopped 后报错，不能刷到新场界面。"""
+        with self._frame_lock:
+            if run != self._run_no or not self._accept_frames:
+                self._stale_frames += 1
+                return
+        # 锁内只判场次；写日志/通知订阅者在锁外——慢日志不能拖住帧入队和关闸。
+        # 事件自带 `run`，万一这期间换了场，界面也会按场过滤掉。
+        self._on_error(e, run)
+
+    def _on_error(self, e: Exception, run: int | None = None) -> None:
         self.error = f"{type(e).__name__}: {e}"
-        self._emit(Event("error", text=self.error, meta={"scope": "capture"}))
+        meta: dict = {"scope": "capture"}
+        if run is not None:
+            # 界面据此过滤旧场设备错误：场次对不上就整条忽略
+            meta["run"] = run
+        self._emit(Event("error", text=self.error, meta=meta))
 
     # ------------------------------------------------------------------ 主循环
+    def _loop_thread(self) -> None:
+        """音频生产者的线程壳：退出时置 `_prod_done`；MT 还要等 ASR close 完。
+
+        不能直接在 `_loop()` 的两个 break 前各写一次：异常退出也要置位，
+        否则 MT 会一直等一个已经不存在的生产者。
+        """
+        try:
+            self._loop()
+        finally:
+            self._prod_done.set()
+
     def _loop(self) -> None:
         last_status = 0.0
         last_sweep = 0.0
@@ -435,24 +1271,24 @@ class Engine:
             except queue.Empty:
                 now = time.perf_counter()
                 if self._drain_deadline and now >= self._drain_deadline:
-                    # 停止中：队列已空（或等超时），把最后一句收掉再退
+                    # 到点：先在同一把帧锁里关闸（此后不会再有新帧进来），
+                    # 再把**已经收下**的帧全部处理完，最后才 flush。顺序反了
+                    # 就会「宽限期内已入队的帧还躺在队列里，被收尾当残留清掉」。
+                    with self._frame_lock:
+                        self._accept_frames = False
+                    self._consume_received()
                     self._flush_on_stop(now)
                     break
-                if self._stop.is_set():
+                # 还在停机宽限期：`_stop` 已置位也不能立刻退——采集设备卡死时
+                # 最后几帧可能稍后才到，必须等到 `_drain_deadline` 再 flush。
+                if self._stop.is_set() and not self._drain_deadline:
                     break
                 self._maybe_end_on_gap()
                 # 句间静音期是结算指标的最佳时机：这时没有音频要处理
                 self._sweep_awaiting(now)
                 continue
             now = time.perf_counter()
-            lag_ms = max(0.0, (now - frame.t) * 1000)
-            self.lag_ms_max = max(self.lag_ms_max, lag_ms)
-            backlog_ms = self._q.qsize() * self.cfg.audio.block_ms
-            self._last_block_t = now
-            try:
-                self._process(frame, now, backlog_ms)
-            except Exception as e:  # 单帧异常不能拖垮整条链路
-                self._emit(Event("error", text=f"{type(e).__name__}: {e}", meta={"scope": "loop"}))
+            self._consume_frame(frame, now)
 
             if now - last_status > 1.0:
                 last_status = now
@@ -478,7 +1314,7 @@ class Engine:
                         "status",
                         text="running",
                         meta={
-                            "backlog_ms": round(backlog_ms),
+                            "backlog_ms": round(self._q.qsize() * self.cfg.audio.block_ms),
                             "decode_ms": round(getattr(self._asr, "last_decode_ms", 0.0), 1),
                             "device": self.device_name,
                             "block_ms": self.cfg.audio.block_ms,
@@ -487,11 +1323,36 @@ class Engine:
                                 self.dropped_frames * self.cfg.audio.block_ms
                                 + float(getattr(self._asr, "dropped_ms", 0.0))
                             ),
-                            "lag_ms": round(lag_ms),
+                            "lag_ms": round(self._last_lag_ms),
                             "lag_max_ms": round(self.lag_ms_max),
                         },
                     )
                 )
+
+    def _consume_frame(self, frame: Frame, now: float) -> None:
+        """单帧消费：算滞后、记 backlog、交给 VAD/识别。"""
+        lag_ms = max(0.0, (now - frame.t) * 1000)
+        self._last_lag_ms = lag_ms
+        self.lag_ms_max = max(self.lag_ms_max, lag_ms)
+        backlog_ms = self._q.qsize() * self.cfg.audio.block_ms
+        self._last_block_t = now
+        try:
+            self._process(frame, now, backlog_ms)
+        except Exception as e:  # 单帧异常不能拖垮整条链路
+            self._emit(Event("error", text=f"{type(e).__name__}: {e}", meta={"scope": "loop"}))
+
+    def _consume_received(self) -> None:
+        """把关闸前已收下的帧处理完（停止收尾用）。
+
+        必须在 `_accept_frames=False` 之后调用：闸门开着时一直有新帧进队，
+        这里永远排不完。
+        """
+        while True:
+            try:
+                frame = self._q.get_nowait()
+            except queue.Empty:
+                return
+            self._consume_frame(frame, time.perf_counter())
 
     def _process(self, frame: Frame, wall: float, backlog_ms: float) -> None:
         # 段内一切时间戳都用**采集时刻**：主循环偶尔被占住时，
@@ -517,6 +1378,25 @@ class Engine:
         self._feed(frame.pcm, backlog_ms, now)
         if self._seg is None:
             return
+        if getattr(self._asr, "uses_server_turns", False):
+            if self._punct_end():
+                self._roll(now, cut=True)
+            elif self._vad.in_speech:
+                self._seg.quiet_since = None
+            elif self._seg.quiet_since is None:
+                self._seg.quiet_since = res.end_t if res.ended else now
+            elif now - self._seg.quiet_since >= 2.0:
+                # 服务没交付时仍可收尾，显示草稿，迟到定稿回原段补齐。
+                self._finalize(self._seg.quiet_since, keep_vad=False, cut=True)
+            return
+        if self._pol.pause_window_s:
+            ms = self.cfg.audio.block_ms
+            seg = self._seg
+            seg.peak_db = max(res.db, seg.peak_db - 0.004 * ms)
+            if not seg.soft_pause_ms:
+                seg.pause_peak_db = seg.peak_db
+            drop = 9 if seg.soft_pause_ms else 13
+            seg.soft_pause_ms = seg.soft_pause_ms + ms if seg.pause_peak_db - res.db >= drop else 0
         if res.ended:
             self._finalize(res.end_t, keep_vad=False)
         elif self._punct_end():
@@ -530,12 +1410,26 @@ class Engine:
             # 词/短语边界。最多多等 1.5 秒，等不到就照切。
             # 英文不等（`cut_grace_ms` 已经把最后一个词追回来了，
             # 而且词间有空格，劈开也能读）。
-            if (
-                self._rows.cjk
-                and self._pol.cut_at_pause
-                and not res.soft_break
-                and (now - self._seg.t_onset) < self.max_segment_s + 1.5
-            ):
+            age = now - self._seg.t_onset
+            if self._pol.pause_window_s:
+                # 连续讲话先等真实短停顿，未完的连接词再等下一次机会。
+                tail = self._seg.text.rstrip(".。！？!?，, ")
+                within_window = age < self.max_segment_s + self._pol.pause_window_s
+                required_ms = 420 if self._rows.cjk or age >= 12.0 else 600
+                if not within_window:
+                    required_ms = 200
+                paused = self._seg.soft_pause_ms >= required_ms
+                # 慢模型可能尚未给草稿。较长停顿足以结束上传，让服务返回整句。
+                complete = bool(tail) and not open_tail(tail + ".")
+                if paused and (complete or self._seg.soft_pause_ms >= 720):
+                    self._finalize(now, keep_vad=False, cut=True)
+                    self._preroll.clear()
+                # 快语速到达目标时长时，留一段找停顿的余量，避免在发音中关流。
+                elif age >= self.max_segment_s + self._pol.pause_window_s + 4.0 and self._ready_to_cut(now):
+                    self._roll(now, cut=self._pol.cut_is_boundary)
+            elif (self._pol.cut_at_pause and not res.soft_break
+                  and age < self.max_segment_s + 1.5
+                  and (self._rows.cjk or self._pol.cut_at_pause_latin)):
                 pass
             elif self._ready_to_cut(now):
                 # 到点了也先别急着切：见 `_ready_to_cut`——最后一个词可能还在云端路上。
@@ -572,17 +1466,20 @@ class Engine:
         原版同时带 7 个识别供应商，任何一家挂了都不至于整块功能瘫痪。
         这里做最小可用版：实时识别无权限 → 本机模型 → 哑识别。
 
-        只降级到「听得懂当前语言」的引擎：本机模型只有中英，日/韩落到它身上
-        只会吐一堆乱码，那比不出字更难判断。
+        **预热在锁外，安装必须在 `_state_lock` 里复核场次与运行状态**：
+        预热可能阻塞好几秒，期间 `stop()` 完全可能已经认领并把旧实例关了。
+        不复核就会出现「旧 ASR 被关两次、新实例一次没关、还被下一场复用」。
         """
         self._asr_fallback_used = True
         self._asr_fatal = False
         current = self.cfg.asr.provider
+        run = self._run_no
         lang = self._source_lang() or "zh"
-        order = [p for p in ("sherpa_online", "null") if caps.supports(p, lang)]
+        order = [p for p in ("rumble2_flash", "null") if caps.supports(p, lang)]
         for provider in order:
             if provider == current:
                 continue
+            new_asr = None
             try:
                 cfg2 = AppConfig.from_dict(self.cfg.to_dict())
                 cfg2.asr.provider = provider
@@ -590,14 +1487,39 @@ class Engine:
                 if hasattr(new_asr, "warmup"):
                     new_asr.warmup()
             except Exception as e:
-                self._emit(Event("error", text=f"降级到 {provider} 失败：{e}", meta={"scope": "asr"}))
+                # 建了一半的实例也要关掉，不能留在那里占连接
+                self._close_asr_instance(new_asr)
+                self._emit(
+                    Event("error", text=f"降级到 {provider} 失败：{e}", meta={"scope": "asr"})
+                )
                 continue
-            if hasattr(self._asr, "close"):
-                try:
-                    self._asr.close()
-                except Exception:
-                    pass
-            self._asr = new_asr
+            with self._state_lock:
+                if not self.running or run != self._run_no:
+                    stale = True
+                else:
+                    stale = False
+                    old = self._asr
+                    self._asr = new_asr
+                    # **换识别器 = 换连接**：前缀账从这里另起一本。新连接的首段
+                    # 不能继承旧连接已交付的文本（新音频里合法复说的同一句会被
+                    # 剥掉），旧连接的迟到回调也只能写回旧连接那一本。
+                    self._link_no += 1
+                    # 拼行也要建边界：新连接首段说同一句也是独立发言，不能并回
+                    # 旧连接的行（否则沿用旧 rev/终译，界面合成一次）。
+                    self._rows.set_link(self._link_no)
+                    # 旧连接的"上一段已交付文本"不能从新音频里剥字。
+                    self._pending_strip = ""
+                    self._strip_from.clear()
+                    self._bind_asr_final(run)
+                    if isinstance(old, AliyunNlsAsr):
+                        self._delivered = ""
+                        self._delivered_phrases.clear()
+            if stale:
+                # 停止已认领：候选不能装进这一场，就地关掉（只关一次）
+                self._close_asr_instance(new_asr)
+                return
+            # 旧实例可能已经被停止流程关过；同一实例只关一次
+            self._close_asr_instance(old)
             self._seg = None
             self._preroll.clear()
             if self._vad is not None:
@@ -654,7 +1576,7 @@ class Engine:
             return True
         # 片段式 final 的引擎（Google）：它给的句号是"这一小片稳定了"，
         # 不是"这句话说完了"。照它落句，32 秒能切出 63 段。
-        if not self._pol.punct_end:
+        if not self._pol.punct_end or getattr(self._asr, "rolling_audio_preview", False):
             return False
         # 整句下发的引擎（Qwen）还在逐字往外放：先别落句。
         # 落句会立刻把**全文**发出去，屏幕上的字一下子跳到底——缓释就白做了。
@@ -712,6 +1634,8 @@ class Engine:
 
         只送 0.5 秒、15 秒一次：流保住了，静音也不会把账单撑起来。
         """
+        if getattr(self._asr, "independent_segments", False):
+            return  # 两句之间没有打开的识别流，静音会白开一次请求。
         now = time.perf_counter()
         if now - self._last_keepalive < 15.0:
             return
@@ -732,8 +1656,12 @@ class Engine:
         )
         text = self._asr.accept(block)
         seg.t_last_audio = t
+        if getattr(self._asr, "snapshot_is_final", False):
+            # 同一回包交给随后的定稿路径，避免先作为草稿触发一次排版。
+            return
+        server_turns = getattr(self._asr, "uses_server_turns", False)
         if text:
-            if len(text) < len(seg.text) and seg.text.startswith(text):
+            if not server_turns and len(text) < len(seg.text) and seg.text.startswith(text):
                 # 识别器只回了半截（定稿部分被挪走、或内部重新分句）。
                 # 字幕缩回去比多等半秒难看得多，先保留已经显示的长文本，
                 # 落句时再用 final 纠正。真正改错的句子不会是「旧文本的前缀」，
@@ -766,7 +1694,7 @@ class Engine:
                 timing.t_first_partial = now
             seg.last_emit_t = now
             seg.last_shown = view
-            row_id, row_text = self._rows.preview(seg.id, view)
+            row_id, row_text = self._preview_row(seg.id, view)
             self._emit(
                 Event(
                     "partial",
@@ -776,6 +1704,8 @@ class Engine:
                         "seg": seg.id,
                         "decode_ms": round(getattr(self._asr, "last_decode_ms", 0.0), 1),
                         "backlog_ms": round(backlog_ms),
+                        # 原文这一版的输出序号：绘制端按同一个 vid 配对
+                        "vid": self._src_vid_for(row_id, row_text),
                     },
                 )
             )
@@ -784,14 +1714,42 @@ class Engine:
         if getattr(self._asr, "provides_translation", False) and hasattr(
             self._asr, "take_partial_translation"
         ):
-            mt = self._asr.take_partial_translation()
+            aligned = getattr(self._asr, "take_aligned_partial", None)
+            coverage, mt = aligned() if aligned else (None, self._asr.take_partial_translation())
+            if aligned and coverage != seg.last_shown:
+                mt = ""  # 对应的原文仍在 120 ms 节流窗口内，下一帧再一起显示。
             if mt and mt != seg.last_draft_mt:
                 seg.last_draft_mt = mt
-                self._note_draft(seg.id)
-                self._emit(
-                    Event("draft_translation", seg.id, mt, meta={"src": seg.text, "by": "asr"})
-                )
+                # **按行号发布，不能拿段号直接 emit**：一行可能由多段拼成，
+                # 段号 != 行号，界面按行号查不到就会被丢掉（自带译文的引擎
+                # 表现为"只有句末才有译文"）。走 Line 还能拿到版本/封口核对。
+                row_id = seg.id if server_turns else self._rows.row_of(seg.id)
+                if row_id is not None:
+                    pause = getattr(self._asr, "take_partial_pause", None)
+                    self._publish_translation_ex(
+                        row_id, mt, draft=True, by="asr", timing_id=seg.id, source_text=coverage,
+                        speech_pause_ms=pause() if pause is not None else 0,
+                    )
+                # 行还没建（极早期）就丢弃：没有行号/版本的事件界面一定丢，
+                # 记了"译文首字"指标反而是假数据。下一帧 partial 会再给一次。
         self._maybe_provisional(seg, now)
+
+    def _preview_row(self, seg_id: int, text: str) -> tuple[int, str]:
+        if (getattr(self._asr, "uses_server_turns", False)
+                or getattr(self._asr, "independent_segments", False)):
+            return seg_id, text
+        return self._rows.preview(seg_id, text)
+
+    def _src_vid_for(self, row_id: int, text: str) -> int:
+        """原文这一版的输出序号：文本变了才 +1。
+
+        和译文 `seq` 一样，用来把"事件"和"绘制"锁到同一次输出上。
+        只按行号记，不跨行；同一行 A→B→A 会得到 1/2/3。
+        """
+        if self._src_last.get(row_id) != text:
+            self._src_last[row_id] = text
+            self._src_vid[row_id] = self._src_vid.get(row_id, 0) + 1
+        return self._src_vid.get(row_id, 0)
 
     def _reveal(self, seg: _Segment, text: str, now: float) -> str:
         """把「整句到齐」的原文按字数慢慢放出来（`SubtitlePolicy.reveal_cps`）。
@@ -851,23 +1809,44 @@ class Engine:
         it = self.cfg.interim
         if not self._provisional_on or not it.enabled:
             return
+        if caps.uses_live_caption_units(self.cfg):
+            return  # 悬浮条的当前句走独立的短请求，历史队列只保留定稿。
         if now - seg.t_onset < it.after_s:
             return
         # 草稿翻的是**整行**的稳定前缀，不是这一段的：不然第二段开始
         # 屏幕上会先冒出一句只翻了后半截的译文，把前半句盖掉。
-        row_id, row_text = self._rows.preview(seg.id, seg.text)
+        row_id, row_text = self._preview_row(seg.id, seg.text)
         stable = stable_prefix(row_text)
-        if len(stable) < it.min_chars or len(stable) - seg.last_prov_len < it.grow_chars:
+        if self.cfg.mt.provider == "llamacpp" and self.cfg.mt.source_lang == "en":
+            min_words = 4 if self.cfg.asr.provider == "rumble2_flash" else 6
+            if len(stable.split()) < min_words:
+                return
+        grown = len(stable) - seg.last_prov_len
+        if len(stable) < it.min_chars or grown < it.grow_chars:
             return
-        # 一口气说很长时（超过 120 字），草稿只翻最近一段：
-        # 整段每 0.4s 重翻一次既费额度，又会让字幕块反复长高。
-        if len(stable) > 120:
-            stable = stable[-120:]
+        # 一口气说很长时，草稿最多带这么多字：整段每 0.5s 重翻一次既费额度，
+        # 又会让字幕块反复长高。**不能只截最近一段**——界面按句把译文贴到块上，
+        # 只翻尾巴会让整段对齐失败、译文贴到第一块（"译文错位"的老毛病）。
+        # 截断点退到句末，宁可少翻一句，也不要给半句。
+        text = stable
+        if len(text) > PROVISIONAL_MAX_CHARS:
+            text = text[:PROVISIONAL_MAX_CHARS]
+            cut = max(text.rfind("。"), text.rfind("！"), text.rfind("？"),
+                      text.rfind(". "), text.rfind("? "), text.rfind("! "))
+            if cut >= it.min_chars:
+                text = text[: cut + 1]
+        # 截断后内容没变就不必再调一次（原文只是超出了上限还在长）
+        if text == getattr(seg, "last_prov_text", ""):
+            seg.last_prov_len = len(stable)
+            return
         if now - seg.last_prov_t < it.interval_s:
             return
-        self._enqueue_draft(row_id, stable, now, seg_id=seg.id)
+        queued = self._enqueue_draft(row_id, text, seg_id=seg.id)
         seg.last_prov_t = now
+        if not queued:
+            return  # 忙时不积攒草稿；下个节流周期可以重试同一段稳定前缀。
         seg.last_prov_len = len(stable)
+        seg.last_prov_text = text
 
     def _note_draft(self, seg_id: int) -> None:
         """记下「译文第一次出现」的时刻，这是同传的真实体验指标。"""
@@ -880,7 +1859,12 @@ class Engine:
         if seg is None:
             return
         if hasattr(self._asr, "take_final"):
-            self._finalize_async(seg, end_t, keep_vad, cut)
+            asr = self._asr
+            try:
+                self._finalize_async(seg, end_t, keep_vad, cut)
+            finally:
+                if hasattr(asr, "end_segment"):
+                    asr.end_segment(seg.id)
         else:
             self._finalize_sync(seg, end_t, keep_vad, cut)
 
@@ -902,12 +1886,16 @@ class Engine:
         # 先取走「上一段交付过的文本」：取不到 final 走占位路径时也要清掉，
         # 否则这条记录会一直挂在字典里，下一条强制切段又叠一层
         self._strip_from.pop(seg.id, None)
-        got = self._asr.take_final(seg.id)
-        self._asr.reset()
+        asr = self._asr
+        source_asr = asr if isinstance(asr, AliyunNlsAsr) else None
+        with_audio = self._dedupe_strip and source_asr is not None
+        got = asr.take_final(seg.id, with_audio=True) if with_audio else asr.take_final(seg.id)
+        asr.reset()
         now = time.perf_counter()
 
         if got is not None:
-            src, dst = got
+            src, dst = got[:2]
+            audio = got[2] if with_audio else None
             # 交付**云端给的全文**，不再在这里切前缀。
             # 行的归属已经由 RowAssembler 按文本判断（续写就还在同一行），
             # 这里再切一次反而会把"同一句话还在长"切成孤零零的碎片。
@@ -919,25 +1907,39 @@ class Engine:
             if not _meaningful(text):
                 self._timings.pop(seg.id, None)
                 return
-            pub = self._publish_final(seg, text, end_t, now, cut=cut)
-            # 只给 _punct_end 用：下次判断"新长出来的那截有没有句号"
-            self._pending_strip = raw
+            pub = self._publish_final(
+                seg, text, end_t, now, cut=cut, audio=audio, source_asr=asr,
+            )
+            # 只给 `_punct_end` 用：下次判断"新长出来的那截有没有句号"。
+            # **只有真的交付了才推进**：迟到旧段的空增量/被撤行短包不能把
+            # 当前段的已交付前缀改回旧文本（A 的反例）。
+            if pub is not None:
+                self._pending_strip = raw
             if pub:
                 row_id, full, _closed = pub
                 if dst:
-                    self._publish_translation(row_id, dst, by="asr", timing_id=seg.id)
+                    if getattr(asr, "uses_server_turns", False):
+                        self._publish_translation_ex(row_id, dst, by="asr", timing_id=seg.id,
+                                                     source_text=raw)
+                    else:
+                        self._publish_translation(row_id, dst, by="asr", timing_id=seg.id)
                 # 没有自带译文时，翻译由 `_publish_final_one` 按段入队
             # 长句在云端会被切成好几个 final。已经取到的可能只是第一片，
             # 后面还有碎片要过来——不登记的话它们会被当成"没人认领"直接丢掉，
             # 字幕就永远停在半句上。
             with self._fin_lock:
                 self._awaiting[seg.id] = (seg, end_t or now, now)
+                # 本段重新登记 = 正文可能又变了：允许下一轮重新封口
+                self._settled_awaiting.discard(seg.id)
             return
 
         # final 还没回来。先用最后一个 partial 顶上，绝不能等
         with self._fin_lock:
             self._awaiting[seg.id] = (seg, end_t or seg.t_last_audio or now, now)
-        if _meaningful(seg.text):
+            self._settled_awaiting.discard(seg.id)
+        # Rumble's live text is already visible under this segment ID. Leave
+        # that draft in place during the full-audio decode.
+        if _meaningful(seg.text) and not getattr(asr, "rolling_audio_preview", False):
             self._publish_final(seg, seg.text.strip(), end_t, now, placeholder=True)
             self._pending_strip = seg.text.strip()
         else:
@@ -948,13 +1950,16 @@ class Engine:
     def _finalize_sync(
         self, seg: _Segment, end_t: float | None, keep_vad: bool, cut: bool = False
     ) -> None:
-        """同步落句：留给没有按句归属能力的识别器（百度、sherpa 等）。"""
+        """同步落句：留给没有按句归属能力的识别器（如百度）。"""
         self._strip_from.pop(seg.id, None)
-        raw = (self._asr.result() or seg.text).strip()
+        # 这一次落句归**这个实例**：降级可能在 result() 之后插进来，
+        # 不能到发布时再读 `self._asr`（那会按新连接的能力与连接号记账）。
+        asr = self._asr
+        raw = (asr.result() or seg.text).strip()
         text = raw
         now = time.perf_counter()
         self._seg = None
-        self._asr.reset()
+        asr.reset()
         if not keep_vad:
             self._vad.reset()
 
@@ -969,25 +1974,63 @@ class Engine:
             timing.t_final = now
             timing.t_speech_end = end_t or seg.t_last_audio or now
 
-        pub = self._publish_final(seg, text, end_t, now, cut=cut)
+        pub = self._publish_final(seg, text, end_t, now, cut=cut, source_asr=asr)
         if pub is None:
             return
         row_id, full, _closed = pub
         # 识别器自带译文（TranslationRecognizer，即原版的做法）时直接用，
         # 不再走翻译线程——否则会拿同一句话译两遍。
-        if getattr(self._asr, "provides_translation", False):
+        if getattr(asr, "provides_translation", False):
             tr = ""
-            if hasattr(self._asr, "take_translation"):
-                tr = self._asr.take_translation() or ""
+            if hasattr(asr, "take_translation"):
+                tr = asr.take_translation() or ""
             if tr:
                 self._publish_translation(row_id, tr, by="asr", timing_id=seg.id)
                 self._settle(seg.id, tr)
         # 翻译由 `_publish_final_one` 按段入队
 
-    def _on_asr_final(self, seg_id: int, src: str, dst: str) -> None:
+    def _on_asr_final_guarded(
+        self, run: int, seg_id: int, src: str, dst: str, *,
+        audio: FinalAudio | None = None, source_asr: object | None = None,
+        link: int | None = None,
+    ) -> None:
+        """ASR 回调入口：**先**判场次与接收闸门，再碰书稿/事件。
+
+        只在场次上判不够：`stopped` 之后场次号还没变，旧识别器的尾包会带着
+        原文和自带译文直接发布。闸门（`_accept_finals`）由 `_signal_mt_stop`
+        在 `close()` 返回后关闭，所以：
+          - close 之前被接纳的回调，整段跑完（发布 + 入队）才减在途；
+          - close 之后到达的回调，一条事件都不发。
+        在途计数也挡住 MT 提前退出：回调还没入队时 MT 走了，那条定稿没人消费。
+        """
+        with self._mt_gate_lock:
+            if run != self._run_no or not self._accept_finals:
+                self._mt_stale_dropped += 1
+                return
+            self._asr_inflight += 1
+            self._cb_state.accepted = True
+        try:
+            if source_asr is None:
+                self._on_asr_final(seg_id, src, dst, link=link)
+            else:
+                self._on_asr_final(
+                    seg_id, src, dst, audio=audio, source_asr=source_asr, link=link
+                )
+        finally:
+            self._cb_state.accepted = False
+            with self._mt_gate_lock:
+                self._asr_inflight -= 1
+
+    def _on_asr_final(
+        self, seg_id: int, src: str, dst: str, *,
+        audio: FinalAudio | None = None, source_asr: object | None = None,
+        link: int | None = None,
+    ) -> None:
         """识别器线程回调：这一句的真 final 到了，覆盖之前占位的那条字幕。
 
         注意这跑在 SDK 自己的线程上，不能碰 VAD / 主循环状态，只发事件。
+        `link` 由回调绑定处带进来：旧连接降级后的迟到回调仍按旧连接的
+        前缀账处理，不读当前连接（A 的反例）。
         """
         with self._fin_lock:
             entry = self._awaiting.get(seg_id)
@@ -995,16 +2038,31 @@ class Engine:
             return
         seg, end_t, _t = entry
         now = time.perf_counter()
+        if not src and getattr(source_asr, "rolling_audio_preview", False) and seg.last_shown:
+            # An empty full-audio result supersedes this segment's speculative row.
+            self._retired_rows.add(seg_id)
+            with self._fin_lock:
+                self._awaiting.pop(seg_id, None)
+            self._timings.pop(seg_id, None)
+            self._emit(Event("retract", seg_id, "", meta={"seg": seg_id, "reason": "empty_final"}))
+            return
         pub = None
         if src:
-            pub = self._publish_final(seg, src.strip(), end_t, now)
-        if dst and pub:
+            pub = self._publish_final(
+                seg, src.strip(), end_t, now, audio=audio, source_asr=source_asr, link=link,
+            )
+        if dst and getattr(source_asr or self._asr, "uses_server_turns", False):
+            self._publish_translation_ex(seg_id, dst, by="asr", timing_id=seg_id, source_text=src.strip())
+        elif dst and pub:
             self._publish_translation(pub[0], dst, by="asr", timing_id=seg_id)
         # 没有自带译文时，迟到改写触发的重新翻译由 `_publish_final_one` 按段入队
         # 不能在这里就摘掉：云端一句话可能切三片以上，摘早了后面的碎片又没人接。
         # 统一交给 _sweep_awaiting 按"最后一个碎片之后静默 8 秒"回收。
         with self._fin_lock:
             self._awaiting[seg_id] = (seg, end_t, now)
+            # 迟到真定稿把这一行重新打开了：允许下一轮重新封口/记指标。
+            # `_record_metric` 是 pop 语义，指标已经结过的不会再记一遍。
+            self._settled_awaiting.discard(seg_id)
 
     def _publish_final(
         self,
@@ -1014,6 +2072,10 @@ class Engine:
         now: float,
         placeholder: bool = False,
         cut: bool = False,
+        *,
+        audio: FinalAudio | None = None,
+        source_asr: object | None = None,
+        link: int | None = None,
     ) -> tuple[int, str, bool] | None:
         """落句。**中文走「按标点切行」，英文走原来的「行 = 连续句子流」。**
 
@@ -1028,36 +2090,74 @@ class Engine:
         （`... getting.` → `... getting to.`），跟着切是满屏碎块。
         英中那条线保持原样，互不影响。
         """
+        owner = source_asr or self._asr
+        if getattr(owner, "uses_server_turns", False) or getattr(owner, "independent_segments", False):
+            return self._publish_final_one(
+                seg, text, end_t, now, placeholder, cut, seg.id, independent=True,
+                source_asr=source_asr, link=link,
+            )
         if placeholder:
-            return self._publish_final_one(seg, text, end_t, now, True, cut, seg.id)
+            return self._publish_final_one(
+                seg, text, end_t, now, True, cut, seg.id,
+                source_asr=source_asr, link=link,
+            )
         if self._rows.cjk and self._pol.phrase_mode:
-            return self._publish_final_phrases(seg, text, end_t, now, cut)
-        return self._publish_final_one(seg, text, end_t, now, False, cut, seg.id)
+            return self._publish_final_phrases(
+                seg, text, end_t, now, cut, audio=audio, source_asr=source_asr, link=link,
+            )
+        return self._publish_final_one(
+            seg, text, end_t, now, False, cut, seg.id,
+            source_asr=source_asr, link=link,
+        )
 
     def _new_seg_id(self) -> int:
         """切行时给后面几段一个新段号（一段一行，界面对得上）。"""
         self._seg_id += 1
         return self._seg_id
 
-    def _diff_text(self, text: str) -> str:
-        """`_diff_text_now` 的入口，顺带喂一次只读探针。
+    def _fresh_row_id(self, row_id: int) -> int:
+        """已退休的行号不能复用：界面会按"已退休"丢掉该行的事件。
 
-        **受控剥离打开时**（`dedupe.STRIP` + 仅阿里），用锚点判据的切点顶替旧水位；
-        判据抛异常就退回旧逻辑——剥离绝不能因为自己出错而吞掉一整个识别结果。
+        撤行后同一段后来又真的有新尾句时，换一个新号另起一行；没撤过的行
+        保持原号（不改变正常拼行语义）。
         """
-        base = self._diff_text_now(text)
-        self._shadow_diff(text, base)          # 探针只记录"旧判据会怎么做"
-        if not self._dedupe_strip:
-            return base
-        try:
-            from . import dedupe as _dd
+        return self._new_seg_id() if row_id in self._retired_rows else row_id
 
-            p = _dd.plan(self._delivered_phrases, text)
-        except Exception:
-            return base
-        return text[p.cut :] if p.cut is not None else base
+    def _seg_prefix_for(self, seg_id: int, link: int | None = None) -> str:
+        """这一版真定稿该拿哪段正文判增量（按**识别连接 + 音频段顺序**）。
 
-    def _diff_text_now(self, text: str) -> str:
+        * 本段已经交付过 → 本段的累计正文（同段后续回包）；
+        * 本段还没交付 → **同一连接**里段号更小、最近一个已交付段的累计正文。
+          前一段可能在本段开口之后、首次真定稿之前才确认，不能只在 `_begin`
+          拍一次快照（A 的反例）；
+        * 都没有 → **空前缀**。不能退回全局水位：首段迟到时全局水位可能已经是
+          后起段交付的正文，拿它当前缀会把首段真正的前两句当"已交付"剥掉
+          （A 的反例）；
+        * 降级换了连接（`_link_no`）→ 旧连接的账不参与，新连接从自己的首段
+          开始累计。
+
+        `link` 由回调绑定处传入：旧连接的迟到回调按旧连接取前缀，不读当前连接。
+        """
+        link_id = self._link_no if link is None else link
+        key = (link_id, seg_id)
+        with self._publish_lock:
+            own = self._seg_prefix.get(key)
+            if own:
+                return own
+            best = -1
+            text = ""
+            for (lk, k), v in self._seg_prefix.items():
+                if lk == link_id and k < seg_id and v and k > best:
+                    best, text = k, v
+            return text if best >= 0 else ""
+
+    def _diff_text(self, text: str, *, base: str | None = None) -> str:
+        """默认水位，顺带喂一次只读探针。"""
+        out = self._diff_text_now(text, base=base)
+        self._shadow_diff(text, out)
+        return out
+
+    def _diff_text_now(self, text: str, *, base: str | None = None) -> str:
         """剥出这一版新交付的增量。**硬剥**，不吃标点。
 
         累积型识别器（火山/阿里）的 `take_final` 返回跨句全文，
@@ -1065,11 +2165,12 @@ class Engine:
         `startswith` 不成立就原样返回。这里不走 `strip_head`——它会把
         前导标点当噪音剥掉，"，后半句" 的逗号就丢了。
         """
-        if not self._delivered:
+        delivered = self._delivered if base is None else base
+        if not delivered:
             return text
-        if text.startswith(self._delivered):
-            return text[len(self._delivered) :]
-        return strip_head(self._delivered, text) or text
+        if text.startswith(delivered):
+            return text[len(delivered) :]
+        return strip_head(delivered, text) or text
 
     def _shadow_diff(self, text: str, out: str) -> None:
         """阶段 2 只读探针：记录「如果换用锚点水位，本会剥到哪」。
@@ -1078,7 +2179,7 @@ class Engine:
         绝不能冒到管线线程上（第一次采集就是因为字段名撞了 `bench.note(kind=)`
         抛 TypeError，把整条落句线程打死，120 秒一条 final 都没有）。
         """
-        if self._dedupe_shadow is None:
+        if self._dedupe_shadow is None or not isinstance(self._asr, AliyunNlsAsr):
             return
         try:
             self._dedupe_shadow.observe(self._delivered_phrases, text, out)
@@ -1086,36 +2187,131 @@ class Engine:
             self._dedupe_shadow = None      # 出错就自弃，别每句都抛一次
 
     def _publish_final_phrases(
-        self, seg: _Segment, text: str, end_t: float | None, now: float, cut: bool
+        self, seg: _Segment, text: str, end_t: float | None, now: float, cut: bool, *,
+        audio: FinalAudio | None = None, source_asr: object | None = None,
+        link: int | None = None,
     ) -> tuple[int, str, bool] | None:
         """按行末标点切行：一段一行、一段一译。
 
         稳定段（末尾是行末标点）当场封行；尾巴（还没遇到标点）不封，
         留给下一版续写。每段自己一个段号，界面一段一块。
         """
-        inc = self._diff_text(text)
+        asr = self._asr if source_asr is None else source_asr
+        active = asr is self._asr
+        link_id = self._link_no if link is None else link
+        strip = active and self._dedupe_strip and isinstance(asr, AliyunNlsAsr)
+        prefix_end = 0
+        # 按**本连接**的段号顺序取累计正文：本段交付过就用本段，
+        # 否则用同一连接里最近一个已交付的前序段。前一段可能在本段开口后才确认；
+        # 换了连接（降级）则不跨账。
+        prefix = self._seg_prefix_for(seg.id, link_id)
+        if strip:
+            if self._dedupe_shadow is not None:
+                self._shadow_diff(text, self._diff_text_now(text))
+            previous = seg.aliyun_delivered
+            if previous is not None and audio is not None:
+                old_text, old_audio = previous
+                if (
+                    audio.stream is old_audio.stream
+                    and audio.boundaries[:len(old_audio.boundaries)] == old_audio.boundaries
+                    and text.startswith(old_text)
+                    and text[-1] in PHRASE_BREAK
+                ):
+                    prefix_end = old_audio.boundaries[-1].end_char
+            inc = text[prefix_end:]
+        elif active:
+            # 用**本段链路**的已交付前缀判增量：全局水位可能已被后面确认的段
+            # 覆盖（第三段定稿后，第二段才回一个只有累计前缀的短包）。
+            inc = self._diff_text(text, base=prefix)
+        else:
+            # 降级关闭旧识别器时仍可能交付迟到尾句。它不能使用或更新新识别器的水位。
+            inc = text
+        # 逐段前缀剥不动时，退回**全局已交付链**再试一次：同一句话跨了
+        # 好几个 VAD 段、云端只给后半截时，只有全局水位接得上（段 4 回
+        # "阀门保持开启。请立即撤离现场。在集合点等候。"，逐段前缀是
+        # "请立即撤离现场。"，不在句首就剥不掉）。两处都对不上才当新内容。
+        if (
+            inc == text
+            and self._delivered
+            and self._delivered != prefix
+            # **只借更早或同段的全局水位**：首段迟到时全局水位来自后段，
+            # 借了就会把首段自己的前两句当"已交付"剥掉（A 的反例，用例
+            # `test_late_first_final_does_not_borrow_later_prefix`）。
+            and self._delivered_seg <= seg.id
+        ):
+            alt = strip_head(self._delivered, text)
+            if alt and alt != text:
+                inc = alt
         if not inc:
-            return None
+            # 整句在上一版里已经交付过。**仍要读作一次真定稿**：这个音频段
+            # 要登记确认，本段 partial 改错的预览也要纠回来——否则界面会一直
+            # 显示那段错误预览，下一段续写还会从错误文本后面接（A 的反例）。
+            return self._publish_final_one(
+                seg, text, end_t, now, False, cut, seg.id, repair=True,
+                source_asr=asr, link=link_id,
+            )
+        # `cum` 是**全局已交付链**（这一场到目前为止交付过的文字）：历史用例、
+        # 基准与 `_diff_text` 的默认水位都按它取前缀，所以这里仍然前接。
+        # 逐段水位另算（见下方 `_seg_prefix` 的写入）：那条要求"确实剥掉了
+        # 前缀"，否则会把上一段全文粘进来，下一段永远对不上、整段重发。
+        cum = chain_text(prefix, inc)
         parts = phrase_breaks(inc)
-        if not parts:
-            self._delivered = text
-            return None
         pub = None
+        delivered = []
+        all_closed = bool(parts)
         for i, p in enumerate(parts):
             stable = bool(p) and p[-1] in PHRASE_BREAK
-            sid = seg.id if i == 0 else self._new_seg_id()
-            got = self._publish_final_one(
-                seg, p, end_t, now, False, cut or stable, sid
+            # 原段的闭合行已经交付。给新增的片段分配新段号，避免迟到的续片覆盖旧行。
+            # 已被撤掉的行号也不能复用（界面按退休丢弃该行事件），换新号。
+            sid = (
+                self._new_seg_id()
+                if (prefix_end or i)
+                else self._fresh_row_id(seg.id)
             )
+            got = self._publish_final_one(
+                seg, p, end_t, now, False, cut or stable, sid,
+                independent=bool(prefix_end), source_asr=asr, link=link_id,
+            )
+            all_closed = all_closed and got is not None and got[1] == p and got[2]
             if got:
                 pub = got
-                if p.strip():
-                    self._delivered_phrases.append(p.strip())
-        # 只留最近几条：水位锚点永远只用最后一条，留多了纯占内存
-        if len(self._delivered_phrases) > 40:
-            del self._delivered_phrases[:-40]
-        self._delivered = text
+                delivered.append(p)
+                if prefix_end:
+                    seg.aliyun_tail_ids.append(sid)
+        if strip:
+            # 只有整版都已交付、且最后一片确实收口，才可作为下次的剥离水位。
+            if audio is not None and all_closed and audio.boundaries[-1].end_char == len(text):
+                seg.aliyun_delivered = (text, audio)
+            else:
+                seg.aliyun_delivered = None
+        with self._state_lock:
+            if asr is self._asr:
+                # **按段号顺序推进全局前缀**：空闲时（`_seg is None`）迟到的
+                # 旧段也不能把它拉回去；只有同段或更晚的段才能更新。
+                if seg.id >= self._delivered_seg:
+                    self._delivered = cum
+                    self._delivered_seg = seg.id
+                    self._delivered_phrases.extend(delivered)
+                    del self._delivered_phrases[:-40]
+        with self._publish_lock:
+            # 本段自己的累计正文：再来同段定稿时按它判增量。
+            # **用 `cumulative_text` 不用 `cum`**：前缀对不上（新一段从别的
+            # 话题开始）时，`cum` 会把上一段全文粘进来，下一段拿这个假水位
+            # 永远对不上，于是整段重发、同一句出现三四遍。
+            # `cum` 只留给全局 `_delivered`，它的语义是"这一场交付过的文字"。
+            self._seg_prefix[(link_id, seg.id)] = cumulative_text(prefix, inc, text)
         return pub
+
+    def _note_confirmed(self, seg_id: int, audio_seg: int | None) -> None:
+        """登记「这个音频段已收到真定稿」。
+
+        **按音频段记，不按行记**：一行可能由多段拼成，记在行上会把下一段的
+        正常占位也拦掉。行号与音频段号都记一份——调用方有时传的是行号
+        （`independent` 分支），有时是音频段号。必须在 `_publish_lock` 内调用。
+        """
+        self._seg_confirmed.add(seg_id)
+        if audio_seg is not None:
+            self._seg_confirmed.add(audio_seg)
 
     def _publish_final_one(
         self,
@@ -1126,17 +2322,136 @@ class Engine:
         placeholder: bool,
         cut: bool,
         seg_id: int,
+        *,
+        independent: bool = False,
+        repair: bool = False,
+        source_asr: object | None = None,
+        link: int | None = None,
     ) -> tuple[int, str, bool] | None:
-        # `cut=True` 时这一刀是本地硬切/切行的稳定段，必须当场封行
-        #（见 commit 的说明）。
-        row_id, full, closed = self._rows.commit(seg_id, text, cut=cut)
-        # 同文不重发：UI 收到同一行的 final 会原地改写，
-        # 频繁重发会让字幕块反复重排。版本号一并带出去，
-        # 下游拿它丢弃乱序，不用再猜"这条比上一条新吗"。
-        line = self._book.get(row_id)
-        if not line.apply_source(full, placeholder=placeholder):
+        # **同段确认检查、拼行、原文受理、确认登记放进同一个短临界区。**
+        # 分开做的话，占位可以在"检查通过"之后、"拼行提交"之前被真定稿超车：
+        # 放行后它照样拿到更大的 rev，真定稿的终译在发布核对时被判过期，
+        # 两个界面封口后都没有译文（A 的并发反例）。事件与翻译入队在锁外。
+        audio_seg = getattr(seg, "id", None)
+        #: 译文能力看**这段定稿是谁产出的**：降级后旧识别器的迟到回调不能被
+        #: 当成当前本机引擎，再送去外部 MT（那会同一行两次发布：by=asr + by=mt）。
+        provider_asr = self._asr if source_asr is None else source_asr
+        with self._publish_lock:
+            link_id = self._link_no if link is None else int(link)
+            # **同段迟到占位在改拼行状态之前拦**：`_rows.commit()` 会改行的
+            # 累积文本/收口状态，改完再拒就晚了——下一段续写时已经确认的条件
+            # 会丢（A 的并发反例）。
+            if placeholder and (
+                seg_id in self._seg_confirmed
+                or (audio_seg is not None and audio_seg in self._seg_confirmed)
+            ):
+                return None
+            retract_row: int | None = None
+            if repair:
+                # 真定稿与已确认正文同文（`_publish_final_phrases` 判成整句已交付）：
+                # 行装配不会自己改回来，用权威正文把这一段的预览纠回去。
+                #
+                # **必须取 `confirmed_source`，不能取 `line.source`**：本段的占位
+                # 可能已经把错误预览写进 `source`（"阀门保持开启，仅当警报解除"），
+                # 拿它当定稿会把错的条件转正、还送去翻译（A 的反例）。
+                row_id = self._rows.row_of(seg_id)
+                if row_id is None:
+                    # 这一行已经撤过：同一确认的重复下发，不再发 retract
+                    self._note_confirmed(seg_id, audio_seg)
+                    return None
+                line = self._book.find(row_id)
+                body = (line.confirmed_source if line is not None else "").strip()
+                got = (
+                    self._rows.restore(seg_id, body)
+                    if (line is not None and body)
+                    else None
+                )
+                if body:
+                    if got is None:
+                        # 有已确认正文、但这一行已经不是当前行：保留，不撤
+                        self._note_confirmed(seg_id, audio_seg)
+                        return None
+                    row_id, full, closed = got
+                else:
+                    # 没有已确认正文。整行撤销还要求**这一行只由本段产生**：
+                    # 别的段往里接过内容就不能删（A 的反例）。
+                    self._note_confirmed(seg_id, audio_seg)
+                    if not self._rows.only_segment(row_id, seg_id):
+                        return None
+                    retract_row = self._rows.retract(seg_id)
+                    if retract_row is None:
+                        return None
+                    # 行号退休：同一段后来真的有新尾句时不能复用这个号
+                    self._retired_rows.add(retract_row)
+                    # 这一段没有可见字幕，别把它算进"话说完 → 字幕出现"的延迟
+                    self._timings.pop(seg_id, None)
+            elif independent:
+                # 已确认归属的迟到完整句单独成行，不改变另一个正在接收 partial 的行。
+                # 行号已退休（该段撤过行）时换新号，否则界面会把事件丢掉。
+                row_id, full, closed = self._fresh_row_id(seg_id), text, True
+                line = self._book.get(row_id)
+            else:
+                # `cut=True` 时这一刀是本地硬切/切行的稳定段，必须当场封行
+                #（见 commit 的说明）。
+                row_id, full, closed = self._rows.commit(
+                    seg_id, text, cut=cut, link=link_id, confirmed=not placeholder
+                )
+                line = self._book.get(row_id)
+            if retract_row is None:
+                # 同文不重发：UI 收到同一行的 final 会原地改写，
+                # 频繁重发会让字幕块反复重排。版本号一并带出去，
+                # 下游拿它丢弃乱序，不用再猜"这条比上一条新吗"。
+                #
+                # **提交时锁定版本号**：`apply_source` 在行锁里分配 rev 并返回它。
+                # 提交完再去读 `line.rev` 是不安全的——中间插进一条更新的定稿，
+                # 旧正文就被贴上新的 rev，后面所有"版本不旧"的检查都会放行，
+                # 旧译文最终盖掉新译文（A 的并发反例）。
+                src_rev, status = line.apply_source_ex(
+                    full, placeholder=placeholder, origin=seg_id
+                )
+                if status == "empty":
+                    return None
+                # **真定稿 = 这个音频段已确认**，且不依赖 `apply_source` 是否改文本：
+                # 真定稿与上一段已确认的正文同文时，行级去重返回 None，不在这里
+                # 登记的话，这一段的迟到占位还能改拼行，界面也收不到纠正事件
+                # （A 的反例）。
+                if not placeholder:
+                    self._note_confirmed(seg_id, audio_seg)
+                seq = line.seq
+                same_text = src_rev is None        # "same"：改不动
+                if same_text and placeholder:
+                    # 同文占位：原文一个字没变，界面不需要再收一条，更不能把这一段的
+                    # 去重标记登记掉——真定稿随后要用这一段把界面从占位态确认回来。
+                    return None
+                if same_text and line.src_seg == seg_id:
+                    # 同一音频段的重复**真定稿**：已对过账，正文没变，不重发。
+                    return None
+                rev = line.rev if same_text else src_rev
+                if same_text:
+                    # 下一段说了和已确认正文一样的话：本段的 partial 可能已经把
+                    # 拼行状态改错（多出"仅当警报解除"之类）。锁内钉回权威正文，
+                    # 纠正事件在锁外发；记下已对账，同段的重复定稿不再重发。
+                    if not repair and not independent:
+                        self._rows.restore(seg_id, line.source)
+                        full = line.source
+                    line.note_segment(seg_id)
+                text = full
+                # **`vid` 与 `rev` 在同一把锁里、按同一提交顺序分配**：放到锁外算的话，
+                # 旧正文可能因为线程调度拿到更大的 `vid`（rev1/vid2 对 rev2/vid1），
+                # 界面按 `vid` 把新版原文拒掉、却收下新版译文，最终配错（A 的反例）。
+                vid = self._src_vid_for(row_id, text)
+        if retract_row is not None:
+            # 撤行事件在锁外发：界面要删控件，不占着落句临界区。
+            self._emit(
+                Event(
+                    "retract",
+                    retract_row,
+                    "",
+                    meta={"seg": seg_id, "reason": "phantom_preview"},
+                )
+            )
             return None
-        text = full
+        # ---- 以下都在锁外：计时、事件、翻译入队 ----
         timing = self._timings.get(seg.id)
         if timing is not None:
             timing.text = text
@@ -1150,10 +2465,12 @@ class Engine:
         meta = {
             "dur_s": round(max(0.0, (end_t or now) - seg.t_onset), 2),
             "finalize_ms": round(max(0.0, now - (end_t or now)) * 1000, 1),
-            "rev": line.rev,
-            "seq": line.seq,
+            "rev": rev,
+            "seq": seq,
+            "vid": vid,
             "seg": seg_id,
             "closed": closed,
+            "link": link_id,
         }
         if placeholder:
             meta["placeholder"] = True
@@ -1166,9 +2483,15 @@ class Engine:
         self._emit(Event("final", row_id, text, meta=meta))
         # 一段一译：每行自己的译文贴自己的块。自带译文的引擎
         # （Azure/Qwen 一体）不走翻译线程，否则同一句会译两遍。
-        if not placeholder and not getattr(self._asr, "provides_translation", False):
-            self._enqueue_mt(row_id, full, line.rev, seg_id)
-        return row_id, full, closed
+        # **按产出这段定稿的识别器判**：降级后旧识别器的迟到回调仍自带终译，
+        # 不能再按当前本机引擎送去外部 MT（A 的反例）。
+        if (
+            not placeholder
+            and not getattr(provider_asr, "provides_translation", False)
+            and not same_text
+        ):
+            self._enqueue_mt(row_id, text, src_rev, seg_id)
+        return row_id, text, closed
 
     def _publish_translation(
         self,
@@ -1180,17 +2503,74 @@ class Engine:
         by: str = "mt",
         timing_id: int | None = None,
     ) -> bool:
-        """发一条译文。是否受理由 `Line` 判断（新旧、草稿/终稿、封口）。
+        """发一条译文（布尔版）。理由码见 `_publish_translation_ex`。"""
+        ok, _reason = self._publish_translation_ex(
+            row_id, text, src_rev, draft=draft, by=by, timing_id=timing_id
+        )
+        return ok
+
+    def _publish_translation_ex(
+        self,
+        row_id: int,
+        text: str,
+        src_rev: int | None = None,
+        *,
+        draft: bool = False,
+        by: str = "mt",
+        timing_id: int | None = None,
+        source_text: str | None = None,
+        accept_prefix: bool | None = None,
+        stream_id: int | None = None,
+        preview_request: str | None = None,
+        caption_index: int | None = None,
+        caption_source: str = "",
+        caption_only: bool = False,
+        caption_committed: bool = False,
+        caption_previous: tuple[int, str] | None = None,
+        speech_pause_ms: int = 0,
+    ) -> tuple[bool, str]:
+        """发一条译文，返回 (是否受理, 理由码)。
+
+        **版本核对与写入在同一把行锁里**（`Line.try_accept_translation`）：
+        先比对 `line.rev` 再调受理，两步之间原文可以再长一版，旧译文照样上屏
+        （A 的第二个并发反例）。`source_text` 是这条译文对应的原文全文，
+        由调用方在提交时锁定，不再从 `line` 现读。
 
         `row_id` 是**行**号（一行可能由多个 VAD 段拼成），`timing_id` 是段号，
         只用来记延迟指标。
         """
         if not self._translate:
-            return False
+            return False, "disabled"
+        if row_id in self._retired_rows:
+            # 这一行已经被撤掉（真定稿证明它只是错误预览）：迟到的译文
+            # 不许再把它画回来，也不许写进书稿。
+            return False, "retired"
         line = self._book.get(row_id)
-        rev = line.rev if src_rev is None else src_rev
-        if not line.apply_translation(text, rev, draft=draft):
-            return False
+        # 前缀版本是否受理按**引擎策略**：累积型（火山/阿里/Qwen）行会一路变长，
+        # 只否"被改写"的旧译；硬切封口的引擎保持严格核对，行为一字不变。
+        if accept_prefix is None:
+            accept_prefix = bool(getattr(self._pol, "mt_accept_prefix", False))
+        # 受理在行锁里一次完成：`rev`/`seq` 也取**受理那一刻**的值。
+        # `_emit` 可能被挂起，事件带出去的版本/序号就是面板拦迟到旧译的依据，
+        # 不能事后现读（那时可能已经换成别人的版本）。
+        ok, reason, rev, seq, attach = line.try_accept_translation(
+            text,
+            src_rev,
+            draft=draft,
+            source_text=source_text,
+            accept_prefix=accept_prefix,
+            **({"require_exact_source": True} if by == "asr" and not draft and source_text is not None else {}),
+            **({"preview_request": preview_request} if preview_request is not None else {}),
+        )
+        if not ok:
+            return False, reason
+        if not draft:
+            # 对账的第二端：**只有外部 MT** 的发布与 `mt_submit` 配对。
+            # 识别器自带终译（`by="asr"`）从来没有 submit，混进 `mt_publish`
+            # 会让账本凭空多出一条结案（submitted=2/published=3/unknown=1）。
+            # 它按自己的来源单独记账，事件与体验采样照旧。
+            kind = "mt_publish" if by == "mt" else f"{by}_publish"
+            bench.note(kind, run=self._run_no, row=row_id, rev=rev)
         if draft:
             # 译文第一次出现 = 同传的真实体验指标，记在它被受理的那一刻
             self._note_draft(timing_id if timing_id is not None else row_id)
@@ -1203,10 +2583,32 @@ class Engine:
                 "draft_translation" if draft else "translation",
                 row_id,
                 text,
-                meta={"by": by, "rev": rev, "seq": line.seq, "seg": timing_id},
+                meta={
+                    "by": by,
+                    # `rev`/`src_rev` 是**实际覆盖**的原文版本（送译时那一版）；
+                    # 前缀版本被受理时它比当前正文旧，界面不能拿它判迟到。
+                    "rev": rev,
+                    "src_rev": rev,
+                    "cover_rev": rev,
+                    # 草稿可截到句末，且 partial 不一定有独立 rev。展示端需要实际送译的文本。
+                    "cover_text": source_text,
+                    **({"speech_pause_ms": speech_pause_ms} if speech_pause_ms else {}),
+                    # **界面按 `attach_rev` 判迟到**：受理那一刻正文到哪一版，
+                    # 这条译文就挂在哪一版下。前缀版本 cover 旧、attach 新，
+                    # 只有这样"引擎受理"与"界面接收"才是同一套口径。
+                    "attach_rev": attach,
+                    "seq": seq,
+                    "seg": timing_id,
+                    **({"stream_preview": stream_id} if stream_id is not None else {}),
+                    **({"caption_index": caption_index, "caption_source": caption_source}
+                       if caption_index is not None else {}),
+                    **({"caption_previous": caption_previous} if caption_previous else {}),
+                    **({"caption_only": True} if caption_only else {}),
+                    **({"caption_committed": True} if caption_committed else {}),
+                },
             )
         )
-        return True
+        return True, "ok"
 
     def _settle(self, seg_id: int, translation: str) -> None:
         """结算这一句的延迟指标。"""
@@ -1230,24 +2632,35 @@ class Engine:
         "静默 1.5 秒"决定，并且显式发一条 `sealed` 事件——导播、导出、历史
         都靠它判断"这一行可以落库了"，不用再各自猜。
         """
-        alive: set[int] = set()
+        self._collect_recheck_usage(self._asr)
+        pending_fn = getattr(self._asr, "pending_final_ids", None)
+        pending = pending_fn() if pending_fn else set()
         with self._fin_lock:
             alive = set(self._awaiting)
-            settled = [k for k, v in self._awaiting.items() if now - v[2] >= 1.5]
-            for k in settled:
-                self._awaiting.pop(k, None)
-        for k in settled:
+            # **显示安定**（1.5 秒）：封口 + 结算指标，但**不摘条目**——
+            # 摘了之后 `_on_asr_final` 查不到，迟到的真定稿就永远进不来。
+            settled = [
+                (k, v[0])
+                for k, v in self._awaiting.items()
+                if now - v[2] >= 1.5 and k not in self._settled_awaiting and k not in pending
+            ]
+            for k, _ in settled:
+                self._settled_awaiting.add(k)
+        for k, seg in settled:
             self._seal(k)
+            for tail_id in list(getattr(seg, "aliyun_tail_ids", ())):
+                self._seal(tail_id)
             self._record_metric(k)
 
-        # 云端漏发 final 的兜底：8 秒还挂着就强收，别让内存一直长
+        # **停止接纳**（8 秒）：这才真正摘条目，内存有界。
+        # 与"显示安定"分开记：两件事的截止时间不一样，不能一次 pop 兼两用。
         with self._fin_lock:
-            stale = [k for k, v in self._awaiting.items() if now - v[2] > 8.0]
+            stale = [k for k, v in self._awaiting.items() if now - v[2] > 8.0 and k not in pending]
             for k in stale:
                 self._awaiting.pop(k, None)
+                self._settled_awaiting.discard(k)
         for k in stale:
             self._seal(k)
-            self._record_metric(k)
 
         for k in self._book.prune(alive):
             self._timings.pop(k, None)
@@ -1293,6 +2706,23 @@ class Engine:
     def _enqueue_mt(
         self, row_id: int, text: str, rev: int | None = None, seg_id: int | None = None
     ) -> None:
+        """入队闸门：close 后到达的旧会话回调直接隔离。
+
+        例外是**已接纳**的回调（`_cb_state.accepted`）：它可能在 close 期间
+        还在发布/入队，属于本场，不能把它的定稿当迟到丢掉。它在途计数归零前
+        MT 不会退，所以这条一定会被消费。
+        """
+        with self._mt_gate_lock:
+            if not self._accept_finals and not getattr(
+                self._cb_state, "accepted", False
+            ):
+                self._mt_stale_dropped += 1
+                return
+            self._enqueue_mt_locked(row_id, text, rev, seg_id)
+
+    def _enqueue_mt_locked(
+        self, row_id: int, text: str, rev: int | None = None, seg_id: int | None = None
+    ) -> None:
         """识别器没给译文时退回翻译线程。passthrough 会原样返回，别入队。"""
         if self._mt is None:
             return
@@ -1300,44 +2730,208 @@ class Engine:
             # 没有译文就是没有，不要伪造一个 t_translation 让"可见_ms"好看
             self._record_metric(seg_id)
             return
+        if self.cfg.mt.provider == "llamacpp":
+            # 本地单机推理：排队中的草稿给定稿让路（同一台 CPU 上抢线程只会两个都慢）。
+            self._drop_one_draft()
         if rev is None:
             rev = self._book.get(row_id).rev
-        # 翻译按字符计费（百度翻译就是这么算的），入队时记一笔
-        self._usage.add_chars(getattr(self._mt, "name", self.cfg.mt.provider), len(text))
-        # 定稿**必须**进队：以前这里是 `if not full`，队列被草稿塞满时定稿直接丢，
-        # 表现就是"前面几句有译文、后面一直不出现"——丢了这条这句就永远没有译文。
-        # 满了先挤掉一条草稿：草稿丢了只是慢一拍，定稿丢了是整句消失。
-        item = (row_id, text, False, time.perf_counter(), rev, seg_id or row_id)
-        if not self._put_mt(item):
-            # 队列满了。先挤草稿；一条草稿都没有（全是定稿，说明翻译已经严重滞后）
-            # 就丢掉最旧的一条——那句大概率早该出而没出，留着只会把后面全堵死。
-            # 注意这里必须只在**没放进去**时补放：原来少了个 else，
-            # 成功入队后还会再 put 一次，同一句翻译被排两遍，队列一半是重复的。
-            if not self._drop_one_draft():
-                try:
-                    self._mtq.get_nowait()
-                except queue.Empty:
-                    return
-            if not self._put_mt(item):
-                return
+        # 上下文在**入队这一刻**定下来（快照模式）；legacy 模式该位为 None，
+        # 出队时仍读旧 deque，请求与旧版一致。
+        item = (
+            row_id,
+            text,
+            False,
+            self._clock(),
+            rev,
+            seg_id or row_id,
+            self._context_snapshot(row_id),
+        )
+        # 逐条对账的第一端：**应译**就登记，不是"入队成功"才登记。
+        # 容量判断在登记之后：否则拒收的键没有 submit，对账里会被算成
+        # `unknown`（凭空出现），"16 发布 + 1 拒收"看起来就不平。
+        bench.note("mt_submit", run=self._run_no, row=row_id, rev=rev)
+        # 满队时**先替换**同一行的可撤回旧版（inbox / held / `_mtq` 里还未开跑的），
+        # 再查容量。原来先查容量再替换：28 条积压时，带条件从句的新版直接被拒，
+        # 旧版排空后上屏——用户看到的是已经被原文否定的那句。
+        if self._replace_obsolete_mt(row_id, text, rev, item):
+            self._mt_inbox_cv.notify()
+            return
+        # 迟到的旧任务单独结案：这一行已经有更新版本在排队，旧稿翻译出来
+        # 也过不了发布核对。直接记终态，不排队、不占容量、不浪费一次调用。
+        if self._has_newer_pending(row_id, rev):
+            self._note_mt_suppressed(row_id, rev, "", reason="stale_source")
+            return
+        # **接纳 = 入队，同一步**：在 `_mt_gate_lock` 内一次完成「查占用 + 追加」，
+        # 不存在“已获准但没位置”的中间态。满了直接显式失败，绝不挤掉已接纳的定稿
+        # （5a）。容量是两级合计：inbox(含 held) 16 + `_mtq` 12。
+        inbox_used = len(self._mt_inbox) + (1 if self._feeder_held is not None else 0)
+        if inbox_used >= MT_INBOX_CAP:
+            self._fail_final(item, "queue_overflow_final_dropped")
+            return
+        self._mt_inbox.append(item)
+        self._mt_inbox_cv.notify()
         # 同一行更早的定稿已经过时：这一行在一句里被切了好几段，
         # 每段都排一条翻译，队列被同一句话自己塞满，最新那句反而最后才轮到。
-        self._prune_obsolete_mt(row_id, text)
+        # 这是**正常取代**，不是队列拒绝；不记失败事件。
+        self._prune_obsolete_mt(row_id, text, rev)
 
-    def _prune_obsolete_mt(self, row_id: int, text: str) -> int:
-        """丢掉同一行里被更完整版本取代的定稿任务。返回丢掉几条。"""
-        with self._mtq.mutex:
-            keep, dropped = [], 0
-            for it in self._mtq.queue:
-                if it[0] == row_id and not it[2] and extends(it[1], text):
-                    dropped += 1
-                    continue
-                keep.append(it)
-            if dropped:
-                self._mtq.queue.clear()
-                self._mtq.queue.extend(keep)
-                self._mtq.not_full.notify_all()
-        return dropped
+    def _fail_final(self, item: tuple, reason: str) -> None:
+        """队列满时定稿没能入队/被挤掉：发一条显式失败，别静默丢。
+
+        `Event("error")` 是现有契约，面板/日志已经会显示；`meta` 里带
+        `row/rev/reason`，离线账本与导出可以按行号+版本对账。
+        草稿不走这里：草稿丢一条只是慢一拍，不算有效定稿。
+        """
+        if len(item) < 5 or (len(item) > 2 and item[2]):
+            return
+        row_id, rev = item[0], item[4]
+        # 拒收必须记账：满队丢定稿是**失败**，不是"被取代"，
+        # 两者混在一起对账就永远平不了。
+        bench.note("mt_reject", run=self._run_no, row=row_id, rev=rev, reason=reason)
+        self._emit(
+            Event(
+                "error",
+                row_id,
+                "翻译队列已满，定稿被丢弃",
+                meta={
+                    "scope": "mt",
+                    "reason": reason,
+                    "row": row_id,
+                    "rev": rev,
+                },
+            )
+        )
+
+    @staticmethod
+    def _is_obsolete(old: tuple, row_id: int, new_rev: int, new_text: str) -> bool:
+        """同行的旧任务是否该被这一版取代。
+
+        **低版本绝不替换高版本**：迟到的旧稿（rev 更小）就算文本更长、就算
+        新稿是它的前缀，也不能挤掉已经排队的新版。反过来，同一句从较长的
+        `rev1` 纠正为较短的 `rev2` 时，`extends(rev2, rev1)` 是成立的——只看
+        前缀就会让 `rev1` 把排队中的 `rev2` 换掉，随后 `rev1` 又被发布检查
+        拦下，排空后这行连译文都没有（A 的并发反例）。
+
+        两条判据（都要求 `new_rev >= old` 的版本号）：
+        * **版本号更新**：中文的条件从句常加在句首，`extends()` 只认句尾续写，
+          只看文本会把"仅当警报解除，阀门保持开启"判成不相关；
+        * **同版本号但文本是续写**：直接调用/测试里 rev 可能相同（未走书稿），
+          这时退回原来的前缀判据，避免把同一条重复排队。
+        """
+        if old[0] != row_id or old[2]:
+            return False
+        if old[4] > new_rev:
+            return False
+        return old[4] < new_rev or extends(old[1], new_text)
+
+    def _has_newer_pending(self, row_id: int, rev: int) -> bool:
+        """同一行是否已经有**更新版本**的待译任务（feeder / inbox / `_mtq`）。"""
+        with self._mt_gate_lock:
+            held = self._feeder_held
+            if held is not None and held[0] == row_id and not held[2] and held[4] > rev:
+                return True
+            for it in self._mt_inbox:
+                if it[0] == row_id and not it[2] and it[4] > rev:
+                    return True
+            with self._mtq.mutex:
+                for it in self._mtq.queue:
+                    if it[0] == row_id and not it[2] and it[4] > rev:
+                        return True
+        return False
+
+    def _mark_superseded(self, old: tuple, new_rev: int) -> None:
+        """记一条"旧版被新版本取代"：正常归宿，不算失败。"""
+        self._mt_superseded.append({"row": old[0], "rev": old[4], "by_rev": new_rev})
+        bench.note(
+            "mt_superseded", run=self._run_no, row=old[0], rev=old[4], by_rev=new_rev
+        )
+
+    def _replace_obsolete_mt(
+        self, row_id: int, text: str, new_rev: int, item: tuple
+    ) -> bool:
+        """在**同一临界区**里把同行的可撤回旧版原地换掉，返回是否换成功。
+
+        三处都要看：feeder 手里的、inbox 里排队的、`_mtq` 里还没被取走的。
+        换掉而不是"丢掉再追加"：队列长度不变，满队时也不会因为"先删后加"
+        中间被别的行插入而丢掉新版。已经在跑的那条撤不回，只能让它跑完，
+        发布前再由版本核对挡住（见 `_mt_loop`）。
+
+        **判定只看版本号，不看文本前缀**：中文的条件从句常加在句首
+        （"仅当警报解除，阀门保持开启"），`extends()` 只认句尾续写，
+        会把这种"更完整的新版"判成不相关，结果新版被拒、旧版上屏。
+        """
+        replaced: tuple | None = None
+        with self._mt_gate_lock:
+            held = self._feeder_held
+            if (
+                held is not None
+                and self._is_obsolete(held, row_id, new_rev, text)
+            ):
+                self._feeder_held = item
+                replaced = held
+            else:
+                for i, it in enumerate(self._mt_inbox):
+                    if self._is_obsolete(it, row_id, new_rev, text):
+                        self._mt_inbox[i] = item
+                        replaced = it
+                        break
+                if replaced is None:
+                    with self._mtq.mutex:
+                        for i, it in enumerate(self._mtq.queue):
+                            if self._is_obsolete(it, row_id, new_rev, text):
+                                self._mtq.queue[i] = item
+                                self._mtq.not_full.notify()
+                                replaced = it
+                                break
+            if replaced is None:
+                return False
+            self._mark_superseded(replaced, new_rev)
+            if len(self._mt_superseded) > 200:
+                del self._mt_superseded[:-200]
+            return True
+
+    def _prune_obsolete_mt(self, row_id: int, text: str, new_rev: int = -1) -> int:
+        """丢掉同一行里被更完整版本取代的定稿任务。返回丢掉几条。
+
+        三处都要扫：旧版本可能还停在 inbox（未转交）、正被 feeder 拿着
+        （`_feeder_held`）、或已在 `_mtq`。撤回 held 时把它置空，feeder 在
+        下一次 put 前会核对身份并放弃——否则旧版本还会被转交，账本漏记。
+        """
+        removed: list[tuple] = []
+        with self._mt_gate_lock:
+            held = self._feeder_held
+            if (
+                held is not None
+                and self._is_obsolete(held, row_id, new_rev, text)
+            ):
+                removed.append(held)
+                self._feeder_held = None
+            if self._mt_inbox:
+                keep: deque[tuple] = deque()
+                for it in self._mt_inbox:
+                    if self._is_obsolete(it, row_id, new_rev, text):
+                        removed.append(it)
+                    else:
+                        keep.append(it)
+                if len(keep) != len(self._mt_inbox):
+                    self._mt_inbox = keep
+            with self._mtq.mutex:
+                keep_q = []
+                for it in self._mtq.queue:
+                    if self._is_obsolete(it, row_id, new_rev, text):
+                        removed.append(it)
+                        continue
+                    keep_q.append(it)
+                # 已在 `_mtq.mutex` 内：不能用 `qsize()`（它会再拿同一把非可重入锁）。
+                if len(keep_q) != len(self._mtq.queue):
+                    self._mtq.queue.clear()
+                    self._mtq.queue.extend(keep_q)
+                    self._mtq.not_full.notify_all()
+        for it in removed:
+            self._mark_superseded(it, new_rev)
+        if len(self._mt_superseded) > 200:
+            del self._mt_superseded[:-200]
+        return len(removed)
 
     def _put_mt(self, item: tuple[int, str, bool, float, int, int]) -> bool:
         try:
@@ -1361,18 +2955,51 @@ class Engine:
         return False
 
     def _enqueue_draft(
-        self, row_id: int, text: str, now: float, rev: int | None = None, seg_id: int | None = None
-    ) -> None:
+        self, row_id: int, text: str, rev: int | None = None, seg_id: int | None = None
+    ) -> bool:
+        with self._mt_gate_lock:
+            if not self._accept_finals and not getattr(
+                self._cb_state, "accepted", False
+            ):
+                self._mt_stale_dropped += 1
+                return False
+            return self._enqueue_draft_locked(row_id, text, rev, seg_id)
+
+    def _enqueue_draft_locked(
+        self, row_id: int, text: str, rev: int | None = None, seg_id: int | None = None
+    ) -> bool:
         """草稿不排队：同一段只留最新的一个。
 
         翻译接口慢（百度 0.5–2 秒/次）时，草稿按 0.45 秒的节奏入队会把 12 格队列
         塞满，后面的草稿全被丢掉，用户看到的是"整句说完才蹦出译文"。
-        这里改成覆盖式：先清掉同段的旧草稿，再放新的——译文本就是"越新越有用"。
+        这里改成统一覆盖：先清掉同段的旧草稿，再放新的——译文本就是"越新越有用"。
+
+        **入队时刻必须取 `self._clock()`**：队列里的时间戳只服务消费端的
+        `wait_ms` 与 `stale_s` 过期判断，两者都用引擎时钟。调用方的 `now` 是
+        **节流时间**，来源随路径不同（实时采集是 `perf_counter()`，回放是
+        按 `block_ms` 推进的合成帧时钟，显示路径还会重取 `perf_counter()`）——
+        它不该、也不能充当 MT 入队时间：一旦与引擎时钟不同源，消费端就会算出
+        负等待，或把还没过期的草稿判成过期。节流仍由 `_maybe_provisional`
+        用调用方 `now` 判断，两笔账各记各的。
         """
+        if self.cfg.mt.provider == "llamacpp" and (
+            self._mt_busy or self._mt_inbox or self._feeder_held is not None or not self._mtq.empty()
+        ):
+            return False
         if rev is None:
             rev = self._book.get(row_id).rev
         self._drop_one_draft(row_id)
-        self._put_mt((row_id, text, True, now, rev, seg_id or row_id))
+        return self._put_mt(
+            (
+                row_id,
+                text,
+                True,
+                self._clock(),
+                rev,
+                seg_id or row_id,
+                self._context_snapshot(row_id),
+            )
+        )
 
     def _roll(self, now: float, cut: bool = False) -> None:
         """超长不落句：强制切一刀，保持字幕持续流动。
@@ -1475,6 +3102,13 @@ class Engine:
                 text = self._asr.accept(block)
             except Exception:
                 break
+            if getattr(self._asr, "uses_server_turns", False):
+                if self._asr.take_sentence_flag():
+                    break
+                if text:
+                    seg.text = text
+                time.sleep(0.05)
+                continue
             if text and len(text) > last_len:
                 seg.text = text
                 last_len = len(text)
@@ -1483,55 +3117,485 @@ class Engine:
                 break       # 已经 0.3 秒没有新字：云端判完了，别再空等
             time.sleep(0.05)
 
-    # ------------------------------------------------------------------ 翻译线程
-    def _mt_loop(self) -> None:
-        while True:
-            try:
-                row_id, text, provisional, t_enq, rev, seg_id = self._mtq.get(timeout=0.1)
-            except queue.Empty:
-                # 停止时不能把已排队的最后一句译文扔掉：队列空了才退
-                if self._stop.is_set():
-                    break
-                continue
-            if not text:
-                continue
-            if provisional and (
-                self._seg is None or self._rows.row_of(self._seg.id) != row_id
+    # ------------------------------------------------------------------ 入站转交
+    def _feeder_step(self) -> bool:
+        """feeder 的一步：把 held 转交出去，或从 inbox 取一条。
+
+        返回 True 表示这一步有进展（转交成功或取到新任务），False 表示
+        当前无事可做（空/满/该退出）。容量等待不在这里：`put_nowait` 是
+        非阻塞的，满了就返回 False，由线程循环在**锁外**短睡重试——
+        拿着 `_mt_gate_lock` 等 `_mtq` 满会挡住所有 ASR 回调（B3 第②步）。
+        转交成功与 `_feeder_held` 清除在同一次短临界区提交（B2）。
+        """
+        with self._mt_gate_lock:
+            # 退出条件：**close 之后**（`_feeder_stop`）且手里/inbox 全空，
+            # 也没有已获准但尚未入队的 ASR 回调。只看 `_stop` 会提前退（B1a）。
+            if (
+                self._feeder_stop.is_set()
+                and not self._mt_inbox
+                and self._feeder_held is None
+                and self._asr_inflight == 0
             ):
-                continue  # 这一行已经收口，临时译文没有意义
-            if provisional and self._has_final_job(row_id):
-                continue
-            # 排队太久才轮到的草稿已经跟不上原文，丢掉比显示更诚实
-            if provisional and time.perf_counter() - t_enq > self.cfg.interim.stale_s:
-                continue
-            # 旁路记"排队多久 / 调用多久"：**只写观测日志，不碰 Event.meta**。
-            # 外部只能看到 final → translation 的混合值，拆不开就只能猜瓶颈。
-            t_deq = time.perf_counter()
+                self._feeder_done.set()
+                return False
+            if self._feeder_held is None:
+                if not self._mt_inbox:
+                    return False
+                self._feeder_held = self._mt_inbox.popleft()
+            item = self._feeder_held
             try:
-                out = self._mt.translate(text, list(self._context))
+                self._mtq.put_nowait(item)
+            except queue.Full:
+                return False
+            self._feeder_held = None
+            return True
+
+    def _mt_feeder_loop(self) -> None:
+        """`_mt_inbox` → `_mtq` 的唯一转交者。"""
+        while True:
+            if self._feeder_step():
+                continue
+            with self._mt_gate_lock:
+                if self._feeder_done.is_set():
+                    return
+                # 等新任务 / 容量 / 停止信号；50ms 回来看一次退出条件。
+                self._mt_inbox_cv.wait(0.05)
+
+    def _take_mt(self, timeout: float = 0.1):
+        """从 `_mtq` 取件，并把 `_mt_busy` 置起来——同一把短锁内提交。
+
+        `get_nowait` 是非阻塞的，所以可以放在 `_mt_gate_lock` 内；等待在
+        锁外轮询。这样「已出队、未计入 inflight」的窗口不存在，
+        `queued_finals + inflight` 不会少一条（任务卡 §2.3-2）。
+        """
+        deadline = time.perf_counter() + max(0.0, timeout)
+        while True:
+            with self._mt_gate_lock:
+                try:
+                    item = self._mtq.get_nowait()
+                except queue.Empty:
+                    item = None
+                else:
+                    self._mt_busy = True
+                    return item
+            if time.perf_counter() >= deadline:
+                return None
+            time.sleep(0.01)
+
+    # ------------------------------------------------------------------ 翻译线程
+    def _close_mt_preview(self, row_id: int, stream_id: int, *, discard: bool = False) -> None:
+        meta = {"stream_end": stream_id}
+        if discard:
+            meta["discard_preview"] = True
+        self._emit(Event("draft_translation", row_id, "", meta=meta))
+
+    def _read_mt_stream(
+        self, row_id: int, seg_id: int, rev: int, provisional: bool, text: str,
+        context: list[tuple[str, str]], terms: list[TermHint] | None, stream_id: int,
+        *, caption: tuple[int, str] | None = None, source_text: str | None = None,
+        paired: bool = False,
+    ) -> str:
+        previous = ""
+        last_at = None
+
+        def on_progress(out: str) -> None:
+            nonlocal previous, last_at
+            now = self._clock()
+            # 首段直接发，后续合并到最多每 80 ms 一次，让 Qt 有时间绘制。
+            if paired or out == previous or (last_at is not None and now - last_at < 0.08):
+                return
+            previous, last_at = out, now
+            self._publish_translation_ex(
+                row_id, out, rev, draft=True, timing_id=seg_id, source_text=source_text or text,
+                stream_id=stream_id,
+                preview_request="caption" if caption else ("draft" if provisional else "final"),
+                caption_index=caption[0] if caption else None,
+                caption_source=caption[1] if caption else "",
+            )
+
+        try:
+            options = {"terms": terms, "on_progress": on_progress}
+            if caption is not None:
+                limit = 6.0 if self.cfg.asr.provider == "google" else LIVE_CAPTION_READ_TIMEOUT_S
+                options["read_timeout_s"] = min(self.cfg.mt.timeout_s, limit)
+            return self._mt.translate_stream(text, context, **options)
+        except Exception:
+            if caption is None:
+                self._close_mt_preview(row_id, stream_id, discard=True)
+            raise
+
+    def _offer_live_caption(self, ev: Event) -> None:
+        units = live_caption_units(ev.text, self.cfg)
+        final = ev.kind == "final" and not ev.meta.get("placeholder")
+        tail = units[-1] if units else ""
+        text = tail if final else stable_prefix(tail)
+        if not final and self.cfg.mt.source_lang == "en" and (last_word := tail_word(text)):
+            if last_word in _EN_COMPOUND_PREFIXES:
+                text = tail.rstrip(".?!")
+            elif open_tail(text + "."):
+                if self.cfg.asr.provider == "google":
+                    # 稀疏草稿可能只回一次，句尾介词不应拦住已说完的长前缀。
+                    while text and open_tail(text + "."):
+                        text = text.rpartition(" ")[0].rstrip(" ,;:")
+                    # The recognizer has already continued beyond this prefix.
+                    # Two complete words are enough for a draft; a lone word waits.
+                    if len(text.split()) < 2:
+                        text = ""
+                else:
+                    text = ""
+        index = len(units) - 1
+        if (self.cfg.asr.provider == "google" and self.cfg.interim.enabled and not final
+                and index > 0 and len(text) < self.cfg.interim.min_chars):
+            index -= 1
+            text = units[index]
+        with self._live_caption_cv:
+            key = (ev.seg_id, ev.meta["vid"])
+            if self._live_caption_done or key < self._live_caption_latest:
+                return
+            self._live_caption_latest = key
+            if not final and (not self.cfg.interim.enabled or len(text) < self.cfg.interim.min_chars):
+                # 句首还短时撤掉上一句等待发送的草稿。
+                old = self._live_caption_job
+                if old and (old.row != ev.seg_id or old.index != index):
+                    self._live_caption_job = None
+                return
+            if not text:
+                return
+            old = self._live_caption_job
+            if (old and old.row == ev.seg_id and old.index == index
+                and old.final and not final and is_prefix_version(text, old.source)):
+                return
+            self._live_caption_job = _LiveCaption(
+                row=ev.seg_id, seg=ev.meta.get("seg", ev.seg_id),
+                rev=ev.meta.get("rev", 0), index=index,
+                source=text, full=ev.text, final=final, queued_at=self._clock(),
+                previous=ev.meta.get("caption_previous") if index == 0 else None,
+            )
+            self._live_caption_cv.notify()
+
+    def _read_live_caption(self, job: _LiveCaption, stream_id: int | None) -> None:
+        try:
+            snapshot = self._context_snapshot(job.row)
+            context = list(snapshot.pairs) if snapshot else list(self._context.copy())
+            request = chain_text(job.previous[1], job.source) if job.previous else job.source
+            with self._mt_gate_lock:
+                self._usage.add_chars(self.cfg.mt.provider, len(request))
+            if stream_id is not None:
+                out = self._read_mt_stream(
+                    job.row, job.seg, job.rev, not job.final, request, context, None,
+                    stream_id, caption=(job.index, job.source), source_text=job.full, paired=bool(job.previous),
+                )
+            else:
+                out = self._mt.translate(request, context)
+            if out:
+                self._publish_translation_ex(
+                    job.row, out, job.rev, draft=True, timing_id=job.seg, source_text=job.full,
+                    preview_request="caption", caption_index=job.index, caption_source=job.source,
+                    caption_only=True, caption_committed=job.final, caption_previous=job.previous,
+                )
+        except Exception as exc:
+            self._emit(Event("error", job.row, str(exc), meta={"scope": "mt", "caption_only": True}))
+        finally:
+            if stream_id is not None:
+                self._close_mt_preview(job.row, stream_id)
+
+    def _live_caption_loop(self) -> None:
+        last: _LiveCaption | None = None
+        interval = self.cfg.interim.interval_s
+        if self.cfg.mt.provider != "deepseek":
+            interval = max(LIVE_CAPTION_INTERVAL_S, interval)
+        while True:
+            with self._live_caption_cv:
+                while True:
+                    wait = self._live_caption_next_at - self._clock()
+                    pending = self._live_caption_job
+                    if self._live_caption_done and (pending is None or not pending.final):
+                        return
+                    if pending is not None and wait <= 0:
+                        break
+                    self._live_caption_cv.wait(wait if pending is not None else None)
+                job, self._live_caption_job = self._live_caption_job, None
+                now = self._clock()
+                if now - job.queued_at > self.cfg.interim.stale_s:
+                    continue
+                if last and (last.row, last.index, last.previous) == (job.row, job.index, job.previous):
+                    if is_prefix_version(job.source, last.source) and (
+                        not job.final or last.final and job.source == last.source
+                    ):
+                        continue
+                stream_id = None
+                if getattr(self._mt, "streaming", False):
+                    self._mt_stream_serial += 1
+                    stream_id = self._mt_stream_serial
+                last = job
+                self._live_caption_next_at = now + interval
+            self._read_live_caption(job, stream_id)
+
+    def _mt_loop(self) -> None:
+        if self._live_caption_done:
+            self._run_mt_jobs()
+            return
+        worker = threading.Thread(target=self._live_caption_loop, name="mt-caption", daemon=True)
+        worker.start()
+        try:
+            self._run_mt_jobs()
+        finally:
+            with self._live_caption_cv:
+                self._live_caption_done = True
+                self._live_caption_cv.notify_all()
+            worker.join()
+
+    def _run_mt_jobs(self) -> None:
+        captioned = not self._live_caption_done
+        while True:
+            if captioned:
+                delay = self._live_caption_history_next_at - self._clock()
+                if delay > 0:
+                    # 等额时尚未取件，队列可以继续用新定稿替换同一行的旧稿。
+                    time.sleep(delay)
+            item = self._take_mt(0.1)
+            if item is None:
+                # 停止时不能把已排队的最后一句译文扔掉：队列空了才退。
+                # 但上游生产者可能还在交付迟到定稿（ASR 回调），必须等
+                # `_mt_exit_ok`（生产者结束 + ASR close 完成）后才能退，
+                # 否则最后一条迟到定稿入队时已无消费者。
+                # 退出判断和“闸门关闭+入队”共用 `_mt_gate_lock`：拿到锁后
+                # 再查一次队列，避免刚判空就被 close 回调补进一条。
+                # feeder 也必须已经退出：它手里/inbox 里可能还有定稿。
+                with self._mt_gate_lock:
+                    # 手动构造的测试引擎可能没有 feeder 线程（单级队列退化），
+                    # 这时不能等 `_feeder_done`；生产 `start()` 一定会建 feeder。
+                    feeder_done = self._feeder_done.is_set() or self._feeder_t is None
+                    if (
+                        self._stop.is_set()
+                        and self._mt_exit_ok.is_set()
+                        and feeder_done
+                        and not self._mt_inbox
+                        and self._feeder_held is None
+                        and self._mtq.empty()
+                        and self._asr_inflight == 0
+                    ):
+                        break
+                continue
+            # 老任务（含 stop 唤醒哨兵）只有 6 位；第 7 位是入队时的上下文快照。
+            # 快照为 None = 没开快照模式，沿用出队时读旧 deque 的老行为。
+            row_id, text, provisional, t_enq, rev, seg_id = item[:6]
+            ctx = item[6] if len(item) > 6 else None
+            if not text:
+                # 哨兵/空任务：这也是"已出队"，在途必须复位，否则停机排空
+                # 会一直看到 inflight=1，等到超时才肯收尾。
+                self._mt_busy = False
+                self._fail_mt(row_id, rev, "empty_text", draft=provisional)
+                continue
+            t_deq = self._clock()
+            if provisional and self.cfg.mt.provider == "llamacpp":
+                with self._mt_gate_lock:
+                    if self._mt_inbox or self._feeder_held is not None or not self._mtq.empty():
+                        self._mt_busy = False
+                        continue
+            if provisional and self._book.get(row_id).sealed:
+                # 这一行已经封口（云端不会再续写）→ 草稿上不了屏，别再花钱调接口。
+                # **不能按"当前段换了行"判**：一行可能横跨好几个 VAD 段，
+                # 段一换就丢掉草稿，正好丢在说话中间。
+                self._mt_busy = False
+                continue
+            # **不要因为同一行有定稿在排队就丢掉草稿**：定稿翻译要 1–2 秒，
+            # 这期间屏幕上什么都没有，正是用户说的"非要等一句话结束才翻译"。
+            # iTour 的 654 就是"临时译文先上屏"；草稿与定稿在 Line 里各有归属，
+            # 定稿到达后自然会盖掉草稿，不需要在这里提前让路。
+            # 排队太久才轮到的草稿已经跟不上原文，丢掉比显示更诚实
+            if provisional and self._clock() - t_enq > self.cfg.interim.stale_s:
+                self._mt_busy = False
+                continue
+            # 旁路记"排队多久 / 准备多久 / 调用多久"：**只写观测日志，不碰 Event.meta**。
+            # 外部只能看到 final → translation 的混合值，拆不开就只能猜瓶颈。
+            supports_ctx = bool(getattr(self._mt, "supports_context", False))
+            # 快照模式用入队那一刻的内容；legacy 仍读旧 deque（行为不变）。
+            # `_context` 只由本线程在终译成功后追加，任务执行期间不会变。
+            if ctx is None:
+                if self._ctxw is None:
+                    context = list(self._context)
+                    ctx_state = "legacy"
+                else:
+                    # 快照模式但 provider 不吃上下文：不给，也不退回旧 deque
+                    context = []
+                    ctx_state = "unsupported"
+            elif ctx.scope != self._ctx_scope():
+                # 入队后跨了会话/语种：旧方向的句子一句都不发，但**照常翻译**，
+                # 不能因此丢掉定稿，也不能把 legacy 的 deque 混进来。
+                context = []
+                ctx_state = "scope_mismatch"
+            else:
+                context = list(ctx.pairs)
+                ctx_state = "ok" if context else "empty"
+            ctx_sent = len(context) if supports_ctx else 0
+            # 因字符预算被丢掉的上文条数（待译正文从不受预算影响）
+            ctx_trimmed = ctx.trimmed if (ctx is not None and supports_ctx) else 0
+            plan = None
+            t_prep_done = t_deq
+            if not provisional and self._glossary is not None:
+                # 术语只在定稿注入：草稿每 0.45s 一次，带上术语块会推高首译延迟。
+                # 截断/冲突都记在 bench，不阻断这句翻译。
+                try:
+                    limit = max(1, min(32, int(self.cfg.mt.glossary_limit or 8)))
+                except (TypeError, ValueError):
+                    limit = 8
+                plan = plan_injection(
+                    self._glossary,
+                    text,
+                    src_lang=self._source_lang() or "auto",
+                    dst_lang=self.cfg.mt.target_lang or "auto",
+                    domain=(str(self.cfg.mt.glossary_domain or "").strip() or None),
+                    limit=limit,
+                    provider_mode=getattr(self._mt, "glossary_mode", "none"),
+                )
+                t_prep_done = self._clock()
+                prepare_ms = (t_prep_done - t_deq) * 1000
+                bench.note(
+                    "mt_glossary",
+                    **glossary_bench_fields(
+                        plan,
+                        row=row_id,
+                        seg=seg_id,
+                        provider=getattr(self._mt, "name", ""),
+                        context_sent=ctx_sent,
+                        prepare_ms=prepare_ms,
+                    ),
+                )
+            # 调用起止直接取时钟：log 构造/写盘发生在 prep_done 与 call_start 之间，
+            # 只进 overhead，不会混进 call_ms。
+            # 字符计量放在**真正调用前**：入队后被挤掉/过期的草稿没有送给
+            # provider，不能算一次翻译调用（P4-07-A）。
+            with self._mt_gate_lock:
+                self._usage.add_chars(getattr(self._mt, "name", self.cfg.mt.provider), len(text))
+            self._mt_busy = True
+            t_call_start = self._clock()
+            if captioned:
+                interval = (self.cfg.interim.interval_s if self.cfg.mt.provider == "deepseek"
+                            else LIVE_CAPTION_HISTORY_INTERVAL_S)
+                self._live_caption_history_next_at = t_call_start + interval
+            stream_id = None
+            terms = list(plan.hints) if plan is not None and plan.hints else None
+            try:
+                if getattr(self._mt, "streaming", False) and not captioned:
+                    self._mt_stream_serial += 1
+                    stream_id = self._mt_stream_serial
+                if stream_id is not None:
+                    out = self._read_mt_stream(
+                        row_id, seg_id, rev, provisional, text, context,
+                        terms, stream_id,
+                    )
+                elif plan is not None and plan.hints:
+                    out = self._mt.translate(text, context, terms=list(plan.hints))
+                else:
+                    out = self._mt.translate(text, context)
+                t_call_end = self._clock()
             except TranslationError as e:
-                self._note_mt(row_id, seg_id, rev, provisional, t_enq, t_deq, False)
+                t_call_end = self._clock()
+                self._note_mt(
+                    row_id, seg_id, rev, provisional, t_enq, t_deq,
+                    t_prep_done, t_call_start, t_call_end, False,
+                    in_len=len(text),
+                    context_sent=ctx_sent,
+                    context_state=ctx_state,
+                    context_trimmed=ctx_trimmed,
+                )
+                self._mt_busy = False
+                self._fail_mt(row_id, rev, type(e).__name__, draft=provisional)
                 self._emit(Event("error", seg_id, str(e), meta={"scope": "mt"}))
                 continue
             except Exception as e:
-                self._note_mt(row_id, seg_id, rev, provisional, t_enq, t_deq, False)
+                t_call_end = self._clock()
+                self._note_mt(
+                    row_id, seg_id, rev, provisional, t_enq, t_deq,
+                    t_prep_done, t_call_start, t_call_end, False,
+                    in_len=len(text),
+                    context_sent=ctx_sent,
+                    context_state=ctx_state,
+                    context_trimmed=ctx_trimmed,
+                )
+                self._mt_busy = False
+                self._fail_mt(row_id, rev, type(e).__name__, draft=provisional)
                 self._emit(Event("error", seg_id, f"{type(e).__name__}: {e}", meta={"scope": "mt"}))
                 continue
-            self._note_mt(row_id, seg_id, rev, provisional, t_enq, t_deq, bool(out), len(out or ""))
+            self._note_mt(
+                row_id, seg_id, rev, provisional, t_enq, t_deq,
+                t_prep_done, t_call_start, t_call_end, bool(out), len(out or ""),
+                in_len=len(text),
+                context_sent=ctx_sent,
+                context_state=ctx_state,
+                context_trimmed=ctx_trimmed,
+            )
+            # 在途状态要**覆盖到这条作业真正结案**（发布/失败/同文），
+            # 否则停机排空会在"调用已返回、还没发布"的缝里看到 inflight=0，
+            # 提前判 drained，最后一条译文被丢。
             if not out:
+                if stream_id is not None:
+                    self._close_mt_preview(row_id, stream_id, discard=True)
+                self._mt_busy = False
+                self._fail_mt(row_id, rev, "empty_output", draft=provisional)
                 continue
 
             # 该不该显示由 Line 决定：草稿不能盖终稿、旧版本不能盖新版本、
             # 封口之后不再接受草稿。这里只管发。
-            if not self._publish_translation(
-                row_id, out, rev, draft=provisional, timing_id=seg_id
-            ):
+            # **原文版本核对与受理在同一把行锁里**：满队时新版可能被拒、或新版
+            # 还在排队，这条旧版译文一旦上屏，观众看到的就是已被原文否定的那句
+            # （"阀门保持开启" 没有 "仅当警报解除"）。核对与写入分开做的话，
+            # 中间原文再长一版，旧译文照样会过检查（A 的第二个并发反例）。
+            ok, reason = self._publish_translation_ex(
+                row_id, out, rev, draft=provisional, timing_id=seg_id,
+                # 草稿同样带送译快照：草稿也可能在原文改写后才回来，
+                # 只靠"草稿不核对"会把它贴到已经不是同一句的正文上。
+                source_text=text,
+            )
+            if stream_id is not None:
+                self._close_mt_preview(row_id, stream_id, discard=not ok)
+            if not ok:
+                self._mt_busy = False
+                if not provisional:
+                    self._note_mt_suppressed(row_id, rev, out, reason=reason)
                 continue
             if provisional:
+                self._mt_busy = False
                 continue
 
+            # 旧 deque 仍然维护：legacy 模式靠它取上下文；snapshot 模式不读它，
+            # 但保留追加的代价只有一次 append，切回 legacy 时不会突然断档。
             self._context.append((text, out))
             self._settle(seg_id, out)
+            self._mt_busy = False
+
+    def _fail_mt(self, row_id: int, rev: int, reason: str, *, draft: bool = False) -> None:
+        """翻译作业没有产出：记终态。
+
+        **草稿和定稿必须分开记**：草稿从来没进过 `_mt_inbox`，没有 `mt_submit`；
+        给它记 `mt_fail` 会在对账里变成"未知结案"，把一次草稿失败算成定稿拒收。
+        草稿失败只作诊断（`mt_draft_fail`），不进定稿账本。
+        """
+        kind = "mt_draft_fail" if draft else "mt_fail"
+        bench.note(kind, run=self._run_no, row=row_id, rev=rev, reason=reason)
+
+    def _note_mt_suppressed(
+        self, row_id: int, rev: int, out: str, *, reason: str = ""
+    ) -> None:
+        """定稿跑完但没能上屏：区分"同文去重"和"版本过期"。
+
+        两种都是**正常终态**，不是失败：同文去重说明这一行已经是这句译文；
+        版本过期说明用户已经看到更新的版本。不记的话，提交过的键没有归宿，
+        对账会把它们报成失踪。
+        """
+        # 受理被挡时的理由码直接决定终态，不再靠"当前译文是否等于这条"去猜：
+        # 原文已被取代（stale_source）与同文去重（same_text）是两回事，
+        # 混成一条会把"条件从句丢了"的旧版记成"正常去重"。
+        if reason == "same_text":
+            kind = "mt_dup"
+        elif reason in ("stale_source", "older_rev", "after_final_draft"):
+            kind = "mt_drop_stale"
+        else:
+            line = self._book.get(row_id)
+            cur = (line.translation or "").strip()
+            kind = "mt_dup" if cur and cur == (out or "").strip() else "mt_drop_stale"
+        bench.note(kind, run=self._run_no, row=row_id, rev=rev)
 
     def _note_mt(
         self,
@@ -1541,32 +3605,121 @@ class Engine:
         draft: bool,
         t_enq: float,
         t_deq: float,
+        t_prep_done: float,
+        t_call_start: float,
+        t_call_end: float,
         ok: bool,
         out_len: int = 0,
+        in_len: int = 0,
+        *,
+        context_sent: int = 0,
+        context_state: str = "",
+        context_trimmed: int = 0,
     ) -> None:
-        """旁路记录一条翻译作业：排队多久、调用多久、成没成。
+        """旁路记录一条翻译作业：排队 / 准备 / 日志开销 / 调用四段。
 
-        **不改进程内事件契约**——`translation` 事件的 `meta` 一个键都不加，
-        UI 与现有测试看到的仍是原来那一份。`bench` 关闭时这里是一次 `if` 返回。
+        **直接取时刻相减，不再用"总耗时减准备"反推排队**；四段之和与总耗时的
+        差额写 `closure_ms`。任一段为负都记 `timing_error` 并发异常事件，**不截零**。
+        **不改进程内事件契约**——`translation` 事件的 `meta` 一个键都不加。
         """
+        wait_ms = (t_deq - t_enq) * 1000
+        prepare_ms = (t_prep_done - t_deq) * 1000
+        overhead_ms = (t_call_start - t_prep_done) * 1000
+        call_ms = (t_call_end - t_call_start) * 1000
+        total_ms = (t_call_end - t_enq) * 1000
+        closure_ms = total_ms - (wait_ms + prepare_ms + overhead_ms + call_ms)
+
+        negative = [
+            name
+            for name, value in (
+                ("wait", wait_ms),
+                ("prepare", prepare_ms),
+                ("overhead", overhead_ms),
+                ("call", call_ms),
+            )
+            if value < -1e-6
+        ]
+        if negative:
+            timing_error = "negative:" + ",".join(negative)
+        elif abs(closure_ms) > 0.05:
+            timing_error = f"closure:{closure_ms:.3f}ms"
+        else:
+            timing_error = ""
+        if timing_error:
+            self._emit(
+                Event(
+                    "error",
+                    seg_id,
+                    f"翻译计时异常：{timing_error}",
+                    meta={"scope": "mt"},
+                )
+            )
+
         bench.note(
             "mt",
             row=row_id,
             seg=seg_id,
             rev=rev,
             draft=bool(draft),
-            wait_ms=round((t_deq - t_enq) * 1000, 1),
-            call_ms=round((time.perf_counter() - t_deq) * 1000, 1),
+            wait_ms=round(wait_ms, 1),
+            prepare_ms=round(prepare_ms, 1),
+            overhead_ms=round(overhead_ms, 1),
+            call_ms=round(call_ms, 1),
+            total_ms=round(total_ms, 1),
+            closure_ms=round(closure_ms, 3),
+            timing_error=timing_error,
             ok=bool(ok),
             out_len=out_len,
+            # 实发待译字符数：费用按这个累加，不用 out_len 反推
+            in_len=in_len,
+            # 实际带上的上下文条数与状态：核对快照/开关/作用域是否生效
+            context_sent=context_sent,
+            context_state=context_state,
+            context_trimmed=context_trimmed,
         )
 
-    def _has_final_job(self, row_id: int) -> bool:
-        with self._mtq.mutex:
-            return any(i[0] == row_id and not i[2] for i in self._mtq.queue)
-
     # ------------------------------------------------------------------ 事件
+    def _note_caption_row(self, ev: Event) -> Event | None:
+        """Tag adjacent English rows, including a first final arriving behind the next partial."""
+        if ev.kind not in ("partial", "final", "retract") or caption_unit_sentences(self.cfg) != 2:
+            return None
+        with self._publish_lock:
+            head, tail = self._caption_head, self._caption_tail
+            ev.meta.setdefault("link", self._link_no)
+            if tail is None or ev.seg_id > tail.seg_id:
+                # A row already paired with its predecessor cannot start another pair.
+                head = tail if tail and not tail.meta.get("caption_previous") else None
+                self._caption_head = head
+                tail = None
+            updating_head = head is not None and ev.seg_id == head.seg_id
+            old = head if updating_head else tail
+            if old and ev.seg_id != old.seg_id:
+                return None
+            if old and ev.kind != "retract" and ev.meta.get("vid", 0) < old.meta.get("vid", 0):
+                return None
+            if updating_head:
+                self._caption_head = head = ev
+            else:
+                self._caption_tail = tail = ev
+            if (not head or not tail or head.kind != "final" or head.meta.get("placeholder")
+                    or tail.kind == "retract" or head.meta.get("link") != tail.meta.get("link")
+                    or not ends_with_sentence(head.text) or not single_caption_sentence(head.text)
+                    or not single_caption_sentence(tail.text)):
+                return None
+            previous = (head.seg_id, head.text)
+            if updating_head:
+                # A delivered event may already be on the GUI queue. Copy its metadata
+                # for the refreshed MT request, and tell the views via the new head event.
+                ev.meta["caption_next"] = tail.seg_id
+                tail = Event(tail.kind, tail.seg_id, tail.text, tail.t,
+                             {**tail.meta, "caption_previous": previous})
+                self._caption_tail = tail
+                return tail
+            ev.meta["caption_previous"] = previous
+            return None
+
     def _emit(self, ev: Event) -> None:
+        caption_update = self._note_caption_row(ev)
         # 错误必须留痕：无窗口启动时这些提示只在上飘一下就没了，事后没法查。
         # 写进 logs/app.log（stdout 已被 _ensure_streams 重定向）。
         if ev.kind == "error":
@@ -1579,3 +3732,5 @@ class Engine:
             self._on_event(ev)
         except Exception:
             pass
+        if not self._live_caption_done and ev.kind in ("partial", "final") and "vid" in ev.meta:
+            self._offer_live_caption(caption_update or ev)

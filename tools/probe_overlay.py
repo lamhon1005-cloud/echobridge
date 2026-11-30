@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from echobridge.audio.util import load_wav  # noqa: E402
 from echobridge.config import AppConfig  # noqa: E402
+from echobridge.drain import stop_and_wait
 from echobridge.engine import Engine  # noqa: E402
 from echobridge.events import Event  # noqa: E402
 from echobridge.ui.overlay import Overlay  # noqa: E402
@@ -128,7 +129,7 @@ def main() -> int:
     app.processEvents()
     log.append(f"{time.perf_counter()-t0:6.2f}s [收尾] {describe(ov)}")
     ov.grab().save(str(out / "final.png"))
-    eng.stop()
+    stop_and_wait(eng)
 
     text = "\n".join(x_ if isinstance(x_, str) else f"[{x_.kind}]" for x_ in log)
     (out / "trace.txt").write_text(text, encoding="utf-8")

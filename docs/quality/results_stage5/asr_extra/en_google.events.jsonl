@@ -1,0 +1,53 @@
+{"t": 6.745, "kind": "partial", "seg_id": 1, "text": "Northwind Capital raised its series B at a $1.2 billion valuation.", "meta": {"seg": 1}}
+{"t": 7.045, "kind": "final", "seg_id": 1, "text": "Northwind Capital raised its series B at a $1.2 billion valuation.", "meta": {"rev": 1, "closed": true, "dur_s": 6.26, "finalize_ms": 0.0, "seg": 1}}
+{"t": 8.699, "kind": "final", "seg_id": 2, "text": "18% year over year", "meta": {"rev": 1, "closed": false, "dur_s": 0.48, "finalize_ms": 1155.1, "seg": 2}}
+{"t": 8.805, "kind": "sealed", "seg_id": 1, "text": "Northwind Capital raised its series B at a $1.2 billion valuation.", "meta": {"rev": 1}}
+{"t": 10.845, "kind": "sealed", "seg_id": 2, "text": "18% year over year", "meta": {"rev": 1}}
+{"t": 16.626, "kind": "final", "seg_id": 2, "text": "18% year over year If the gross margin falls below 30%, the company will delay its Frankfurt listing.", "meta": {"rev": 2, "closed": true, "dur_s": 4.98, "finalize_ms": 1881.5, "seg": 3}}
+{"t": 18.945, "kind": "sealed", "seg_id": 2, "text": "18% year over year If the gross margin falls below 30%, the company will delay its Frankfurt listing.", "meta": {"rev": 2}}
+{"t": 20.885, "kind": "partial", "seg_id": 4, "text": "The fund did not increase its real estate exposure.", "meta": {"seg": 4}}
+{"t": 23.104, "kind": "final", "seg_id": 4, "text": "The fund did not increase its real estate exposure.", "meta": {"rev": 1, "closed": true, "dur_s": 5.86, "finalize_ms": 280.3, "seg": 4}}
+{"t": 25.025, "kind": "sealed", "seg_id": 4, "text": "The fund did not increase its real estate exposure.", "meta": {"rev": 1}}
+{"t": 26.004, "kind": "partial", "seg_id": 5, "text": "Move 240 million yuan into healthcare.", "meta": {"seg": 5}}
+{"t": 30.004, "kind": "partial", "seg_id": 5, "text": "Move 240 million yuan into healthcare. Third quarter revenue reached 860 million yuan.", "meta": {"seg": 5}}
+{"t": 31.324, "kind": "final", "seg_id": 5, "text": "Move 240 million yuan into healthcare. Third quarter revenue reached 860 million yuan.", "meta": {"rev": 1, "closed": true, "dur_s": 6.26, "finalize_ms": 0.0, "seg": 5}}
+{"t": 32.264, "kind": "partial", "seg_id": 6, "text": "down 4.2% quarter over quarter", "meta": {"seg": 6}}
+{"t": 33.025, "kind": "final", "seg_id": 6, "text": "down 4.2% quarter over quarter", "meta": {"rev": 1, "closed": false, "dur_s": 1.4, "finalize_ms": 281.2, "seg": 6}}
+{"t": 33.105, "kind": "sealed", "seg_id": 5, "text": "Move 240 million yuan into healthcare. Third quarter revenue reached 860 million yuan.", "meta": {"rev": 1}}
+{"t": 33.947, "kind": "final", "seg_id": 6, "text": "down 4.2% quarter over quarter net income was flat.", "meta": {"rev": 2, "closed": true, "dur_s": 1.4, "finalize_ms": 1202.8, "seg": 6}}
+{"t": 37.144, "kind": "sealed", "seg_id": 6, "text": "down 4.2% quarter over quarter net income was flat.", "meta": {"rev": 2}}
+{"t": 41.264, "kind": "partial", "seg_id": 8, "text": "Management expects capital expenditure of about 1.5 billion yuan next year.", "meta": {"seg": 8}}
+{"t": 42.465, "kind": "final", "seg_id": 8, "text": "Management expects capital expenditure of about 1.5 billion yuan next year.", "meta": {"rev": 1, "closed": true, "dur_s": 0.92, "finalize_ms": 280.6, "seg": 8}}
+{"t": 43.224, "kind": "sealed", "seg_id": 7, "text": "", "meta": {"rev": 0}}
+{"t": 43.806, "kind": "final", "seg_id": 8, "text": "Management expects capital expenditure of about 1.5 billion yuan next year. 1/3 of it for data centers.", "meta": {"rev": 2, "closed": true, "dur_s": 0.92, "finalize_ms": 1622.5, "seg": 8}}
+{"t": 47.264, "kind": "sealed", "seg_id": 8, "text": "Management expects capital expenditure of about 1.5 billion yuan next year. 1/3 of it for data centers.", "meta": {"rev": 2}}
+{"t": 50.224, "kind": "partial", "seg_id": 9, "text": "The deal still requires antitrust review and must close by March 2027.", "meta": {"seg": 9}}
+{"t": 50.224, "kind": "final", "seg_id": 9, "text": "The deal still requires antitrust review and must close by March 2027.", "meta": {"rev": 1, "closed": false, "dur_s": 5.54, "finalize_ms": 280.3, "seg": 9}}
+{"t": 51.156, "kind": "final", "seg_id": 9, "text": "The deal still requires antitrust review and must close by March 2027. The deal still requires antitrust review and must close by March 2027 at the latest.", "meta": {"rev": 2, "closed": true, "dur_s": 5.54, "finalize_ms": 1212.3, "seg": 9}}
+{"t": 53.325, "kind": "sealed", "seg_id": 9, "text": "The deal still requires antitrust review and must close by March 2027. The deal still requires antitrust review and must close by March 2027 at the latest.", "meta": {"rev": 2}}
+{"t": 55.404, "kind": "partial", "seg_id": 10, "text": "Patients took 20 mg daily and", "meta": {"seg": 10}}
+{"t": 57.425, "kind": "final", "seg_id": 10, "text": "Patients took 20 mg daily and", "meta": {"rev": 1, "closed": false, "dur_s": 4.92, "finalize_ms": 281.3, "seg": 10}}
+{"t": 59.385, "kind": "sealed", "seg_id": 10, "text": "Patients took 20 mg daily and", "meta": {"rev": 1}}
+{"t": 59.785, "kind": "partial", "seg_id": 10, "text": "Patients took 20 mg daily and LDL was rechecked after 12 weeks.", "meta": {"seg": 11}}
+{"t": 63.425, "kind": "partial", "seg_id": 10, "text": "Patients took 20 mg daily and LDL was rechecked after 12 weeks. The therapy did not significantly reduce mortality.", "meta": {"seg": 11}}
+{"t": 65.585, "kind": "final", "seg_id": 10, "text": "Patients took 20 mg daily and LDL was rechecked after 12 weeks. The therapy did not significantly reduce mortality.", "meta": {"rev": 2, "closed": true, "dur_s": 6.26, "finalize_ms": 0.0, "seg": 11}}
+{"t": 66.891, "kind": "final", "seg_id": 12, "text": "But it shortened hospital stays by 1.8 days.", "meta": {"rev": 1, "closed": true, "dur_s": 0.0, "finalize_ms": 1387.1, "seg": 12}}
+{"t": 67.484, "kind": "sealed", "seg_id": 10, "text": "Patients took 20 mg daily and LDL was rechecked after 12 weeks. The therapy did not significantly reduce mortality.", "meta": {"rev": 2}}
+{"t": 69.504, "kind": "sealed", "seg_id": 12, "text": "But it shortened hospital stays by 1.8 days.", "meta": {"rev": 1}}
+{"t": 75.565, "kind": "sealed", "seg_id": 13, "text": "", "meta": {"rev": 0}}
+{"t": 76.405, "kind": "partial", "seg_id": 14, "text": "The dose is recommended only for patients with normal kidney function who are 75 or younger.", "meta": {"seg": 14}}
+{"t": 81.444, "kind": "final", "seg_id": 14, "text": "The dose is recommended only for patients with normal kidney function who are 75 or younger.", "meta": {"rev": 1, "closed": true, "dur_s": 6.26, "finalize_ms": 0.0, "seg": 14}}
+{"t": 81.564, "kind": "partial", "seg_id": 15, "text": "Imaging showed the lesion shrank from 3.2 cm to 1.9 cm.", "meta": {"seg": 15}}
+{"t": 82.244, "kind": "final", "seg_id": 15, "text": "Imaging showed the lesion shrank from 3.2 cm to 1.9 cm.", "meta": {"rev": 1, "closed": true, "dur_s": 0.5, "finalize_ms": 280.3, "seg": 15}}
+{"t": 83.664, "kind": "sealed", "seg_id": 14, "text": "The dose is recommended only for patients with normal kidney function who are 75 or younger.", "meta": {"rev": 1}}
+{"t": 85.685, "kind": "sealed", "seg_id": 15, "text": "Imaging showed the lesion shrank from 3.2 cm to 1.9 cm.", "meta": {"rev": 1}}
+{"t": 85.784, "kind": "partial", "seg_id": 15, "text": "Imaging showed the lesion shrank from 3.2 cm to 1.9 cm with no new metastases", "meta": {"seg": 16}}
+{"t": 90.044, "kind": "partial", "seg_id": 15, "text": "Imaging showed the lesion shrank from 3.2 cm to 1.9 cm with no new metastases The new inference chip cuts power by 35% and raises throughput to 1,000", "meta": {"seg": 16}}
+{"t": 90.425, "kind": "final", "seg_id": 15, "text": "Imaging showed the lesion shrank from 3.2 cm to 1.9 cm with no new metastases The new inference chip cuts power by 35% and raises throughput to 1,000", "meta": {"rev": 2, "closed": true, "dur_s": 6.26, "finalize_ms": 0.0, "seg": 16}}
+{"t": 93.765, "kind": "sealed", "seg_id": 15, "text": "Imaging showed the lesion shrank from 3.2 cm to 1.9 cm with no new metastases The new inference chip cuts power by 35% and raises throughput to 1,000", "meta": {"rev": 2}}
+{"t": 93.765, "kind": "sealed", "seg_id": 17, "text": "", "meta": {"rev": 0}}
+{"t": 94.864, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by 35% and raises throughput to 1200 tokens per second per card.", "meta": {"seg": 18}}
+{"t": 97.144, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by 35% and raises throughput to 1200 tokens per second per card. If latency exceeds 200 milliseconds, the", "meta": {"seg": 18}}
+{"t": 99.424, "kind": "final", "seg_id": 18, "text": "The new inference chip cuts power by 35% and raises throughput to 1200 tokens per second per card. If latency exceeds 200 milliseconds, the", "meta": {"rev": 1, "closed": false, "dur_s": 5.68, "finalize_ms": 280.5, "seg": 18}}
+{"t": 100.329, "kind": "final", "seg_id": 18, "text": "The new inference chip cuts power by 35% and raises throughput to 1200 tokens per second per card. If latency exceeds 200 milliseconds, the System automatically falls back to the previous model.", "meta": {"rev": 2, "closed": true, "dur_s": 5.68, "finalize_ms": 1184.6, "seg": 18}}
+{"t": 101.907, "kind": "sealed", "seg_id": 18, "text": "The new inference chip cuts power by 35% and raises throughput to 1200 tokens per second per card. If latency exceeds 200 milliseconds, the System automatically falls back to the previous model.", "meta": {"rev": 2}}

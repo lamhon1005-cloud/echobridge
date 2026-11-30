@@ -1,0 +1,6 @@
+dc029b657b4373bc37dbdd410090762346393a4e3e6ac82b0d9a8af151eb0f62  src/echobridge/eval/data/fin.jsonl
+7f3e67c630bda87bd6be62907eb3bd0e4c1730cffd80f455faf73ab27aec6f60  src/echobridge/eval/data/med.jsonl
+d61e50a8f40e4f5da1f432fb460b52cd5d9ca1627fa0ff64561917a13e187cf8  src/echobridge/eval/data/tech.jsonl
+c94b4321c85b8a58a7bd559d7c7d4917f28b9ff82f4c44bf64ee2fc203f32f0b  src/echobridge/eval/data/probes.jsonl
+6aaa571e8721dd02b1440ac8675fd5d934f5747ab98f0b1bf7e4f549e480f2ff  src/echobridge/eval/dataset.py
+b661e207fda9097bc95536e3e0f2d009cbd6bd43c06eb7e48aaf271751264f30  docs/quality/STAGE4_P4-02_SPEC.md

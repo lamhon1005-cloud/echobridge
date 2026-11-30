@@ -18,7 +18,7 @@ v2 与 v1 的结构差异（记在这里省得翻文档）：
   - 语言是复数 language_codes。
   - 解码要显式给 explicit_decoding_config，或交给 auto_decoding_config 自动探测。
   - 首帧带 recognizer + streaming_config，后续帧只带 audio（不是 audio_content）。
-  - v2 是区域化服务：chirp_3 只在 us / eu 可用，global 只认 long。
+  - v2 按区域提供模型，设置页列出本项目验证过的组合。
 
 区域端点：location 不是 global 时走 {location}-speech.googleapis.com。
 """
@@ -28,13 +28,19 @@ from __future__ import annotations
 import json
 import os
 import queue
+import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 import numpy as np
 
+from ..audio.util import _ffmpeg_exe
 from ..config import AsrConfig, GoogleConfig
-from .base import append_piece
+from ..netprobe import grpc_proxy_options, host_of
+from .base import join_text
 
 # 语种映射。普通话必须写 cmn-Hans-CN——zh-CN 在 Google 上不是合法语言代码。
 LOCALE = {
@@ -54,11 +60,48 @@ STREAM_ROTATE_S = 280.0
 SILENCE_POLL_S = 0.3
 
 
+@dataclass
+class _Turn:
+    seg: int
+    audio: queue.Queue = field(default_factory=queue.Queue)
+    started: bool = False
+    closed: bool = False
+    claimed: bool = False
+    finished: bool = False
+    last_preview_at: float = 0.0
+    delivered: bool = False
+    confirmed: str = ""
+    partial: str = ""
+    preview_prefix: str = ""
+    short_mandarin: bool = False
+    last_offset: float = 0.0
+    incomplete: bool = False
+    pcm: bytearray | None = field(default=None, repr=False)
+
+    def text(self) -> str:
+        return _join(_join(self.confirmed, self.preview_prefix), self.partial)
+
+
+def _join(head: str, tail: str) -> str:
+    # Google V2 results describe consecutive audio. Repeated spoken words count.
+    if not head or not tail or tail[0] in ".,!?;:，。！？；：、":
+        return head + tail
+    return join_text([head, tail])
+
+
+def _fills_short_gap(prior: str, candidate: str) -> bool:
+    words = "".join(ch for ch in candidate if ch.isalnum())
+    if len(words) < len(prior) + max(4, len(prior) // 5):
+        return False
+    if not prior:
+        return True
+    matches = SequenceMatcher(None, prior, words, autojunk=False).get_matching_blocks()
+    return max(m.size for m in matches) >= min(3, len(prior)) and sum(m.size for m in matches) >= 0.68 * len(prior)
+
+
 class GoogleGrpcAsr:
     name = "google"
-    # 水位线是"按字符数"的，而云端会改写假设：句中硬切偶尔会漏一个字，
-    # 所以主面板的「分段」秒数只对百度开放，这里保持按云端定稿切。
-    # 服务端自己按语义断句；chirp_3 本来就不靠本地强切
+    independent_segments = True
     preferred_max_segment_s = 30.0
 
     def __init__(self, asr: AsrConfig, cfg: GoogleConfig, on_error=None) -> None:
@@ -86,29 +129,32 @@ class GoogleGrpcAsr:
         )
         self._client = self._make_client()
 
-        # 600 帧 ≈ 12 秒缓冲。实测 short@global 偶尔消费慢于实时，
-        # 队列太小会丢音频（丢帧=丢内容），宁可多留点余量。
-        self._q: queue.Queue = queue.Queue(maxsize=600)
+        self._init_turns()
+        # 新句可以立即开始识别，上一句的尾包仍可在另一条 RPC 上返回。
+        self._threads = [threading.Thread(target=self._run, name=f"g-v2-{i}", daemon=True)
+                         for i in range(2)]
+        for worker in self._threads:
+            worker.start()
+
+    def _new_turn(self, seg: int) -> _Turn:
+        lang = LOCALE.get(self.cfg.language, self.cfg.language)
+        short_mandarin = self.cfg.model == "short" and lang == "cmn-Hans-CN"
+        return _Turn(seg, short_mandarin=short_mandarin, pcm=bytearray() if short_mandarin else None)
+
+    def _init_turns(self) -> None:
+        self._turn = self._new_turn(0)
+        self._jobs = queue.Queue()
+        self._slots = threading.BoundedSemaphore(600)
         self._dropped = 0
         self._lock = threading.Lock()
-        self._partial = ""
-        self._final = ""
-        # 已经上屏的 partial。Google 的假设会被模型反复改写，改短时字幕就缩回去，
-        # 观感是"一直在闪"。这里记最长的版本，只允许向前不倒退。
-        self._shown = ""
-        # 非阻塞落句：`take_final` 交出的那一刻把这一段的文本记进 `_late`，
-        # 之后云端再补的 final 一律按增量接在它后面，走 sink 原地改写。
-        # 没有这套，落句之后到达的 final 会被 `reset()` 清掉——
-        # 表现就是"最后一句永远不出"（原来走同步 `result()`，正是这个毛病）。
-        self._seg = 0
-        self._claimed: set[int] = set()
-        self._late: dict[int, str] = {}
         self._sink = None
+        self._pending_sink = None
+        self._pending_finals: set[int] = set()
+        self._extra_audio_s = 0.0
+        self._recheck_slot = threading.Lock()
         self._alive = True
         self._decode_ms = 0.0
         self._last_partial_t = 0.0
-        self._thread = threading.Thread(target=self._run, name="g-v2", daemon=True)
-        self._thread.start()
 
     # ------------------------------------------------------------------ 装配
     def _resolve_project(self) -> str:
@@ -149,6 +195,18 @@ class GoogleGrpcAsr:
             from google.oauth2.credentials import Credentials
 
             creds = Credentials(self.cfg.access_token.strip())
+        host = host_of(self._location)
+        proxy_options = grpc_proxy_options(host)
+        if proxy_options:
+            from google.cloud.speech_v2.services.speech.transports import SpeechGrpcTransport
+
+            def create_channel(*args, options, **kwargs):
+                return SpeechGrpcTransport.create_channel(
+                    *args, options=[*options, *proxy_options], **kwargs
+                )
+
+            transport = SpeechGrpcTransport(host=host, credentials=creds, channel=create_channel)
+            return s2.SpeechClient(transport=transport)
         return s2.SpeechClient(credentials=creds, client_options=opts)
 
     def _streaming_config(self):
@@ -166,219 +224,290 @@ class GoogleGrpcAsr:
         )
         s2 = self._s2
         features = s2.StreamingRecognitionFeatures(interim_results=True)
-        # 灵敏度选 SHORT：字能早几秒上屏。STANDARD 要等 utterance 说完，
-        # 实测 32 秒的音频结果要到 34 秒才回来，直播场景不能接受。
-        #
-        # 但 SHORT 会把长句疯狂拆段：32.5 秒实测 **63 条 final**，内容是同一句的
-        # 逐版改写（`But let me just set.` → `set the record.` → `set the record straight.`），
-        # 每片还被 enable_automatic_punctuation 补一个句号。
-        # 这些"句号"不是句子边界，所以 `capabilities.GOOGLE_CHUNK` 把 `punct_end`
-        # 关掉了——引擎不按它落句，句界交给本地 VAD / max_segment_s。
-        # 两件事必须一起用：只调灵敏度会碎，只关 punct_end 会拖。
-        try:
-            features.endpointing_sensitivity = (
-                s2.StreamingRecognitionFeatures.EndpointingSensitivity
-                .ENDPOINTING_SENSITIVITY_SHORT
-            )
-        except AttributeError:  # 老版本 SDK 没这个枚举，退回默认
-            pass
+        if not self._turn.short_mandarin:
+            try:
+                features.endpointing_sensitivity = (
+                    s2.StreamingRecognitionFeatures.EndpointingSensitivity.ENDPOINTING_SENSITIVITY_SHORT
+                )
+            except AttributeError:
+                pass  # 较早的 SDK 没有这个选项。
         return s2.StreamingRecognitionConfig(config=conf, streaming_features=features)
 
-    def _requests(self, deadline: float):
-        """首帧带配置，之后只喂音频；到点结束生成器让外层重建流。"""
+    def _requests(self, turn: _Turn, deadline: float):
         s2 = self._s2
         yield s2.StreamingRecognizeRequest(
-            recognizer=self._recognizer,
-            streaming_config=self._streaming_config(),
+            recognizer=self._recognizer, streaming_config=self._streaming_config(),
         )
         while self._alive and time.perf_counter() < deadline:
             try:
-                chunk = self._q.get(timeout=SILENCE_POLL_S)
+                chunk = turn.audio.get(timeout=SILENCE_POLL_S)
             except queue.Empty:
-                continue  # 静音不算错误，保持流开着
+                if turn.closed:
+                    return
+                continue
             if chunk is None:
                 return
-            # 攒几帧一起发：逐帧 send 在高频调用下会形成背压，队列越堆越满。
-            # 合并到 ~100ms 一包，gRPC 往返次数降到 1/5，实测不再丢帧。
+            self._slots.release()
             pieces = [chunk]
+            ended = False
             while len(pieces) < 5:
                 try:
-                    more = self._q.get_nowait()
+                    extra = turn.audio.get_nowait()
                 except queue.Empty:
                     break
-                if more is None:
+                if extra is None:
+                    ended = True
                     break
-                pieces.append(more)
-            arr = np.clip(np.concatenate(pieces).astype(np.float32).reshape(-1), -1.0, 1.0)
-            if arr.size == 0:
-                continue
-            yield s2.StreamingRecognizeRequest(
-                audio=(arr * 32767.0).astype("<i2").tobytes()
-            )
+                self._slots.release()
+                pieces.append(extra)
+            samples = np.concatenate(pieces) if len(pieces) > 1 else chunk
+            pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+            # Keep individual requests below the Speech V2 audio message limit.
+            for i in range(0, len(pcm), 16000):
+                yield s2.StreamingRecognizeRequest(audio=pcm[i:i + 16000])
+            if ended:
+                return
 
-    # ------------------------------------------------------------------ 线程
     def _run(self) -> None:
-        while self._alive:
-            deadline = time.perf_counter() + STREAM_ROTATE_S
+        while (turn := self._jobs.get()) is not None:
             try:
-                for resp in self._client.streaming_recognize(requests=self._requests(deadline)):
-                    self._consume(resp)
-            except Exception as e:
-                if not self._alive:
-                    return
-                msg = str(e)
-                hint = ""
-                if "400" in msg and "model" in msg and "does not exist" in msg:
-                    hint = (
-                        f"｜模型 {self.cfg.model} 在 {self._location} 不可用："
-                        "chirp_3 用 us/eu，global 只能填 long"
-                    )
-                elif "401" in msg or "403" in msg:
-                    hint = "｜权限不足：确认服务账号有 Cloud Speech Client 角色"
-                elif "timed out" in msg.lower() or "unavailable" in msg.lower():
-                    hint = "｜连不上 Google，国内需代理"
-                self.on_error(f"Google v2 流式中断：{type(e).__name__}: {msg[:160]}{hint}")
-                time.sleep(0.5)  # 坏网络下别疯狂重连
+                from google.api_core.exceptions import Aborted, Cancelled, ServiceUnavailable
 
-    def _consume(self, resp) -> None:
-        """消费一个 response。
+                retries = 0
+                while self._alive:
+                    deadline = time.perf_counter() + STREAM_ROTATE_S
+                    try:
+                        responses = self._client.streaming_recognize(requests=self._requests(turn, deadline))
+                        for resp in responses:
+                            self._consume(resp, turn)
+                            if resp.results:
+                                retries = 0
+                    except (Aborted, Cancelled, ServiceUnavailable):
+                        if not self._alive or retries >= 1:
+                            raise
+                        retries += 1
+                        self.on_error(f"Google 第 {turn.seg} 段连接中断，继续识别剩余音频")
+                    if turn.closed and turn.audio.empty():
+                        break
+                    with self._lock:
+                        turn.confirmed = turn.text()
+                        turn.partial = turn.preview_prefix = ""
+                        turn.last_offset = 0.0
+                    # The provider can end a short utterance before the local pause.
+                    # Subsequent frames from this turn continue on a new stream.
+                if (self._alive and turn.incomplete and turn.pcm and turn.closed
+                        and self._recheck_slot.acquire(blocking=False)):
+                    try:
+                        self._recover_short_turn(turn)
+                    finally:
+                        self._recheck_slot.release()
+            except Exception as exc:
+                if self._alive:
+                    self.on_error(f"Google v2 流式中断：{type(exc).__name__}: {str(exc)[:180]}")
+            finally:
+                with self._lock:
+                    turn.closed = turn.finished = True
+                    while True:
+                        try:
+                            unused = turn.audio.get_nowait()
+                        except queue.Empty:
+                            break
+                        if unused is not None:
+                            self._slots.release()
+                    turn.pcm = None
+                self._deliver(turn)
 
-        **一个 response 里常常带两条 result**：一条 `stability≈0.9` 的
-        累积全文（"But let me just set the record"），一条 `stability≈0.01`
-        的新增片段（" straight."）。原来逐条覆盖 `_shown`，
-        覆盖到最后剩下的就是最短那截——屏幕上出现 "white house. It's"
-        这种从中间开始的句子，前面全丢了。
-
-        所以：**同一个 response 里取最长的那条**（它就是这一帧最完整的假设）。
-        final 也一样处理，避免把累积全文和片段一起追加进去。
-        """
-        results = list(resp.results)
-        if not results:
+    def _recover_short_turn(self, turn: _Turn) -> None:
+        """Recover a sparse Mandarin Short turn on its original row, off the audio thread."""
+        duration = len(turn.pcm) / 32000
+        before = turn.text()
+        prior = "".join(ch for ch in before if ch.isalnum())
+        if duration < 4 or len(prior) > 4.5 * duration:
             return
+        ffmpeg = _ffmpeg_exe()
+        if not ffmpeg:
+            return
+        pcm = np.frombuffer(turn.pcm, dtype="<i2")
+        clips = [pcm]
+        if duration > 14:
+            # At most two requests, divided at the quietest 120 ms near the midpoint.
+            middle = len(pcm) // 2
+            split = min(range(middle - 24000, middle + 24000, 320),
+                        key=lambda i: np.mean(np.abs(pcm[i:i+1920].astype(np.int32)))) + 960
+            clips = [pcm[:split], pcm[split:]]
+        config = self._streaming_config().config
 
-        def _text(r) -> str:
-            try:
-                return str(r.alternatives[0].transcript or "") if r.alternatives else ""
-            except Exception:
-                return ""
-
-        finals = [r for r in results if r.is_final]
-        if finals:
-            text = max((_text(r) for r in finals), key=len)
-            note: tuple[int, str] | None = None
+        def recognize_clip(clip):
+            cmd = [ffmpeg, "-nostdin", "-loglevel", "error", "-f", "s16le", "-ar", "16000",
+                   "-ac", "1", "-i", "pipe:0", "-af", "atempo=0.64", "-f", "s16le", "pipe:1"]
+            slowed = subprocess.run(cmd, input=clip.tobytes(), capture_output=True, check=True,
+                                    timeout=3, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            content = bytes(4800) + slowed.stdout + bytes(19200)
             with self._lock:
-                if text:
-                    seg = self._seg
-                    if seg in self._claimed:
-                        # 这一段已经交出去了：只能当增量接在交付文本后面，
-                        # 由 sink 去原地改写那一行。
-                        merged = append_piece(self._late.get(seg, ""), text)
-                        self._late[seg] = merged
-                        note = (seg, merged)
-                    else:
-                        # **不能直接相加**：Google 的 final 自己不带前导空格，
-                        # `record.` + `It is` 会粘成 `record.It is`。
-                        # 英文句点后面没有空白，界面按句切块时就认不出句末，
-                        # 一整段（好几句话）会并成一个块——这就是"最后索性不分了"。
-                        self._final = append_piece(self._final, text)
-                self._partial = ""
-                self._shown = ""
-            if note is not None and self._sink is not None:
-                try:
-                    self._sink(note[0], note[1], "")
-                except Exception:
-                    pass
-            return
+                if not self._alive:
+                    return ""
+                self._extra_audio_s += len(content) / 32000
+            response = self._client.recognize(recognizer=self._recognizer, config=config,
+                                              content=content, timeout=9, retry=None)
+            return join_text([r.alternatives[0].transcript.strip() for r in response.results if r.alternatives])
 
-        text = max((_text(r) for r in results), key=len)
+        try:
+            if len(clips) == 1:
+                pieces = [recognize_clip(pcm)]
+            else:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    pieces = list(pool.map(recognize_clip, clips))
+            if not all(pieces):
+                return
+        except Exception as exc:
+            self.on_error(f"Google Short 慢速复核未完成，保留实时识别：{type(exc).__name__}")
+            return
+        candidate = join_text(pieces)
+        if _fills_short_gap(prior, candidate):
+            with self._lock:
+                turn.confirmed = candidate
+                turn.partial = turn.preview_prefix = ""
+
+    def _deliver(self, turn: _Turn) -> None:
         with self._lock:
-            # 只有「缩回去」才拦：新假设是旧假设的前缀，说明模型正在拆词重来
-            if not (self._shown and len(text) < len(self._shown) and self._shown.startswith(text)):
-                self._shown = text
-            self._partial = self._shown
+            if not (turn.finished and turn.claimed and turn.closed) or turn.delivered:
+                return
+            turn.delivered = True
+            text = turn.text()
+        try:
+            if self._sink and text:
+                self._sink(turn.seg, text, "")
+        except Exception as exc:
+            self.on_error(f"Google 定稿交付失败：{type(exc).__name__}")
+        finally:
+            with self._lock:
+                self._pending_finals.discard(turn.seg)
+
+    def pending_final_ids(self) -> set[int]:
+        with self._lock:
+            return self._pending_finals.copy()
+
+    def take_extra_audio_seconds(self) -> float:
+        with self._lock:
+            seconds = self._extra_audio_s
+            self._extra_audio_s = 0.0
+            return seconds
+
+    def bind_pending_sink(self, cb) -> None:
+        self._pending_sink = cb
+
+    def _consume(self, resp, turn: _Turn | None = None) -> None:
+        if not resp.results:
+            return
+        with self._lock:
+            if turn is None:
+                turn = self._turn
+            partial = ""
+            offset = turn.last_offset
+            for result in resp.results:
+                end = getattr(result, "result_end_offset", None)
+                if end is not None:
+                    offset = end.total_seconds()
+                text = result.alternatives[0].transcript.strip() if result.alternatives else ""
+                if not text:
+                    if result.is_final and turn.short_mandarin:
+                        turn.incomplete = True
+                    continue
+                if result.is_final:
+                    turn.confirmed = _join(turn.confirmed, text)
+                    turn.partial = turn.preview_prefix = ""
+                else:
+                    partial = _join(partial, text)
+            # Short sometimes starts a new hypothesis after an untranscribed audio gap.
+            # Keep the older words provisional so a full final can still replace them once.
+            if (turn.short_mandarin and partial and turn.partial and offset - turn.last_offset >= 0.7
+                    and len(partial) <= 3 and not turn.partial.startswith(partial.rstrip("。！？,.!?"))
+                    and len(turn.partial) >= 3):
+                turn.preview_prefix = _join(turn.preview_prefix, turn.partial)
+                turn.incomplete = True
+            turn.last_offset = offset
+            if not (turn.partial and turn.partial.startswith(partial)):
+                turn.partial = partial
             now = time.perf_counter()
             if self._last_partial_t:
                 self._decode_ms = (now - self._last_partial_t) * 1000
             self._last_partial_t = now
+            pending = turn.claimed and self._pending_sink and now - turn.last_preview_at >= 0.15
+            if pending:
+                turn.last_preview_at = now
+                preview = turn.text()
+        if pending and preview:
+            self._pending_sink(turn.seg, preview)
 
-    # ------------------------------------------------------------------ 接口
     def bind_final_sink(self, cb) -> None:
         self._sink = cb
 
+    def _end_locked(self) -> None:
+        if not self._turn.closed:
+            self._turn.closed = True
+            if self._turn.started:
+                self._turn.audio.put_nowait(None)
+
     def set_segment(self, seg_id: int) -> None:
-        """引擎开新句：之后的 final 归属这一段。"""
         with self._lock:
-            self._seg = int(seg_id)
-            self._final = ""
-            self._partial = ""
-            self._shown = ""
-            # `_late` 只在迟到改写时会用到，留最近 16 段足够；不回收会一直长
-            if len(self._late) > 16:
-                for k in sorted(self._late)[:-16]:
-                    self._late.pop(k, None)
+            self._end_locked()
+            self._turn = self._new_turn(seg_id)
 
     def take_final(self, seg_id: int) -> tuple[str, str] | None:
-        """非阻塞落句：交出现在能看到的全文，之后的 final 走 sink 原地改写。
-
-        原来没有这个方法，引擎走同步 `result()`：它交完就清空，
-        而 Google 的最后一片常常还在路上——那一片永远进不了屏幕。
-        """
         with self._lock:
-            text = self._display_locked().strip()
-            self._final = ""
-            self._partial = ""
-            self._shown = ""
-            self._claimed.add(seg_id)
-            if not text:
+            if self._turn.seg != seg_id:
                 return None
-            self._late[seg_id] = text
-        return (text, "")
+            self._turn.claimed = True
+            if self._turn.started and not self._turn.finished:
+                self._pending_finals.add(seg_id)
+            if (self._turn.partial or self._turn.incomplete) and not self._turn.closed:
+                return None  # 仍是草稿，由引擎占位，云端确认后才交给整句翻译。
+            text = self._turn.text()
+            return (text, "") if text else None
+
+    def end_segment(self, seg_id: int) -> None:
+        # Engine has registered its late-final sink entry before closing the upload.
+        with self._lock:
+            if self._turn.seg != seg_id:
+                return
+            turn = self._turn
+            self._end_locked()
+        self._deliver(turn)
 
     def reset(self) -> None:
         with self._lock:
-            self._final = ""
-            self._partial = ""
-            self._shown = ""
-        self._last_partial_t = 0.0
-
-    def _display_locked(self) -> str:
-        """本段到目前为止的完整文本 = 已交付的 + 已定稿片段 + 当前句的临时结果。
-
-        只回 `_partial` 会出一个很难看的现象：云端每定稿一个 utterance，
-        `_partial` 就被清空，字幕从「各位同事，今天上午我们讨论三件事」直接
-        缩回下一片的「第」——屏幕上的字反复被替换、闪现，直到整段读完才一次性补全。
-        长文本朗读时这个现象最明显，因为一段里会切出十几个 utterance。
-
-        接缝一律走 `append_piece`：Google 的片段之间没有空格也没有句界，
-        直接用 `+` 拼，屏幕上既会粘词（`record.It`），界面也切不出句。
-        """
-        body = append_piece(self._final, self._partial)
-        late = self._late.get(self._seg, "")
-        if late:
-            return append_piece(late, body)
-        return body.strip()
+            if not self._turn.claimed and (self._turn.started or self._turn.text()):
+                self._end_locked()
+                self._turn = self._new_turn(self._turn.seg)
 
     def accept(self, samples: np.ndarray) -> str:
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
-        try:
-            self._q.put_nowait(arr)
-        except queue.Full:
-            self._dropped += 1
-            # 每帧都报会把字幕区刷满，只在开头和每 200 帧说一次
-            if self._dropped == 1 or self._dropped % 200 == 0:
-                self.on_error(f"Google v2 发送缓冲已满，累计丢弃 {self._dropped} 帧音频")
         with self._lock:
-            return self._display_locked()
+            turn = self._turn
+            if turn.closed or turn.claimed or not self._alive:
+                return ""
+            if arr.size and self._slots.acquire(blocking=False):
+                turn.audio.put_nowait(arr)
+                if turn.pcm is not None:
+                    if len(turn.pcm) + 2 * arr.size <= 25 * 32000:
+                        turn.pcm.extend((np.clip(arr, -1, 1) * 32767).astype("<i2").tobytes())
+                    else:
+                        turn.pcm = None
+                if not turn.started:
+                    turn.started = True
+                    self._jobs.put_nowait(turn)
+            elif arr.size:
+                self._dropped += 1
+                if self._dropped == 1 or self._dropped % 200 == 0:
+                    self.on_error(f"Google v2 发送缓冲已满，累计丢弃 {self._dropped} 帧音频")
+            return turn.text()
 
     def result(self) -> str:
         with self._lock:
-            out = self._display_locked()
-            self._final = ""
-            self._partial = ""
-            # `_shown` 必须一起清：它是"已上屏的最长假设"，
-            # 留着的话下一段的第一个 partial 会被判成"缩回去了"而整条丢掉。
-            self._shown = ""
-        return out.strip()
+            text = self._turn.text()
+            self._end_locked()
+            self._turn = self._new_turn(self._turn.seg)
+            return text
 
     @property
     def last_decode_ms(self) -> float:
@@ -388,16 +517,17 @@ class GoogleGrpcAsr:
         return 0.0
 
     def close(self) -> None:
+        with self._lock:
+            self._end_locked()
+            for _ in self._threads:
+                self._jobs.put_nowait(None)
+        deadline = time.monotonic() + (12.0 if self._turn.short_mandarin else 8.0 if self.cfg.model == "short" else 3.0)
+        for worker in self._threads:
+            worker.join(max(0.0, deadline - time.monotonic()))
         self._alive = False
-        try:
-            self._q.put_nowait(None)
-        except Exception:
-            pass
-        try:
-            # v2 的 SpeechClient 同样没有 close()，通道在 transport 上
-            self._client.transport.close()
-        except Exception:
-            pass
+        self._client.transport.close()
+        for worker in self._threads:
+            worker.join(timeout=0.5)
 
 
 def build(cfg, on_error=None) -> GoogleGrpcAsr:

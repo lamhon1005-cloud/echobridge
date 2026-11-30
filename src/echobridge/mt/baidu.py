@@ -21,6 +21,7 @@ import httpx
 
 from ..config import FanyiConfig, MtConfig
 from .base import TranslationError
+from .glossary import TermHint
 
 SIGN_URL = "https://fanyi-api.baidu.com/api/trans/vip/translate"
 BEARER_URL = "https://fanyi-api.baidu.com/ait/api/aiTextTranslate"
@@ -46,6 +47,8 @@ HINTS = {
 class BaiduTranslator:
     name = "baidu"
     supports_context = False
+    #: 现行接口没有术语参数；只能选出来给 P4-05 后置检查，不能注入。
+    glossary_mode = "check_only"
 
     def __init__(self, cfg: MtConfig, fanyi: FanyiConfig) -> None:
         if not fanyi.ready():
@@ -94,7 +97,13 @@ class BaiduTranslator:
         return (time.perf_counter() - t0) * 1000
 
     # ------------------------------------------------------------------ 对外
-    def translate(self, text: str, context=None) -> str:
+    def translate(
+        self,
+        text: str,
+        context=None,
+        *,
+        terms: list[TermHint] | None = None,
+    ) -> str:
         text = text.strip()
         if not text:
             return ""

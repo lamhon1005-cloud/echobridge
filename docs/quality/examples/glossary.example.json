@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "terms": [
+    {
+      "source": "Series B",
+      "target": "B轮融资",
+      "src_lang": "en",
+      "dst_lang": "zh",
+      "domain": "finance",
+      "mandatory": true,
+      "aliases": ["B 轮", "B轮", "B round"],
+      "note": "融资轮次"
+    },
+    {
+      "source": "EBITDA",
+      "target": "息税折旧摊销前利润",
+      "src_lang": "en",
+      "dst_lang": "zh",
+      "domain": "finance",
+      "mandatory": false,
+      "aliases": [],
+      "note": "可保留 EBITDA"
+    },
+    {
+      "source": "估值",
+      "target": "valuation",
+      "src_lang": "zh",
+      "dst_lang": "en",
+      "domain": "finance",
+      "mandatory": false,
+      "aliases": ["估值水平"],
+      "note": ""
+    },
+    {
+      "source": "adverse event",
+      "target": "不良事件",
+      "src_lang": "en",
+      "dst_lang": "zh",
+      "domain": "medicine",
+      "mandatory": true,
+      "aliases": ["adverse events", "AE"],
+      "note": "临床试验"
+    },
+    {
+      "source": "HbA1c",
+      "target": "糖化血红蛋白",
+      "src_lang": "en",
+      "dst_lang": "zh",
+      "domain": "medicine",
+      "mandatory": true,
+      "aliases": ["glycated hemoglobin"],
+      "note": ""
+    },
+    {
+      "source": "肝功能不全",
+      "target": "hepatic impairment",
+      "src_lang": "zh",
+      "dst_lang": "en",
+      "domain": "medicine",
+      "mandatory": true,
+      "aliases": ["肝功能损害"],
+      "note": ""
+    },
+    {
+      "source": "backward compatible",
+      "target": "向后兼容",
+      "src_lang": "en",
+      "dst_lang": "zh",
+      "domain": "technology",
+      "mandatory": true,
+      "aliases": ["向后兼容性"],
+      "note": ""
+    },
+    {
+      "source": "限流",
+      "target": "throttled",
+      "src_lang": "zh",
+      "dst_lang": "en",
+      "domain": "technology",
+      "mandatory": true,
+      "aliases": ["限速"],
+      "note": "API 限流"
+    }
+  ]
+}

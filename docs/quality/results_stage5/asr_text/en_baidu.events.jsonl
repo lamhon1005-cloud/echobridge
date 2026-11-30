@@ -1,0 +1,334 @@
+{"t": 1.129, "kind": "partial", "seg_id": 1, "text": "North", "meta": {"seg": 1}}
+{"t": 1.449, "kind": "partial", "seg_id": 1, "text": "North wind", "meta": {"seg": 1}}
+{"t": 1.608, "kind": "partial", "seg_id": 1, "text": "North wind cap", "meta": {"seg": 1}}
+{"t": 1.768, "kind": "partial", "seg_id": 1, "text": "Northwind cap it", "meta": {"seg": 1}}
+{"t": 1.928, "kind": "partial", "seg_id": 1, "text": "North wind capital", "meta": {"seg": 1}}
+{"t": 2.089, "kind": "partial", "seg_id": 1, "text": "Northwind capital raise", "meta": {"seg": 1}}
+{"t": 2.409, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its", "meta": {"seg": 1}}
+{"t": 2.729, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series", "meta": {"seg": 1}}
+{"t": 2.889, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be", "meta": {"seg": 1}}
+{"t": 3.048, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a", "meta": {"seg": 1}}
+{"t": 3.369, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one", "meta": {"seg": 1}}
+{"t": 3.689, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point", "meta": {"seg": 1}}
+{"t": 3.849, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two", "meta": {"seg": 1}}
+{"t": 4.168, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point to bill", "meta": {"seg": 1}}
+{"t": 4.329, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion", "meta": {"seg": 1}}
+{"t": 4.489, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion doll", "meta": {"seg": 1}}
+{"t": 4.649, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion dollar", "meta": {"seg": 1}}
+{"t": 4.808, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion dollar val", "meta": {"seg": 1}}
+{"t": 4.968, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion dollar value", "meta": {"seg": 1}}
+{"t": 5.609, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion dollar valuation", "meta": {"seg": 1}}
+{"t": 6.128, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion dollar valuation abay", "meta": {"seg": 1}}
+{"t": 6.289, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion dollar valuation abate", "meta": {"seg": 1}}
+{"t": 6.429, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion dollar valuation UB eighteen", "meta": {"seg": 1}}
+{"t": 6.429, "kind": "final", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion dollar valuation UB eighteen.", "meta": {"rev": 1, "closed": true, "dur_s": 6.1, "finalize_ms": 0.0, "seg": 1}}
+{"t": 6.689, "kind": "partial", "seg_id": 2, "text": "R", "meta": {"seg": 2}}
+{"t": 6.849, "kind": "partial", "seg_id": 2, "text": "Percent", "meta": {"seg": 2}}
+{"t": 7.009, "kind": "partial", "seg_id": 2, "text": "Percent yo", "meta": {"seg": 2}}
+{"t": 7.169, "kind": "partial", "seg_id": 2, "text": "Percent over", "meta": {"seg": 2}}
+{"t": 7.349, "kind": "final", "seg_id": 2, "text": "Percent over.", "meta": {"rev": 1, "closed": false, "dur_s": 0.64, "finalize_ms": 261.0, "seg": 2}}
+{"t": 8.308, "kind": "sealed", "seg_id": 1, "text": "Northwind capital raised its series be it a one point two billion dollar valuation UB eighteen.", "meta": {"rev": 1}}
+{"t": 9.889, "kind": "partial", "seg_id": 2, "text": "Percent over. If", "meta": {"seg": 3}}
+{"t": 10.048, "kind": "partial", "seg_id": 2, "text": "Percent over If the", "meta": {"seg": 3}}
+{"t": 10.309, "kind": "sealed", "seg_id": 2, "text": "Percent over.", "meta": {"rev": 1}}
+{"t": 10.369, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross", "meta": {"seg": 3}}
+{"t": 10.689, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross Mar", "meta": {"seg": 3}}
+{"t": 10.849, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin", "meta": {"seg": 3}}
+{"t": 11.169, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls", "meta": {"seg": 3}}
+{"t": 11.329, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls bill", "meta": {"seg": 3}}
+{"t": 11.489, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below", "meta": {"seg": 3}}
+{"t": 11.809, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty", "meta": {"seg": 3}}
+{"t": 11.969, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per", "meta": {"seg": 3}}
+{"t": 12.136, "kind": "final", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per.", "meta": {"rev": 2, "closed": false, "dur_s": 2.56, "finalize_ms": 267.6, "seg": 3}}
+{"t": 12.409, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per. Cent", "meta": {"seg": 4}}
+{"t": 12.749, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the", "meta": {"seg": 4}}
+{"t": 12.908, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the come", "meta": {"seg": 4}}
+{"t": 13.068, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company", "meta": {"seg": 4}}
+{"t": 13.228, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company wha", "meta": {"seg": 4}}
+{"t": 13.389, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company will do", "meta": {"seg": 4}}
+{"t": 13.708, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company will delay it", "meta": {"seg": 4}}
+{"t": 13.869, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company will delay its", "meta": {"seg": 4}}
+{"t": 14.029, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company will delay its frank", "meta": {"seg": 4}}
+{"t": 14.19, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company will delay its Frankfurt", "meta": {"seg": 4}}
+{"t": 14.369, "kind": "sealed", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per.", "meta": {"rev": 2}}
+{"t": 14.509, "kind": "partial", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company will delay its Frankfurt list", "meta": {"seg": 4}}
+{"t": 14.548, "kind": "final", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company will delay its Frankfurt list.", "meta": {"rev": 3, "closed": true, "dur_s": 2.12, "finalize_ms": 260.3, "seg": 4}}
+{"t": 16.389, "kind": "sealed", "seg_id": 2, "text": "Percent over If the gross margin falls below thirty per Cent the company will delay its Frankfurt list.", "meta": {"rev": 3}}
+{"t": 17.088, "kind": "partial", "seg_id": 5, "text": "The", "meta": {"seg": 5}}
+{"t": 17.408, "kind": "partial", "seg_id": 5, "text": "The fun", "meta": {"seg": 5}}
+{"t": 17.568, "kind": "partial", "seg_id": 5, "text": "The fund did", "meta": {"seg": 5}}
+{"t": 17.728, "kind": "partial", "seg_id": 5, "text": "The fund did not", "meta": {"seg": 5}}
+{"t": 17.889, "kind": "partial", "seg_id": 5, "text": "The fund did not in", "meta": {"seg": 5}}
+{"t": 18.209, "kind": "partial", "seg_id": 5, "text": "The fund did not increase", "meta": {"seg": 5}}
+{"t": 18.369, "kind": "partial", "seg_id": 5, "text": "The fund did not increase it", "meta": {"seg": 5}}
+{"t": 18.529, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its", "meta": {"seg": 5}}
+{"t": 18.689, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real", "meta": {"seg": 5}}
+{"t": 18.849, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real s", "meta": {"seg": 5}}
+{"t": 19.009, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate", "meta": {"seg": 5}}
+{"t": 19.169, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate x", "meta": {"seg": 5}}
+{"t": 19.329, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate expo", "meta": {"seg": 5}}
+{"t": 19.808, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure", "meta": {"seg": 5}}
+{"t": 19.969, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it", "meta": {"seg": 5}}
+{"t": 20.288, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved", "meta": {"seg": 5}}
+{"t": 20.609, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved to", "meta": {"seg": 5}}
+{"t": 20.768, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved to hon", "meta": {"seg": 5}}
+{"t": 20.928, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred", "meta": {"seg": 5}}
+{"t": 21.089, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred for", "meta": {"seg": 5}}
+{"t": 21.248, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred forty", "meta": {"seg": 5}}
+{"t": 21.608, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred forty million", "meta": {"seg": 5}}
+{"t": 21.888, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred forty million you", "meta": {"seg": 5}}
+{"t": 22.048, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred forty million yuan", "meta": {"seg": 5}}
+{"t": 22.209, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred forty million yuan into", "meta": {"seg": 5}}
+{"t": 22.529, "kind": "partial", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred forty million yuan into health", "meta": {"seg": 5}}
+{"t": 22.529, "kind": "final", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred forty million yuan into health.", "meta": {"rev": 1, "closed": true, "dur_s": 6.04, "finalize_ms": 0.0, "seg": 5}}
+{"t": 24.489, "kind": "sealed", "seg_id": 5, "text": "The fund did not increase its real estate exposure it moved two hundred forty million yuan into health.", "meta": {"rev": 1}}
+{"t": 24.489, "kind": "sealed", "seg_id": 6, "text": "", "meta": {"rev": 0}}
+{"t": 24.869, "kind": "partial", "seg_id": 7, "text": "Care", "meta": {"seg": 7}}
+{"t": 25.369, "kind": "partial", "seg_id": 7, "text": "Care third", "meta": {"seg": 7}}
+{"t": 25.529, "kind": "partial", "seg_id": 7, "text": "Care third quarter", "meta": {"seg": 7}}
+{"t": 26.169, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue", "meta": {"seg": 7}}
+{"t": 26.328, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reach", "meta": {"seg": 7}}
+{"t": 26.488, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached", "meta": {"seg": 7}}
+{"t": 26.648, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight", "meta": {"seg": 7}}
+{"t": 26.969, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hun", "meta": {"seg": 7}}
+{"t": 27.089, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred", "meta": {"seg": 7}}
+{"t": 27.289, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred six", "meta": {"seg": 7}}
+{"t": 27.486, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty", "meta": {"seg": 7}}
+{"t": 27.609, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty mil", "meta": {"seg": 7}}
+{"t": 27.769, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million", "meta": {"seg": 7}}
+{"t": 28.568, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan", "meta": {"seg": 7}}
+{"t": 28.888, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down", "meta": {"seg": 7}}
+{"t": 29.208, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down for", "meta": {"seg": 7}}
+{"t": 29.369, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down four point", "meta": {"seg": 7}}
+{"t": 29.528, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down for point to", "meta": {"seg": 7}}
+{"t": 29.688, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down for point two per", "meta": {"seg": 7}}
+{"t": 30.008, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down for point two percent", "meta": {"seg": 7}}
+{"t": 30.169, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down for point two percent quart", "meta": {"seg": 7}}
+{"t": 30.328, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down for point two percent quarter", "meta": {"seg": 7}}
+{"t": 30.649, "kind": "partial", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down for point two percent quarter over", "meta": {"seg": 7}}
+{"t": 30.649, "kind": "final", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down for point two percent quarter over.", "meta": {"rev": 1, "closed": true, "dur_s": 6.04, "finalize_ms": 0.0, "seg": 7}}
+{"t": 30.909, "kind": "partial", "seg_id": 8, "text": "Quarter", "meta": {"seg": 8}}
+{"t": 31.55, "kind": "partial", "seg_id": 8, "text": "Quarter while", "meta": {"seg": 8}}
+{"t": 31.709, "kind": "partial", "seg_id": 8, "text": "Quarter while net", "meta": {"seg": 8}}
+{"t": 31.869, "kind": "partial", "seg_id": 8, "text": "Quarter while net in", "meta": {"seg": 8}}
+{"t": 32.029, "kind": "partial", "seg_id": 8, "text": "Quarter while net income", "meta": {"seg": 8}}
+{"t": 32.189, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was", "meta": {"seg": 8}}
+{"t": 32.549, "kind": "final", "seg_id": 8, "text": "Quarter while net income was.", "meta": {"rev": 1, "closed": false, "dur_s": 1.62, "finalize_ms": 260.7, "seg": 8}}
+{"t": 32.609, "kind": "sealed", "seg_id": 7, "text": "Care third quarter revenue reached eight hundred sixty million yuan down for point two percent quarter over.", "meta": {"rev": 1}}
+{"t": 34.629, "kind": "sealed", "seg_id": 8, "text": "Quarter while net income was.", "meta": {"rev": 1}}
+{"t": 37.369, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was. Ure", "meta": {"seg": 9}}
+{"t": 37.529, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of a", "meta": {"seg": 9}}
+{"t": 37.849, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about", "meta": {"seg": 9}}
+{"t": 38.169, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about one", "meta": {"seg": 9}}
+{"t": 38.329, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about one point", "meta": {"seg": 9}}
+{"t": 38.649, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about one point five", "meta": {"seg": 9}}
+{"t": 38.968, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about one point five bill", "meta": {"seg": 9}}
+{"t": 39.129, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about one point five billion", "meta": {"seg": 9}}
+{"t": 39.449, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about one point five billion yuan", "meta": {"seg": 9}}
+{"t": 39.769, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about one point five billion yuan next", "meta": {"seg": 9}}
+{"t": 40.409, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about one point five billion yuan next year", "meta": {"seg": 9}}
+{"t": 40.729, "kind": "partial", "seg_id": 8, "text": "Quarter while net income was Ure of about one point five billion yuan next year one", "meta": {"seg": 9}}
+{"t": 40.729, "kind": "final", "seg_id": 8, "text": "Quarter while net income was Ure of about one point five billion yuan next year one.", "meta": {"rev": 2, "closed": true, "dur_s": 6.2, "finalize_ms": 0.0, "seg": 9}}
+{"t": 40.988, "kind": "partial", "seg_id": 10, "text": "Third", "meta": {"seg": 10}}
+{"t": 41.149, "kind": "partial", "seg_id": 10, "text": "Third of", "meta": {"seg": 10}}
+{"t": 41.328, "kind": "partial", "seg_id": 10, "text": "Third of it", "meta": {"seg": 10}}
+{"t": 41.648, "kind": "partial", "seg_id": 10, "text": "Third of it for data", "meta": {"seg": 10}}
+{"t": 41.789, "kind": "partial", "seg_id": 10, "text": "Third of it for data cen", "meta": {"seg": 10}}
+{"t": 41.988, "kind": "final", "seg_id": 10, "text": "Third of it for data cen.", "meta": {"rev": 1, "closed": true, "dur_s": 0.98, "finalize_ms": 260.2, "seg": 10}}
+{"t": 42.708, "kind": "sealed", "seg_id": 8, "text": "Quarter while net income was Ure of about one point five billion yuan next year one.", "meta": {"rev": 2}}
+{"t": 44.189, "kind": "partial", "seg_id": 11, "text": "Ters", "meta": {"seg": 11}}
+{"t": 44.529, "kind": "partial", "seg_id": 11, "text": "Ters the", "meta": {"seg": 11}}
+{"t": 44.749, "kind": "sealed", "seg_id": 10, "text": "Third of it for data cen.", "meta": {"rev": 1}}
+{"t": 44.849, "kind": "partial", "seg_id": 11, "text": "Ters the d", "meta": {"seg": 11}}
+{"t": 45.009, "kind": "partial", "seg_id": 11, "text": "Ters the deals", "meta": {"seg": 11}}
+{"t": 45.169, "kind": "partial", "seg_id": 11, "text": "Ters the deal still", "meta": {"seg": 11}}
+{"t": 45.328, "kind": "partial", "seg_id": 11, "text": "Ters the deal still re", "meta": {"seg": 11}}
+{"t": 45.49, "kind": "partial", "seg_id": 11, "text": "Ters the deal still wreak", "meta": {"seg": 11}}
+{"t": 45.649, "kind": "partial", "seg_id": 11, "text": "Ters the deal still require", "meta": {"seg": 11}}
+{"t": 45.809, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires", "meta": {"seg": 11}}
+{"t": 45.969, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires an", "meta": {"seg": 11}}
+{"t": 46.128, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires anti", "meta": {"seg": 11}}
+{"t": 46.288, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires anti tra", "meta": {"seg": 11}}
+{"t": 46.448, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust", "meta": {"seg": 11}}
+{"t": 46.609, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust re", "meta": {"seg": 11}}
+{"t": 46.928, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review", "meta": {"seg": 11}}
+{"t": 47.089, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review an", "meta": {"seg": 11}}
+{"t": 47.248, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and muh", "meta": {"seg": 11}}
+{"t": 47.409, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must", "meta": {"seg": 11}}
+{"t": 47.729, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close", "meta": {"seg": 11}}
+{"t": 47.889, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close by", "meta": {"seg": 11}}
+{"t": 48.209, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close by March", "meta": {"seg": 11}}
+{"t": 48.689, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close by March twenty", "meta": {"seg": 11}}
+{"t": 49.009, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close by March twenty twenty", "meta": {"seg": 11}}
+{"t": 49.329, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close by March twenty twenty seven at", "meta": {"seg": 11}}
+{"t": 49.488, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close by March twenty twenty seven at the", "meta": {"seg": 11}}
+{"t": 49.649, "kind": "partial", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close by March twenty twenty seven at the Les", "meta": {"seg": 11}}
+{"t": 49.749, "kind": "final", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close by March twenty twenty seven at the Les.", "meta": {"rev": 1, "closed": true, "dur_s": 5.54, "finalize_ms": 260.5, "seg": 11}}
+{"t": 52.509, "kind": "partial", "seg_id": 12, "text": "Pay", "meta": {"seg": 12}}
+{"t": 52.669, "kind": "partial", "seg_id": 12, "text": "Patients", "meta": {"seg": 12}}
+{"t": 52.829, "kind": "sealed", "seg_id": 11, "text": "Ters the deal still requires antitrust review and must close by March twenty twenty seven at the Les.", "meta": {"rev": 1}}
+{"t": 52.988, "kind": "partial", "seg_id": 12, "text": "Patience took", "meta": {"seg": 12}}
+{"t": 53.149, "kind": "partial", "seg_id": 12, "text": "Patients took twenty", "meta": {"seg": 12}}
+{"t": 53.469, "kind": "partial", "seg_id": 12, "text": "Patients took twenty mil", "meta": {"seg": 12}}
+{"t": 53.629, "kind": "partial", "seg_id": 12, "text": "Patients took twenty mil a", "meta": {"seg": 12}}
+{"t": 53.789, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligram", "meta": {"seg": 12}}
+{"t": 53.948, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams", "meta": {"seg": 12}}
+{"t": 54.109, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams day", "meta": {"seg": 12}}
+{"t": 54.429, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams Dale", "meta": {"seg": 12}}
+{"t": 54.589, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily", "meta": {"seg": 12}}
+{"t": 54.748, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and", "meta": {"seg": 12}}
+{"t": 54.929, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and l", "meta": {"seg": 12}}
+{"t": 55.428, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l y", "meta": {"seg": 12}}
+{"t": 55.549, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l was", "meta": {"seg": 12}}
+{"t": 55.708, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l was re", "meta": {"seg": 12}}
+{"t": 55.869, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l was reached", "meta": {"seg": 12}}
+{"t": 56.029, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l was re check", "meta": {"seg": 12}}
+{"t": 56.189, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l was rechecked", "meta": {"seg": 12}}
+{"t": 56.349, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l was rechecked after", "meta": {"seg": 12}}
+{"t": 56.669, "kind": "partial", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l was rechecked after twelve", "meta": {"seg": 12}}
+{"t": 56.949, "kind": "final", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l was rechecked after twelve.", "meta": {"rev": 1, "closed": true, "dur_s": 4.92, "finalize_ms": 260.7, "seg": 12}}
+{"t": 58.909, "kind": "sealed", "seg_id": 12, "text": "Patients took twenty milligrams daily and l d l was rechecked after twelve.", "meta": {"rev": 1}}
+{"t": 59.628, "kind": "partial", "seg_id": 13, "text": "The", "meta": {"seg": 13}}
+{"t": 59.789, "kind": "partial", "seg_id": 13, "text": "The thera", "meta": {"seg": 13}}
+{"t": 59.948, "kind": "partial", "seg_id": 13, "text": "The therapy", "meta": {"seg": 13}}
+{"t": 60.269, "kind": "partial", "seg_id": 13, "text": "The therapy did", "meta": {"seg": 13}}
+{"t": 60.428, "kind": "partial", "seg_id": 13, "text": "The therapy did not", "meta": {"seg": 13}}
+{"t": 60.589, "kind": "partial", "seg_id": 13, "text": "The therapy did not cig", "meta": {"seg": 13}}
+{"t": 61.069, "kind": "partial", "seg_id": 13, "text": "The therapy did not significant", "meta": {"seg": 13}}
+{"t": 61.228, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly", "meta": {"seg": 13}}
+{"t": 61.389, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly re", "meta": {"seg": 13}}
+{"t": 61.549, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce", "meta": {"seg": 13}}
+{"t": 61.708, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce more", "meta": {"seg": 13}}
+{"t": 62.148, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce Mort", "meta": {"seg": 13}}
+{"t": 62.269, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality", "meta": {"seg": 13}}
+{"t": 62.669, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but", "meta": {"seg": 13}}
+{"t": 62.828, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it", "meta": {"seg": 13}}
+{"t": 63.148, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it shore", "meta": {"seg": 13}}
+{"t": 63.308, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened", "meta": {"seg": 13}}
+{"t": 63.469, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened Hoss", "meta": {"seg": 13}}
+{"t": 63.788, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened hospital", "meta": {"seg": 13}}
+{"t": 64.108, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened hospital stays", "meta": {"seg": 13}}
+{"t": 64.268, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened hospital stays by", "meta": {"seg": 13}}
+{"t": 64.589, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened hospital stays by one", "meta": {"seg": 13}}
+{"t": 64.749, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened hospital stays by one point", "meta": {"seg": 13}}
+{"t": 65.069, "kind": "partial", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened hospital stays by one point eight", "meta": {"seg": 13}}
+{"t": 65.069, "kind": "final", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened hospital stays by one point eight.", "meta": {"rev": 1, "closed": true, "dur_s": 6.2, "finalize_ms": 0.0, "seg": 13}}
+{"t": 67.009, "kind": "sealed", "seg_id": 13, "text": "The therapy did not significantly reduce mortality but it's shortened hospital stays by one point eight.", "meta": {"rev": 1}}
+{"t": 67.009, "kind": "sealed", "seg_id": 14, "text": "", "meta": {"rev": 0}}
+{"t": 68.509, "kind": "partial", "seg_id": 15, "text": "K", "meta": {"seg": 15}}
+{"t": 68.829, "kind": "partial", "seg_id": 15, "text": "Mmend", "meta": {"seg": 15}}
+{"t": 68.989, "kind": "partial", "seg_id": 15, "text": "Mmended", "meta": {"seg": 15}}
+{"t": 69.149, "kind": "partial", "seg_id": 15, "text": "Mmended own", "meta": {"seg": 15}}
+{"t": 69.309, "kind": "partial", "seg_id": 15, "text": "Ommended only", "meta": {"seg": 15}}
+{"t": 69.469, "kind": "partial", "seg_id": 15, "text": "Ommended only for", "meta": {"seg": 15}}
+{"t": 69.629, "kind": "partial", "seg_id": 15, "text": "Ommended only for pay", "meta": {"seg": 15}}
+{"t": 69.949, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients", "meta": {"seg": 15}}
+{"t": 70.109, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with", "meta": {"seg": 15}}
+{"t": 70.429, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with nor", "meta": {"seg": 15}}
+{"t": 70.589, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal", "meta": {"seg": 15}}
+{"t": 70.749, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kid", "meta": {"seg": 15}}
+{"t": 70.909, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney", "meta": {"seg": 15}}
+{"t": 71.069, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney Fung", "meta": {"seg": 15}}
+{"t": 71.389, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney function", "meta": {"seg": 15}}
+{"t": 71.549, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney function who", "meta": {"seg": 15}}
+{"t": 71.71, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney function who are", "meta": {"seg": 15}}
+{"t": 71.869, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney function who are seven", "meta": {"seg": 15}}
+{"t": 72.03, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney function who are seventy", "meta": {"seg": 15}}
+{"t": 72.349, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney function who are seventy five", "meta": {"seg": 15}}
+{"t": 72.509, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney function who are seventy five were", "meta": {"seg": 15}}
+{"t": 72.669, "kind": "partial", "seg_id": 15, "text": "Ommended only for patients with normal kidney function who are seventy five were young", "meta": {"seg": 15}}
+{"t": 72.789, "kind": "final", "seg_id": 15, "text": "Ommended only for patients with normal kidney function who are seventy five were young.", "meta": {"rev": 1, "closed": true, "dur_s": 5.24, "finalize_ms": 261.4, "seg": 15}}
+{"t": 75.129, "kind": "sealed", "seg_id": 15, "text": "Ommended only for patients with normal kidney function who are seventy five were young.", "meta": {"rev": 1}}
+{"t": 75.329, "kind": "partial", "seg_id": 16, "text": "IM", "meta": {"seg": 16}}
+{"t": 75.489, "kind": "partial", "seg_id": 16, "text": "Image", "meta": {"seg": 16}}
+{"t": 75.649, "kind": "partial", "seg_id": 16, "text": "Imaging", "meta": {"seg": 16}}
+{"t": 75.968, "kind": "partial", "seg_id": 16, "text": "Imaging showed", "meta": {"seg": 16}}
+{"t": 76.129, "kind": "partial", "seg_id": 16, "text": "Imaging showed the", "meta": {"seg": 16}}
+{"t": 76.288, "kind": "partial", "seg_id": 16, "text": "Imaging showed the Lee", "meta": {"seg": 16}}
+{"t": 76.449, "kind": "partial", "seg_id": 16, "text": "Imaging showed the legion", "meta": {"seg": 16}}
+{"t": 76.768, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank", "meta": {"seg": 16}}
+{"t": 76.929, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from", "meta": {"seg": 16}}
+{"t": 77.249, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three", "meta": {"seg": 16}}
+{"t": 77.569, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point", "meta": {"seg": 16}}
+{"t": 77.728, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point to", "meta": {"seg": 16}}
+{"t": 77.889, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point to Sen", "meta": {"seg": 16}}
+{"t": 78.049, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two cent a", "meta": {"seg": 16}}
+{"t": 78.208, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two sent to me", "meta": {"seg": 16}}
+{"t": 78.369, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters", "meta": {"seg": 16}}
+{"t": 78.529, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to", "meta": {"seg": 16}}
+{"t": 78.849, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one", "meta": {"seg": 16}}
+{"t": 79.009, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point", "meta": {"seg": 16}}
+{"t": 79.329, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine", "meta": {"seg": 16}}
+{"t": 79.489, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine cent", "meta": {"seg": 16}}
+{"t": 79.649, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine cent I'm", "meta": {"seg": 16}}
+{"t": 79.808, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine sent to me", "meta": {"seg": 16}}
+{"t": 79.969, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine centimeter", "meta": {"seg": 16}}
+{"t": 80.288, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine centimeters", "meta": {"seg": 16}}
+{"t": 80.449, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine centimeters with", "meta": {"seg": 16}}
+{"t": 80.769, "kind": "partial", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine centimeters with no", "meta": {"seg": 16}}
+{"t": 80.769, "kind": "final", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine centimeters with no.", "meta": {"rev": 1, "closed": true, "dur_s": 6.04, "finalize_ms": 0.0, "seg": 16}}
+{"t": 81.029, "kind": "partial", "seg_id": 17, "text": "New", "meta": {"seg": 17}}
+{"t": 81.768, "kind": "final", "seg_id": 17, "text": "New.", "meta": {"rev": 1, "closed": true, "dur_s": 0.72, "finalize_ms": 260.4, "seg": 17}}
+{"t": 83.228, "kind": "sealed", "seg_id": 16, "text": "Imaging showed the lesion shrank from three point two centimeters to one point nine centimeters with no.", "meta": {"rev": 1}}
+{"t": 84.309, "kind": "partial", "seg_id": 18, "text": "The", "meta": {"seg": 18}}
+{"t": 84.629, "kind": "partial", "seg_id": 18, "text": "The new", "meta": {"seg": 18}}
+{"t": 84.788, "kind": "partial", "seg_id": 18, "text": "The new in", "meta": {"seg": 18}}
+{"t": 84.949, "kind": "partial", "seg_id": 18, "text": "The new in for an", "meta": {"seg": 18}}
+{"t": 85.108, "kind": "partial", "seg_id": 18, "text": "The new inference", "meta": {"seg": 18}}
+{"t": 85.269, "kind": "sealed", "seg_id": 17, "text": "New.", "meta": {"rev": 1}}
+{"t": 85.429, "kind": "partial", "seg_id": 18, "text": "The new inference chip", "meta": {"seg": 18}}
+{"t": 85.589, "kind": "partial", "seg_id": 18, "text": "The new inference chip cut", "meta": {"seg": 18}}
+{"t": 85.749, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts", "meta": {"seg": 18}}
+{"t": 85.908, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power", "meta": {"seg": 18}}
+{"t": 86.229, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by", "meta": {"seg": 18}}
+{"t": 86.548, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty", "meta": {"seg": 18}}
+{"t": 86.868, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five", "meta": {"seg": 18}}
+{"t": 87.029, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five per", "meta": {"seg": 18}}
+{"t": 87.349, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent", "meta": {"seg": 18}}
+{"t": 87.509, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent an", "meta": {"seg": 18}}
+{"t": 87.669, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raise", "meta": {"seg": 18}}
+{"t": 87.829, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises", "meta": {"seg": 18}}
+{"t": 88.149, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises through", "meta": {"seg": 18}}
+{"t": 88.468, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises through put", "meta": {"seg": 18}}
+{"t": 88.629, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises throughput to", "meta": {"seg": 18}}
+{"t": 88.788, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises throughput to one", "meta": {"seg": 18}}
+{"t": 89.269, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises throughput to one thousand", "meta": {"seg": 18}}
+{"t": 89.428, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises throughput to one thousand two", "meta": {"seg": 18}}
+{"t": 89.589, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises throughput to one thousand to hon", "meta": {"seg": 18}}
+{"t": 89.748, "kind": "partial", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises throughput to one thousand two hundred", "meta": {"seg": 18}}
+{"t": 89.748, "kind": "final", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises throughput to one thousand two hundred.", "meta": {"rev": 1, "closed": true, "dur_s": 6.04, "finalize_ms": 0.0, "seg": 18}}
+{"t": 90.009, "kind": "partial", "seg_id": 19, "text": "Toe", "meta": {"seg": 19}}
+{"t": 90.169, "kind": "partial", "seg_id": 19, "text": "Tokens", "meta": {"seg": 19}}
+{"t": 90.329, "kind": "partial", "seg_id": 19, "text": "Tokens are", "meta": {"seg": 19}}
+{"t": 90.649, "kind": "partial", "seg_id": 19, "text": "Tokens are second", "meta": {"seg": 19}}
+{"t": 90.809, "kind": "partial", "seg_id": 19, "text": "Tokens are second per", "meta": {"seg": 19}}
+{"t": 91.009, "kind": "final", "seg_id": 19, "text": "Tokens are second per.", "meta": {"rev": 1, "closed": false, "dur_s": 0.98, "finalize_ms": 260.5, "seg": 19}}
+{"t": 91.369, "kind": "sealed", "seg_id": 18, "text": "The new inference chip cuts power by thirty five percent and raises throughput to one thousand two hundred.", "meta": {"rev": 1}}
+{"t": 93.269, "kind": "partial", "seg_id": 19, "text": "Tokens are second per. Card", "meta": {"seg": 20}}
+{"t": 93.389, "kind": "sealed", "seg_id": 19, "text": "Tokens are second per.", "meta": {"rev": 1}}
+{"t": 93.748, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if", "meta": {"seg": 20}}
+{"t": 93.909, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if Les", "meta": {"seg": 20}}
+{"t": 94.069, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if Leighton", "meta": {"seg": 20}}
+{"t": 94.549, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency ik see", "meta": {"seg": 20}}
+{"t": 94.708, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds", "meta": {"seg": 20}}
+{"t": 94.869, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two", "meta": {"seg": 20}}
+{"t": 95.028, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hun", "meta": {"seg": 20}}
+{"t": 95.189, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred", "meta": {"seg": 20}}
+{"t": 95.348, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred mil", "meta": {"seg": 20}}
+{"t": 95.828, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds", "meta": {"seg": 20}}
+{"t": 96.308, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the", "meta": {"seg": 20}}
+{"t": 96.629, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the CIS", "meta": {"seg": 20}}
+{"t": 96.789, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system", "meta": {"seg": 20}}
+{"t": 96.948, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system auto", "meta": {"seg": 20}}
+{"t": 97.109, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automat", "meta": {"seg": 20}}
+{"t": 97.269, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatic", "meta": {"seg": 20}}
+{"t": 97.428, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically", "meta": {"seg": 20}}
+{"t": 97.748, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically falls", "meta": {"seg": 20}}
+{"t": 98.068, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically falls back", "meta": {"seg": 20}}
+{"t": 98.228, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically falls back to", "meta": {"seg": 20}}
+{"t": 98.388, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically falls back to the", "meta": {"seg": 20}}
+{"t": 98.548, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically falls back to the pre v", "meta": {"seg": 20}}
+{"t": 98.709, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically falls back to the previous", "meta": {"seg": 20}}
+{"t": 98.869, "kind": "partial", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically falls back to the previous MHA", "meta": {"seg": 20}}
+{"t": 98.949, "kind": "final", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically falls back to the previous MHA.", "meta": {"rev": 2, "closed": true, "dur_s": 5.68, "finalize_ms": 260.7, "seg": 20}}
+{"t": 100.913, "kind": "sealed", "seg_id": 19, "text": "Tokens are second per Card if latency exceeds two hundred milliseconds the system automatically falls back to the previous MHA.", "meta": {"rev": 2}}

@@ -1,0 +1,1141 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 9a41116..f77bd7e 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -3,7 +3,7 @@
+ > 给接手这份代码的 agent。**读完这一份就能开工**，不必通读 `docs/` 里 20 份改动记录。
+ > 历史决策、失败方案、每日变动见 [`docs/DEVLOG.md`](docs/DEVLOG.md)（按需查，不要一次读完）。
+ >
+-> 基线：2026-11-02 · git `7bdd4ec` · 295 passed · 代码 23k 行
++> 基线：2026-11-05 · git `4ba0ee9`（阶段 4 未提交）· 609 passed / 2 xfailed · src 18.5k + tests 9.3k 行
+ 
+ ---
+ 
+@@ -21,7 +21,7 @@ Windows 桌面实时同传。采系统声音（WASAPI 环回）或麦克风 →
+ 
+ ```bash
+ # 全部命令都在 echobridge/ 下执行。venv 未安装为包，必须带 PYTHONPATH=src
+-PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q        # 单元测试，295 passed / ~19s
++PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q        # 单元测试，609 passed / 2 xfailed / ~28s
+ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面回归，约 40s
+ ```
+ 
+@@ -34,7 +34,7 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面
+ | `tools/run_provider.py <provider> "<wav>" [--no-mt] [--lang=zh] [--mt=baidu]` | 同上，更细的参数控制 |
+ | `PYTHONPATH=src .venv/Scripts/python.exe tools/compare_views.py` | 各引擎字幕形态对比 |
+ 
+-**测中英方向必须显式给 `--lang=zh`**：断句阈值（中文 500 / 英文 1050）和面板 interp 都由它推。
++**测中英方向必须显式给 `--lang=zh`**：断句阈值（中文 650、百度 500；英文 1050）和面板 interp 都由它推。
+ **回归脚本必须跑在临时配置上**：它会点界面下拉，旧版把 `config.json` 写成测试末态（`mode=asr`、`ko→ko`）。
+ 
+ 测试音频在 `test video/`（不进 git）：`eng-ch test.wav`（英中）、`zh-jiebian test.wav`（中文辩论 556s）。
+@@ -69,8 +69,8 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面
+ | 文件 | 管什么 | 改动频率 |
+ |---|---|---|
+ | `capabilities.py` | **唯一事实源**：引擎能听哪些语言、是否自带译文、每家字幕策略 `SubtitlePolicy` | 加引擎时才动 |
+-| `engine.py` (1487) | 管线编排：断句、落句、装行、翻译调度、收尾 | 最常改，也最容易改坏 |
+-| `subtitle.py` (796) | **句界唯一事实源**：`SENT_END`、`punct_end_index`、`strip_head`、`extends`、`sentence_state`、`RowAssembler` | 改文本判据只改这里 |
++| `engine.py` (1905) | 管线编排：断句、落句、装行、翻译调度、收尾 | 最常改，也最容易改坏 |
++| `subtitle.py` (840) | **句界唯一事实源**：`SENT_END`、`punct_end_index`、`strip_head`、`extends`、`sentence_state`、`RowAssembler` | 改文本判据只改这里 |
+ | `asr/*.py` | 9 个识别适配器，每个只负责协议与"本段全文" | 按引擎隔离 |
+ | `asr/link.py` | 建连治理：`warmup()` 后台建连、`PendingAudio` 有界缓存、`owner_of()` 按音频偏移归属 | 很少动 |
+ | `asr/punct_rule.py` | `RulePunctuatedAsr`：给无标点引擎补句号/大写（partial **绝不补**） | 很少动 |
+@@ -179,6 +179,38 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面
+ **自带译文的引擎（`translation="builtin"`）绕过翻译层**，面板的翻译下拉置灰。
+ `qwen_translate` / `azure_translate` 属此类。
+ 
++### 阶段 5 实测（2026-11-05，按轮次见 `docs/quality/STAGE5_SCORECARD.md`）
++
++样本：中文 `zh-fin-120s.wav` 真实会议；英文 `stage5_tts/en.wav` 12 句固定 TTS
++（真实 `en-fin-110s` 只有 1–5 行，行级指标不够）。VAD 基准 650/1050ms。
++
++| provider | 中文 CER | 英文 WER | zh→en L1 / L4 / R1 / 行每分 | en→zh L1 / L4 / R1 / 行每分 | 一句话 |
++|---|---:|---:|---|---|---|
++| `volc` | **1.87%** | **12.37%** | 621 / 2655 / 9.2% / 8.0 | 610 / 2330 / 8.9% / 10.7 | 两个方向 L1/L4 中位数在门槛内；P95/冷启动待验证 |
++| `aliyun` | 13.13% | 14.52% | 600 / 3766 / 24.0% / 13.0 | 461 / 1715 / 13.9% / 13.1 | 中文弱；en 连续讲话并成一行；作业量 1.6× |
++| `baidu` | 9.06% | 18.28% | 560 / 2410 / 32.8% / 10.5 | 321 / 2647 / 27.3% / 7.8 | 终译最快，改写最多 |
++| `google` | 8.75% | 38.17%（`long`）/ 30.11%（`chirp_3`） | 90 / 3400 / 16.2% / 9.0 | 320 / 1912 / 38.8% / 6.6 | 首字最快；MT 一抖 L4 P95 到 34s |
++| `azure_translate` | 21.25% | 30.11% | 1841 / 1956 / 5.9% / **29.5** | 823 / 1042 / 12.3% / 16.1 | 译文最稳最快，但切得太碎 |
++| `qwen_translate` | 15.00% | 54.84% | 985(n=1) / 1025 / 1.8% / 1.0 | 3680 / 3700 / 2.9% / 6.6 | 行数/首字不过关，仅诊断 |
++| `sherpa_online` | — | — | — | — | 离线兜底，中文叠字无标点 |
++
++**翻译层**（`p4-eval-v1.0` 120 句，60/方向）：
++
++| provider | en→zh P50/P95 | zh→en P50/P95 | 强制术语 | 数值保留 | 坑 |
++|---|---|---|---|---|---|
++| `baidu` | 536 / 3130ms | 493 / 1719ms | 68.1% / 69.4% | 94.0% / 100% | 偶发 SSL/ReadTimeout（本轮 1/60） |
++| `tencent_mt` | 970 / 1124ms | 957 / 1107ms | **85.1%** / 71.4% | **98.0%** / 85.1% | **RPM 60**；本轮 zh→en 5/60 次 429 |
++
++**`volc` + `baidu` 不是已批准的默认**：主矩阵单轮中文 L4 P95 **13.28s（n=11）**、
++英文 **4.97s（n=18）**，都没到 n≥20；固定计划复测（2 轮/方向，逐行 n=20/39）
++把 L4 P95 补到 **4.25/5.14s（过）**，但 L1 **980.1/880.6ms**、
++实发字符成本 **11.04/12.02 元/h**，L1/成本两项不过，**D5-01 复测后不批准**。
++**英→中同一 TTS 上阿里+百度的 L1/L4 中位数是 461/1715ms，比火山+百度的 610/2330ms 更低**；
++火山+百度的优势在行节奏/改写率，不是所有指标第一。`tencent_mt` 只作 en→zh 高精登记项：
++术语/数值更好，但 **RPM 60** 未限流，且 `interval_s=1.0` 只约束草稿、定稿仍发，不能保证合规。
++`azure_translate` 只适合「单连接、译文优先」，18 元/小时且中文切得碎；
++`google` 的 `long` 比 `chirp_3` 快但专名更差。
++
+ ---
+ 
+ ## 7. 现象 → 根因速查
+@@ -227,11 +259,18 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面
+ | 百度词中切 | 没有标点模型，只能靠 6s 硬切。出路是随包带 `online-punct-en`（~80MB onnx），接口已留 |
+ | 阿里/Qwen 一行到底 | `SentenceEnd` 给累积全文，`extends` 一路续写 |
+ | 阿里/Qwen `PendingAudio` 仍 1s | 和火山同样的问题，未调 |
+-| 自带领文引擎的「重译开关」 | 未实现 |
++| 自带译文引擎的「重译开关」 | 未实现 |
++| 火山冷启动偶发丢首句 | 阶段 5 **ASR-only** 英文 TTS 首轮：前 10s 无 partial/final，首条 final 在 13.6s；复测 WER 12.37%。端到端故障轮另有丢 895 帧记录。未定位是建连、`PendingAudio` 还是服务端首包，**不当成稳定结论** |
++| 腾讯 MT RPM 60 | 阶段 5 观测：zh→en 5/60 次 429。是否需要限流、如何同时约束草稿与定稿，留待 P4-07 + V1；不能靠 `interval_s` 或减少草稿保证合规 |
++| MT 队列满（P4-07-A） | 定稿被挤掉/未入队会发 `error(scope=mt, reason=queue_full_*, row, rev)`；草稿丢弃不记。满队仍会丢定稿（B/C 未做） |
++| 停机排空（P4-07-A） | start/stop 用 `_state_lock` 认领，停止固定本场 `_StopCtx`（run/asr/mt/cap/线程）；超时只发 `status=draining`（带 run），`asr.close()`/排空完成前 `draining=True`、`start()` 拒绝重开；ASR 回调入口先判 run+`_accept_finals`；采集帧 `_frame_lock` 内验场+入队，收尾先关闸再排帧后 flush；降级安装用 `_state_lock` 复核场次、实例只关一次；宿主统一走 `echobridge.drain.stop_and_wait`（stop 后台执行 + 绝对 deadline，`stop(run=…)` 绑场次）；`wait_drained` 按本场 `_stop_completed_at <= deadline` 判；GUI 关窗三态 idle/draining/authorized；C 已验收通过（PASS） |
++| 百度翻译 SSL 抖动 | 阶段 5 多次 `UNEXPECTED_EOF_WHILE_READING` / `ReadTimeout`；同一网络下腾讯端点未出现同类错误。不是代码 bug，但会影响 L4 尾长 |
++| 翻译字符账跨进程丢失 | `UsageTracker.load()` 只读 `days/total/quota`，不读 `chars`；新进程保存时会把上一次的字符数覆盖。只影响成本展示，不影响翻译 |
+ | 双路混音 / TTS / AEC | **明确不做**。无播报 → 无回声源，AEC 是无对象优化 |
+ | 适配器 `take_sentences()` 重构 | 未开始。当前走引擎层 `RowAssembler` |
+ | 热词表 / 全局快捷键 | 未做 |
+ | 粤语、日韩断句 | 只有逻辑归组（归中文组），未实测 |
++| iTour 同条件对标 | 本机有 `D:\iTourTranslator\iTourTranslator.exe`，但本轮没做同源录屏；**不写对方数字**，方案见阶段 1 §7 |
+ 
+ ---
+ 
+@@ -240,6 +279,8 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面
+ | 要什么 | 去哪 |
+ |---|---|
+ | **每日改动、失败方案、阈值来历** | `docs/DEVLOG.md` ← 排查历史问题时先看这个 |
++| **阶段 5 引擎横向对比、推荐组合、成本** | `docs/quality/STAGE5_SCORECARD.md` |
++| **阶段 5 推荐决策表与回滚** | `docs/quality/STAGE5_DECISION_TABLE.md` |
+ | 一条字幕的完整链路规格、五个延迟指标 | `docs/同传链路.md` |
+ | 引擎凭证怎么申请 | `docs/凭证清单.md` |
+ | 原版 iTour 怎么分级、为什么选这些引擎 | `docs/原版分级分类.md` |
+diff --git a/README.md b/README.md
+index eebfa0f..0be18b9 100644
+--- a/README.md
++++ b/README.md
+@@ -52,7 +52,7 @@ run-debug.bat transcribe samples\speech_zh.mp3 --realtime
+ .venv\Scripts\python.exe tools\regress_all.py --quick    :: 跳过联网项
+ ```
+ 
+-28 项覆盖配置读写、供应商构造、引擎生命周期与降级、用量额度、界面按钮/方向/字幕条/
++35 项覆盖配置读写、供应商构造、引擎生命周期与降级、用量额度、界面按钮/方向/字幕条/
+ 设置页/额度对话框/滚轮、本机与云端两条链路、`doctor` 与 `providers`。
+ 它**不会改写 `config.json`**（界面用例会点下拉，落盘已在测试里掐断）。
+ 
+@@ -108,7 +108,7 @@ def build(cfg, on_error=None):
+ | 层级 | 选什么 | 说明 |
+ |---|---|---|
+ | 模式 | 语音识别 / 同声传译 | 识别只出原文；同传再加译文 |
+-| 引擎 | 火山 / 阿里 / 百度 / Azure / Google / 本机 | 下拉项后面直接标能力，如「百度实时（中/英/粤）」「Google 实时（9 语种）」「Azure 识别+翻译一体（自带译文）」 |
++| 引擎 | 火山 / 阿里 / 百度 / Azure 识别+翻译 / Azure 只识别 / Google / Qwen 实时翻译 / 本机 | 下拉项后面直接标能力，如「百度实时（中/英/粤）」「Google 实时（9 语种）」「Azure 识别+翻译一体（自带译文）」 |
+ | 语言 | 识别模式：一种语言<br>同传模式：源 → 目标 | **只列当前引擎听得懂的语言**；目标语言只列当前译文来源能译成的 |
+ 
+ 能力的唯一事实源是 `src/echobridge/capabilities.py`：每个引擎声明 `langs`（能听哪些）、
+@@ -187,14 +187,14 @@ def build(cfg, on_error=None):
+ 
+ | provider | 协议 | 能听 | 凭证 | 备注 |
+ |---|---|---|---|---|
+-| `baidu` | 百度 WebSocket 实时 | 中 / 英 / 粤 | AppID + API Key | 中英最快（实测首字 720ms） |
+-| `azure_translate` | Speech SDK `TranslationRecognizer` | 中英日韩粤法德西俄 | Key + 区域 | 识别+翻译一体，原版同款 |
++| `baidu` | 百度 WebSocket 实时 | 中 / 英 / 粤 | AppID + API Key | 首字 0.32–0.56s（阶段 5）；全小写无标点，改写率最高 |
++| `azure_translate` | Speech SDK `TranslationRecognizer` | 中英日韩粤法德西俄 | Key + 区域 | 识别+翻译一体，原版同款；中文会切得很碎（120s 59 行），18 元/小时 |
+ | `azure_speech` | Speech SDK `SpeechRecognizer` | 中英日韩粤法德西俄 | Key + 区域 | 只识别，译文走 mt 层 |
+-| `aliyun` | NLS WebSocket（JSON 帧） | 中 / 英 | AccessKeyId + Secret + AppKey | 语种绑项目，中英各一个 AppKey |
+-| `volc` | 火山 v3 双向流式（二进制帧） | 中 / 英 | API Key 或 AppID+Token | 豆包 2.0；25 语种属另一个端点 |
+-| `google` | **v2** gRPC StreamingRecognize | 中英日韩粤法德西俄（9） | 服务账号 JSON 或 token | chirp_3 中文准但首条约 4s；国内需代理 |
+-| `qwen_translate` | Qwen3.8 Realtime（WebSocket） | 中英日韩法德西俄（8） | DashScope Key | 识别+翻译一体；**源语言由服务端自动检测**；整句下发，靠 `reveal_cps` 逐字上屏 |
+-| `sherpa_online` | 本机 sherpa-onnx | 中 / 英 | 无（模型文件） | 不联网、零费用 |
++| `aliyun` | NLS WebSocket（JSON 帧） | 中 / 英 | AccessKeyId + Secret + AppKey | 语种绑项目，中英各一个 AppKey；英文连续讲话会并成一行 |
++| `volc` | 火山 v3 双向流式（二进制帧） | 中 / 英 | API Key 或 AppID+Token | 豆包 2.0；阶段 5 两个方向 L1/L4 中位数在候选门槛内，P95/冷启动待验证 |
++| `google` | **v2** gRPC StreamingRecognize | 中英日韩粤法德西俄（9） | 服务账号 JSON 或 token | 当前配置常用 `long`（快、专名弱）；`chirp_3` 更准但首条约 4s；国内需代理 |
++| `qwen_translate` | Qwen3.8 Realtime（WebSocket） | 中英日韩法德西俄（8） | DashScope Key | 识别+翻译一体；**源语言由服务端自动检测**；行数/首字不过关，阶段 5 只作诊断 |
++| `sherpa_online` | 本机 sherpa-onnx | 中 / 英 | 无（模型文件） | 不联网、零费用；中文叠字无标点，只适合草稿/离线 |
+ | `azure_mai` | MAI Streaming WebSocket | 同 azure_speech | 端点 + Key + 部署名 | 预览版，**界面已收起** |
+ | `ensemble` | 多引擎并行 | 取成员交集 | — | draft 出草稿，final 出定稿（**界面已收起**） |
+ 
+@@ -204,13 +204,15 @@ config.json 或命令行切，但不摆在界面上——它们要么需要额
+ **每家要什么、去哪拿，见 [docs/凭证清单.md](docs/凭证清单.md)。**
+ **原版怎么给这些引擎分档、哪个适合同传，见 [docs/原版分级分类.md](docs/原版分级分类.md)。**
+ **一条字幕从开口到上屏的完整链路、可调参数、实测数字，见 [docs/同传链路.md](docs/同传链路.md)。**
++**阶段 5 同音频横向对比、推荐组合与成本，见 [docs/quality/STAGE5_SCORECARD.md](docs/quality/STAGE5_SCORECARD.md)。**
+ 
+ 
+ ## Azure 语音
+ 
+ **原版 iTour 用的是 `TranslationRecognizer`——识别和翻译在服务端一次完成**
+ （反编译可见 `using Microsoft.CognitiveServices.Speech.Translation` 与
+-`AddPhraseListGrammar`）。这就是当前默认配置。
++`AddPhraseListGrammar`）。这是**原版同款**，不是本工程的默认；本工程默认仍是
++「本机识别 + 不翻译」，推荐日常组合见 [`docs/quality/STAGE5_SCORECARD.md`](docs/quality/STAGE5_SCORECARD.md)。
+ 
+ | provider | 技术 | 译文来源 | 中间结果 | 要填 |
+ |---|---|---|---|---|
+@@ -306,21 +308,57 @@ docs/工程方案.md              设计决策、法务边界、路线图
+ 字号（译文 / 原文分开调）、透明度、点击穿透、**开始 / 暂停同传**、清空、隐藏。
+ 拖动窗口任意位置可移动；八个方向都能拉边框改大小。
+ 
+-## 当前状态（2026-10-28 实测）
++## 当前状态（2026-11-05 实测）
+ 
+ | 项 | 状态 |
+ |---|---|
+ | 百度 token | ✅ 已通 |
+ | 百度实时识别（流式） | ✅ 已通（中英粤） |
+-| 百度翻译 | ⏳ 需在 fanyi-api.baidu.com 单独注册（与语音账号不通用） |
+-| Azure 语音 / 翻译识别 | ✅ 已通（eastasia，英文 100%） |
++| 百度翻译 | ✅ 已通（fanyi-api.baidu.com，与语音账号分开注册） |
++| Azure 语音 / 翻译识别 | ✅ 已通（eastasia） |
+ | 阿里 NLS 实时 | ✅ 已通（需 RAM 授权 AliyunNLSFullAccess） |
+ | 火山流式 2.0 | ✅ 已通（资源 `volc.seedasr.sauc.duration`） |
+-| 本机环回采集 | ⏳ 本机当前无音频端点，待接耳机后验证 |
+-
+-一条命令看全部状态：`run.bat probe-baidu`
+-
+-### 纯识别延迟（只跑 ASR，不接翻译）
++| 腾讯混元翻译 | ✅ 已通（`hy-mt2-pro`，RPM 60） |
++| Qwen3.8 实时翻译 | ✅ 已通，但行数/首字不过关，只作诊断 |
++| 本机环回采集 | ✅ 已通（`doctor` 识别到 2 个环回设备） |
++
++一条命令看全部状态：`run-debug.bat doctor`
++
++### 阶段 5：端到端实测（2026-11-05，单轮主矩阵 + 复测）
++
++中文 `zh-fin-120s.wav`（真实会议，120s）；英文 `stage5_tts/en.wav`（12 句固定 TTS，
++100.6s，真实英文样本只有 1–5 行，不够做行级指标）。VAD 650/1050ms，
++`L1`=首字、`L4`=首译、`L5`=终译、`R1`=非前缀改写。全表见
++[`docs/quality/STAGE5_SCORECARD.md`](docs/quality/STAGE5_SCORECARD.md)。
++
++| 组合 | 方向 | 行/分 | L1 P50 | L4 P50 / P95 | L5 P50 | R1 改写 |
++|---|---|---:|---:|---:|---:|---:|
++| **火山 + 百度翻译** | 中→英 | 8.0 | 621ms | **2655 / 13284ms** | 1352ms | **9.2%** |
++| **火山 + 百度翻译** | 英→中 | **10.7** | 610ms | **2330 / 4970ms** | **844ms** | **8.9%** |
++| 阿里 + 百度翻译 | 中→英 | 13.0 | 600ms | 3766 / 6087ms | 2878ms | 24.0% |
++| 百度 + 百度翻译 | 中→英 | 10.5 | 560ms | 2410 / 3402ms | **499ms** | 32.8% |
++| Google + 百度翻译 | 中→英 | 9.0 | **90ms** | 3400 / 34231ms | 2427ms | 16.2% |
++| Azure 一体 | 中→英 | **29.5** | 1841ms | 1956 / 4960ms | 524ms | **5.9%** |
++| 阿里 + 百度翻译 | 英→中 | 13.1 | 461ms | **1715 / 3965ms** | 646ms | 13.9% |
++| Azure 一体 | 英→中 | 16.1 | 823ms | **1042 / 2805ms** | **280ms** | 12.3% |
++
++**结论（限定）**：火山 + 百度的主矩阵单轮里，中文 L4 P95 13.28s（n=11）、
++英文 4.97s（n=18），都没达到 n≥20；固定计划复测（每方向 2 轮，逐行 n=20/39）
++把 L4 P95 补到 **4.25/5.14s（过门槛）**，但 L1 P50 **980.1/880.6ms**、
++实发字符成本 **11.04/12.02 元/小时**，L1 与成本两项不过。
++因此它不能写进新用户模板；**D5-01 复测后不批准**。
++完整复测见 [`docs/quality/STAGE5_RETEST.md`](docs/quality/STAGE5_RETEST.md)。
++注意英→中同一 TTS 上阿里+百度的 L1/L4 中位数是 **461/1715ms**，比火山+百度的
++610/2330ms 更低；火山+百度的优势在行节奏/改写率，不是所有指标第一。
++`volc` 中文 CER 1.87%、英文 WER 12.37%（TTS 干净语音，不代表真实会议）。
++Google 首字最快但翻译一抖 L4 P95 就到 34s（故障轮）；Azure 译文最快最稳但中文切得碎、18 元/小时。
++**这些数字不改变任何默认值**：默认仍是本机识别 + 不翻译。
++
++复测已完成（n=20/39），L1 与实发字符成本不过；本轮**不提供推荐配置模板**，后续仅在 P4-07/V1 有新证据时再议。
++腾讯 MT 的「1 秒草稿」示例已撤下：`interval_s` 只约束草稿，定稿仍会发，
++无法保证总请求量 ≤60 RPM；本轮账号实测 5/60 次 429，限流适配留待 P4-07。
++
++### 纯识别延迟（2026-10-28，历史对照）
+ 
+ `tools/bench_asr_only.py`，10.85s 英文 / 12.17s 中文单段音频，实时节奏灌入，3 轮取稳态。
+ 首字＝开口到屏幕出字；落句＝停止说话到定稿（末尾补 1.5s 静音，给服务端断句）。
+@@ -333,13 +371,15 @@ docs/工程方案.md              设计决策、法务边界、路线图
+ | 阿里 NLS 实时 | 1.33s | 1.46s | 0.55s | 1.25s | 100% |
+ | 火山流式 2.0 | 1.44s | 1.94s | 1.00s | 1.93s | 100% |
+ 
+-结论：本地模型出字最快但中文会叠字、无标点；英文场景 Azure 语音综合最优
+-（首字 1.0s、落句 1.2s、准确率满分）。
++> 这张表只量「只跑 ASR」的首字/落句，不含量译文；端到端结论以上面的阶段 5 表为准。
++> 本地模型出字最快但中文叠字、无标点，只适合离线兜底或草稿。
+ 
+ ## 已知限制
+ 
+ - 仅 Windows（WASAPI 环回是核心能力）。
+ - 本机离线模型的中文准确率不够（会出现叠字），已接入云端识别作为替代，见 `docs/工程方案.md` §8.3。
+-- 百度识别链路已写完，但尚未用真实账号跑过——第一次用请先点「测试账号」。
++- 百度识别已用真实账号跑过；全小写无标点，靠本地 6s 硬切，阶段 5 中文改写率 32.8%。
++- 火山冷启动偶发丢首句（阶段 5 **ASR-only** 英文 TTS 首轮前 10s 无字、首条 final 13.6s；复测 WER 12.37%），未见稳定复现。
++- 百度翻译偶发 SSL/ReadTimeout；腾讯混元翻译 RPM 上限 60，本轮 zh→en 观测到 5/60 次 429。
+ - 机器上只有 HDMI 显示器音频时，息屏会导致音频端点消失，需先接耳机或唤醒显示器。
+ - 不提供语音播报，也不做虚拟麦克风驱动（不重签任何第三方驱动）。
+diff --git a/docs/DEVLOG.md b/docs/DEVLOG.md
+index b08f9ac..0ae9dea 100644
+--- a/docs/DEVLOG.md
++++ b/docs/DEVLOG.md
+@@ -1,4 +1,4 @@
+-# DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-11-02）
++# DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-11-05）
+ 
+ > **怎么用这份文件**
+ > - 排查一个"以前修过、现在又出现"的问题 → 看下面的「按症状索引」。
+@@ -32,6 +32,137 @@
+ 
+ ---
+ 
++## 2026-11-05 · 阶段 5：引擎方案与默认体验收敛（只出数据，不改默认）
++
++**做了什么**：同音频（中文真实会议 120s / 英文固定 TTS 100.6s）跑 6 家 ASR × 2 方向，
++另做 120 句 MT 固定集（百度/腾讯）、ASR-only CER/WER、成本与行节奏汇总。
++产物：`docs/quality/STAGE5_SCORECARD.md`、`STAGE5_DECISION_TABLE.md`、
++`STAGE5_REVIEW_A.md`；原始摘要 `docs/quality/results_stage5/`。
++
++**结论（限定，A 2026-11-05 裁定修订）**：火山 + 百度只是**优先复测候选**，不是默认：
++中文主矩阵 L4 P95 **13.28s（n=11）**、英文复测 **4.97s（n=18）** 都不到 20 条有效样本，
++成本上沿 **10.12 元/小时** 超 ¥10；pilot 的 5.12s 不能替代主矩阵。
++腾讯 MT en→zh 术语 85.1%、数值 98.0%、P95 1.1s，但 RPM 60 与 0.45s 草稿冲突
++（zh→en 5/60 429），`interval_s=1.0` 不能保证合规，只登记、不启用。
++Google 首字 90ms 最快，但故障轮 MT 一抖 L4 P95 到 34s；Azure 一体译文最快最稳，
++中文 120s 切成 59 行、18 元/小时。**D5-01 复测后不批准；D5-07 仅登记。**
++
++**复测（22:46–22:53）**：`volc+baidu` 每方向 2 轮，逐行 n=20/39；L4 P95 **4.25/5.14s 过**，
++但 L1 **980.1/880.6ms**、实发字符成本 **11.04/12.02 元/h** 不过；D5-01 复测后不批准。
++
++**R2 修订（23:00–23:35，A 判 CHANGES_REQUIRED）**：① `tools/stage5_pool.py` 改用
++`echobridge.bench.pct`（线性插值），L1 **980.1/880.6ms**、L4 P95 **4246.3/5138.6ms**；
++旧最近秩值 959.8/4114.1/5193.1 作废。② 报告分「配置值 / 生效值 / 首行观测」：
++配置 650/1050ms、12s，生效中文 **900ms**、英文 **1050ms**、硬切 **30s**（火山
++`preferred_min_silence_ms=900` 取 max、`preferred_max_segment_s=30` 覆盖）；
++日志的 `VAD 650ms` 打在 `prepare()` 之前。③ en-r1 20 行里 1 行 `born_by=final`，
++L4 分母 **19/19/0**；删无证据的 ReadTimeout/SSL 细分，只留
++`百度翻译错误 30000: text translate mt error`。④「冷/热」改称
++「每轮首个成功 L4 行 / 后续成功行」，本轮**没有单独测冷启动**。
++
++**P4-07-A（23:40–00:20）**：按 A 的裁定闭合三处——
++① 满队且无草稿可挤时，被挤掉/未入队的定稿发 `error(scope=mt, reason=queue_full_*, row, rev)`；
++字符计量从入队移到真正 `translate()` 前，被拒定稿不计 provider 调用。
++② 停机分「认领收尾 `_stop_finalized` / 完成收尾 `_stop_complete`」：`asr.close()` 阻塞或
++排空未完成时 `draining=True`，`start()` 拒绝重开；`invalidate()` 排空中只记 pending，不提前摘旧实例。
++③ 新增 `_prod_done` + `_mt_exit_ok` 门控 MT 退出：先等音频/ASR 生产者（3s），超时只发
++`draining(producer_alive=1)`，关 ASR、通知 MT、排空后才 `stopped`；迟到的最后一条定稿先翻译再 stopped。
++④ `_prune_obsolete_mt` 记 `_mt_superseded`（row/rev/by_rev）；探针账本失败优先于“更高 rev 发布”，
++取代只认实际移除记录。新增 `fail_then_publish` / `supersede_then_empty` 两个交错场景。
++**A 第二轮复审又补三处**：⑤ `_loop` 在停机宽限期内不再因 `_stop` 直接退出，
++最后一帧照常处理，到 `_drain_deadline` 才 `_flush_on_stop`；⑥ 入队闸门
++`_accept_finals` + `_mt_gate_lock`：close 期间接纳尾包，close 后关闸，MT 退出前在闸门锁内
++**复查队列**，闸后旧回调计 `_mt_stale_dropped`；⑦ `_finish_stop` 在摘要/`stopped` 发完后
++才置 `_stop_complete`，事件带 `run` 场次号，界面忽略旧场通知。
++**A 第三轮复审的三个阻断（12:40–13:10）**：⑧ `stop()` 的 `running=False` 与
++`_stop_complete=False` 之间能被 `start()` 插入，旧收尾会关掉新场 ASR 并发 `stopped(run=2)`——
++改为 start/stop 共用 `_state_lock` 认领，停止把本场 `run/asr/mt/cap/线程` 固定进 `_StopCtx`，
++收尾只用快照、锁外才 join/close/emit；⑨ ASR 回调入口先判 `run`+`_accept_finals` 再碰书稿，
++已接纳回调计 `_asr_inflight`，MT 退出要求队列空且在途归零，`_cb_state.accepted` 放行
++已接纳回调的入队；⑩ 采集帧/设备错误按场绑定（`_on_block_for`/`_on_error_for`），
++`_signal_mt_stop` 关 `_accept_frames` 并清残留帧，宽限期内尾帧照收。
++新增 4 条单测（认领窗口、sink 拒收、已接纳回调、采集隔离）；第三轮 4 条在 `HEAD` 版引擎上
++**4 failed**、本版全绿。
++
++**A 第四轮复审的三处阻断（13:15–14:05）**：⑪ `_stop.set()` 早于 `_drain_deadline` 赋值，
++音频线程在中间遇空队列直接 break，尾句不落稿也不 flush 却报 `stopped`——改成**先设截止时间再置 `_stop`**，
++覆盖 `cap.join` 的 3s 上限；`started` 重复两遍收为每场一条。⑫ 宽限期内已入队的帧在 flush 时还躺在
++队列里被当残留清掉、旧回调验完场次后暂停能把帧/设备错误带进第 2 场——新增 `_frame_lock`，
++**验场+入队+关闸同一把锁**；到点先关闸，`_consume_received()` 排完已收帧再 `_flush_on_stop()`；
++设备错误带 `run`，界面按场过滤。⑬ ASR 降级预热在锁外阻塞、停止已认领时旧实例被关两次、
++候选一次没关——预热锁外，**安装用 `_state_lock` 复核 `run`/`running`**，停止已认领就关候选；
++`_close_asr_instance` 按实例记账，每个实例只关一次。
++新增 4 条单测（截止时间顺序、flush 前排帧、降级两序）；逐项撤回修复后分别红在
++`flush=0 → ['stopped']`、`('frame',7)` 不在顺序里、候选 `closed=0`。
++`tests/test_p4_07_final_queue.py` 共 17 条；探针 6 组 silent=0；全量 **591 passed / 2 xfailed**；
++GUI **36 项 35/0/1**。A 2026-11-06 13:58 **PASS_WITH_NOTES**（无阻断），C 启动。
++
++**P4-07-C（14:10–15:05）**：宿主停机统一入口 `echobridge/drain.py:stop_and_wait`
++——**`stop()` 放后台线程**（`asr.close()` 可能阻塞，同步调用会把总预算变成等 close），
++主线程按**发起停止时算好的绝对 deadline** 等 `Engine.wait_drained(deadline, run)`；
++返回 `drain_ok/drain_ms/budget_ms/queued/queued_finals/inflight`，超时用 `timeout_note` 结案。
++`Engine.wait_drained` 判据是「`not running` 且 `_stop_complete`」——运行中 `_stop_complete`
++本来就是 True，只看它会误读成“已排空”；两字段在 `_state_lock` 里一起读；`run_no` 变了说明
++本场已结束，直接 True。`Engine.pending` 暴露待译账。
++接入：GUI `closeEvent` 钩子（运行/排空中 `ignore()` + 后台排空，完成发 `quitReady`，
++超时弹确认，`aboutToQuit` 再用总预算兜底）；`run_provider` 打印 `drain_timeout` 并 **exit 3**；
++`bench_e2e` 每轮 `stop_and_wait`，摘要写 `drain_ok/drain_timeout_ms/queued_finals/evidence_complete`，
++`should_abort_rounds` 超时即中止后续轮次；其余 4 个 tools 的 `eng.stop()` 统一换 `stop_and_wait`。
++顺手按 A 的可延期建议，把设备错误的日志/通知移出 `_frame_lock`（锁内只判场次）。
++新增 `tests/test_p4_07c_drain_wait.py` 5 条；全量 **596 passed / 2 xfailed**；
++GUI **37 项 36/0/1**；`config.json` 未写。
++
++**C 第二轮修复（20:10–21:05，A 判 CHANGES_REQUIRED）**：⑭ `wait_drained` 原来“现在看到完成”
++就返回 True——close 在 deadline 之后才结束时，轮询被拖过去也会报成功。改为 `_finish_stop` 记
++本场 `_stop_completed_at`，用 **`completed_at <= deadline`** 判；`stop()` 增加 `run` 参数并在
++`_state_lock` 内校验，迟到的后台 stop 不会停掉第 2 场（`stop_and_wait` 把 run 一起传下去）。
++⑮ GUI 关窗改三态 `idle/draining/authorized`：排空中重复点关闭继续 `ignore()`（原来 `_closing`
++分支直接 accept，一点就关）；超时选「仍要退出」先置 authorized 再 `panel.close()`，不会又触发
++一轮排空；`aboutToQuit` 复用 `_quit_result`。
++⑯ 补上 `bench_e2e` 的 `stop_and_wait` 导入（此前实际轮次 NameError）；收工即 `col.frozen=True`
++（`__call__`/`_route` 都判），先封存证据再写 `drain_ok=false`，避免迟到 MT 记录让
++`col.jobs.values()` 抛 dictionary changed size；`cli.cmd_transcribe` 接入 `stop_and_wait`，
++超时打印并返回 3。
++验证：`bench_e2e --rounds 2 --drain-timeout 0.001` 实跑只出第 1 轮，摘要
++`drain_ok=false / drain_timeout_ms=20.6 / evidence_complete=false`；`transcribe` 替身返回 3；
++新增 3 条单测（迟到完成、旧场迟到 stop、CLI 超时），共 **8 条**；全量 **599 passed / 2 xfailed**；
++GUI **37 项 36/0/1**。
++
++**C 第三轮修复（23:05–23:55，A 判 CHANGES_REQUIRED）**：⑰ 完成记录改 `_stop_done: {run: at}`，
++按场保留、`stop()` 不清上一场——同一场同一个过期 deadline，第 2 场开始停止前后都必须
++返回 False（此前会被清成 True）。⑱ `start()` 与 `_on_stopped` 在 `_close_state != "idle"`
++时不开新场并清空待重开请求：关窗期间旧场 `stopped` 只恢复界面，退出时不会留一个在跑的第 2 场。
++⑲ 基准超时走独立分支 `_drain_failure_summary`，**不读 Collector**，直接写
++`rows=0 / metrics={} / drain_ok=false / evidence_complete=false` 并中止；迟到记录越过
++`frozen` 检查也不会再把失败摘要弄丢。实跑 `--rounds 2 --drain-timeout 0.001`：只落 1 份摘要、
++无第 2 轮。新增 2 条单测（过期结论不翻转、失败摘要不依赖账本），C 共 **10 条**；
++全量 **601 passed / 2 xfailed**；GUI **37 项 36/0/1**。
++
++**C 第四轮修复（11-07 10:20–10:55，A 判 CHANGES_REQUIRED）**：⑳ `aboutToQuit` 原来只要
++`_quit_result` 非空就复用。第 1 场关窗超时后选「继续等待」、重开第 2 场，再退出时会把
++第 1 场的结果当第 2 场的结案——第 2 场带着 1 条在译 + 1 条定稿排队退出，ASR 未关。
++改法：`stop_and_wait` 结果带 `run`；「继续等待」时清空 `_quit_result`；`_on_quit` 只在
++`_close_state == "authorized"` 且 `result["run"] == 当前 run` 时复用，否则为当前场重新结案。
++新增界面用例 `t_ui_quit_same_run`（跨场重新结案 + 同场只等一次）；撤回复用条件后该用例
++报 `期望 [2]，实际 []`。全量 **601 passed / 2 xfailed**；GUI **38 项 37/0/1**。
++
++**C 验收与真机预算校准（11-07 10:15–10:45）**：A 判 **PASS**（跨场退出第 2 场单独结案、
++1 条在译 + 1 条排队均发布、ASR 已关；同场强退只等一次）。随后用 `volc + baidu` 真机跑
++19 次停机（中→英 8、英→中 9）加基准 2 轮，记录 `stop_and_wait` 的 `drain_ms`：
++中→英 中位 632.1 / P95 6043.3 / 最大 7430.4ms；英→中 中位 609.4 / P95 5331.6 / 最大
++8220.7ms；基准 692.2 / 653.6ms。**没有一次超时，超时积压 0**；15/12/20 秒维持不变，
++CLI 12s 最紧（余 3.8s），若日志出现 `drain_timeout` 先把 CLI 提到 15s。
++结论与复现见 `docs/quality/STAGE4_P4-07C_BUDGET.md`。下一步开 B（满队定稿终态账本 + L1 对照）。
++
++**没做**：不改 `config.py` 默认值、不改用户 `config.json`、不改界面下拉；
++`config.example.json` 的 `aliyun+280ms` → `volc+650ms` 只写在决策表 D5-01；A 复测后不批准。
++iTour 本机有 exe，但未做同源录屏，**不写对方数字**。
++
++**顺带发现**：`UsageTracker.load()` 不读 `chars`，跨进程会覆盖翻译字符账（E-04）；
++`tools/bench_e2e.py` 打印 n=0 指标时 `None` 格式化崩溃（已修，只影响控制台）。
++
++---
++
+ ## 2026-11-03 · 阶段 2 第 1 轮：落句重复（只复现、不改行为）
+ 
+ **结论**：阿里在中文连续讲话下会把**已交付的整段前缀重发一遍**——23 行里 6 行重复（26%），
+@@ -889,3 +1020,96 @@ GUI 未接线。全量 382 passed / 2 xfailed（引用提交结果，收尾轮
+ 1. 它是在补信息，还是在猜信息？
+ 2. 它会让另一家变形吗？
+ 3. 它改的是节奏，还是改的是事实？
++
++**C 校准口径订正 + B 任务卡（11-07 10:40–11:05）**：`STAGE4_P4-07C_BUDGET.md` 统一三处口径——
++19 次 = 17 次 `run_provider` + 2 轮基准；余量表头改「本入口预算余量」（基准按 20s 算 19308ms）；
++本批超时样本 0，正常结案后队列清空，超时积压留空。
++新增 `STAGE4_P4-07B_TASKCARD.md`：满队验收（基线 13/2 → 目标 15/0/0，按 `(run,row,rev)` 对账）、
++负载边界（`_mtq` 12 + `_mt_inbox` 512，等待只在 `mt-feeder`，采集/识别不阻塞，超界显式失败）、
++L1 对照（成对交替、n≥20 才判 P95、P50 差值 ≤ +100ms、丢帧硬红线）。
++先跑 5 轮重复基线估波动：轮内 P50 1250.9–2481.0ms、每轮 L1 有效 n=1–2、无丢帧、drain 592.8–936.3ms。
++
++**B 卡第二轮修订（11-07 11:00–11:15，A 判 CHANGES_REQUIRED）**：① 容量从「512 inbox / 524 上限」
++改成**瞬时积压**并据排空时间定规模：inbox **16** + `_mtq` 12 = **28 等待 + 1 在译 = 29 接纳上限**。
++524 条按 300ms/条要 157.2s，远超任何宿主预算；16 格覆盖验收的 14 条连发，29 条在 300ms 下
++8.7s 排完（12/15/20s 都够）。超界按**入口实际占用**拒收（`queue_overflow_final_dropped`），
++**接纳=入队同一步**（`_mt_gate_lock` 内判场次+闸门+占用+追加），已接纳定稿不再因容量被挤掉
++（删除 C 的 `get_nowait()` 挤最旧定稿路径）。
++② 补停机交接：feeder 阻塞前**必须释放 `_mt_gate_lock`**；关闸后已获准回调仍完成入队；
++MT 退出条件加 `_feeder_done` + inbox 空 + 无 held，**不依赖哨兵腾位置**（改 0.1s 轮询）；
++`pending` 加 `inbox`（含 feeder 手里那条）与 `queued_finals` 两级合并计数，每条只计一次；
++新增「满队 + feeder 等待 + 已获准回调」交错验收。
++③ L1 改**同负载下 B−C 配对**（原来比的是常态 vs 满队，测到的是负载差）；183ms 是独立样本的
++均值差标准误，不能给 P50/P95 定线。+200/+400ms 只作**预先约定的回归上限**，判定改为
++轮对差值 d_i 的 95% bootstrap 上界 ≤ +200ms；n≥30 仍是采样下限。
++**Gate 0 已用 C 版实测**：从 `zh-jiebian test.wav` 截 120s（60–180s）为
++`test video/zh-l1-120s.wav`（不入 git），一轮得 rows 44 / `born_by=final` 6 / L1 有效 **38** /
++P50 **400.6ms** / P95 1541.4 / 丢帧 0 / `clock_ok=true` / drain 651.8ms——
++单轮即过 n≥30，采样瓶颈变成**轮对数**（每档 6 对，跨线加到 8–10 对）。
++满队档 Gate 0 待压力桩（seq≤12 → 4000ms）后用 C 版补；压力档必须**关草稿**
++（草稿也走 `translate()`，会吃掉慢槽位），bench 需加 `--mt-stub` / `--no-draft` / `--sample-pending`。
++证据 `docs/quality/results_p4_07/gate0_zh120s_asr_only_summary.json`。
++
++**B 卡第三轮修订 + 基准工具 + C 版满队 Gate 0（11-07 11:15–12:30，A 第二次 CHANGES_REQUIRED）**：
++- 卡改三处：① 29 条写成**瞬时未结上限**（16 待转交 + 12 待 MT + 1 在译），拆开
++  「满载拒收（第 30 条立即显式失败）」与「尾包成功（先腾 1 格再放行回调）」；
++  15 条探针改为**先确认第 1 条进入 `translate()`** 再暂停 feeder；8.7s 明确写成
++  **替身翻译服务时间**，宿主是否按时结案只看完整 `drain_ms`。
++  ② 停机交接写到交接点：feeder 退出要等 `_asr_inflight==0`+inbox 空+无 held；
++  容量等待在共享锁外；`held → _mtq → inflight` 的摘除与计入在同一短临界区提交；
++  `queued` 含两级、`queued_finals` 是定稿子集；补 B1（空 inbox 仍有尾回调）、
++  B2（转交瞬间取 pending）、B3（满队+feeder 等待+已获准回调）三个交错。
++  ③ L1 判定改 **`mean(d_i)` + 轮对 bootstrap 单侧 95% 上界 ≤ +200ms**；
++  P95 尾部线 +400ms 只在 n≥30 且 6 对都有 P95 时给，同样用 `mean(p_i)` 单侧上界。
++- `tools/bench_e2e.py` 新增 `--mt-stub` / `--stub-fast-ms` / `--stub-block` /
++  `--prefill-finals` / `--no-draft` / `--sample-pending`，输出 `l1_single_*`、
++  `mtq_peak`、`queued_finals_peak`、`saturated_spans`、`l1_saturated_*` 与 `_pending.csv`。
++- **Gate 0（C 版、120s 素材、MT 替身、关草稿）**：
++  - 常态：单段 L1 **n=6 / P50 1460.7**，`_mtq` 峰值 4，`drain_ms` 1303.9；
++  - 满队：预填 12 + 阻塞窗 0–75s → `_mtq` 峰值 **12**、**持续 76.7s**，
++    单段 L1 **n=6 / P50 850.5**，窗口内 **n=4 / 1000.2**，C 版满队丢 5 条定稿，
++    `drain_ms` 651.4。
++  - **自然到达堆不满**：云端分段 15–20s 一条，40s 压力窗峰值只到 6 条，
++    均匀到达假设不成立 → 改预填 + 阻塞窗，与语音密度解耦。
++  - **量测口径修正**：跨段合并行（`segments>1`）的 `a_on` 取首段、partial 落在后段，
++    实测 P50 **10.9s**；同轮单段行只有 0.85–1.46s。L1 只认单段行，合并行与
++    `born_by=final` 一并记缺测。
++  - 单段只有 **6 条/轮** → 每格 n≥30 需 ≥5 轮；6 个有效轮对 ≈36 条/格。
++- 新增 `tests/test_p4_07b_bench_stub.py` 4 条（区间解析、单段筛选、满队时段与窗口内 L1、
++  无积压时为空）；全量 **605 passed / 2 xfailed**；GUI **38 项 37/0/1**。
++
++**B 卡第四轮修订 + 离线重算（11-07 12:35–13:20，A 第三次 CHANGES_REQUIRED）**：
++- ① feeder 退出条件从 `_stop` 改成 **`_feeder_stop`（`close()` 返回之后才置）** + inbox 空 +
++  无 held + `_asr_inflight==0`：停止刚发起、close 还没交尾包时，前三项可能同时成立，
++  只看 `_stop` 会提前退出。转交/取件/读 `pending` 三处转移都改为同一短锁成对提交
++  （`put_nowait` 与清 held 一起；`_mtq` 摘取与 `_mt_busy` 一起）。
++  交错补成 **B1a**（close 未交尾包、暂时无在途回调）与 **B1b**（空 inbox 仍有已获准回调）。
++- ② **`segments == 1` 不是“单音频段”**：它只是 `len(clocks)`，同一段发两次定稿就会变 2，
++  把一条 500ms 的有效行误判成“合并行”。改为 Collector 存真实 `meta.seg`，
++  analyze 用 `seg_ids==1 且首个 partial 与首个 final 同段` 判有效；clocks 原样保留供 L3/L5 配对。
++  跨段行不再一律当伪影删掉，仍进 `l1_all_*`。
++- ③ 满队主统计窗**冻结 0–75s**；`queued_finals≥8` 与 `_mtq==12` 分开记：
++  **76.7s 是前者，后者只有 53.5s（22.0–75.5）**，不能写“全程满 12 格”。
++- **离线重算**（`tools/l1_recheck.py`，只读产物）：C-normal 整轮 6 / 单段 6 / 主窗 **4**，
++  P50 1460.7；C-full 整轮 7 / 单段 **7** / 主窗 **3**，P50 1200.2（旧口径误排除了那条 900.5）。
++  按主窗 3 条/轮，满队档 n≥30 需 **10 对**，常态需 8 对；六对不能算成 36 条。
++  P95 尾部线当前素材**不判**（轮内只有 3–4 条），只作描述量。
++- 工具补 `--l1-window`、CSV 增 `seg_ids`/`l1_valid_seg`、summary 增 `l1_win_*`/`mtq_full_*`；
++  `tests/test_p4_07b_bench_stub.py` 扩到 **7 条**（含“同段两次定稿仍有效”“真正跨段单列”）。
++  全量 **608 passed / 2 xfailed**；GUI **38 项 37/0/1**。
++
++**B 卡第五轮修订（11-07 13:30–14:05，A 第四次 CHANGES_REQUIRED）**：
++- ① **B3 拆成四步**（不再要求“满格同时尾包也不被拒”，那与 5a 冲突）：29 条占满后先断言
++  `queued_finals=28`、`inflight=1`；再验证 feeder 阻塞在 put 时**共享锁仍可获取**；
++  让 feeder 完成一次转交腾出 1 格；最后才放行已获准尾包 → 入队、`published`、再 `stopped`。
++  收发总口径固定为「**锁外等容量，锁内非阻塞收发并记账**」。
++- ② **缺段号不算匹配**：Collector 保留每条事件的段号位置（缺失记 None），`_seg_state` 分
++  `single/cross/unknown` 三态；`unknown` 不进主样本。旧产物用同轮同 `(row, rev)` 的定稿 MT
++  记录补证（`l1_recheck.py`），补到 `cross=0/unknown=0`（normal 补 6 条、full 补 7 条），
++  主窗 n 与 P50 不变（4/1460.7、3/1200.2）。
++- ③ **主窗两条前置**：`a_on` 显式判 `None`（0.0s 开口不能被 `a_on or -1` 丢掉）；
++  满队轮要求主窗内每条入样行的开口都落在 `queued_finals≥8` 区间，覆盖不足该轮作废、不换窗。
++  full `win_outside=0 / coverage_ok=true`；normal 记 N/A。
++- 测试改成走 **Collector → analyze**：同段双定稿仍有效、真正跨段单列、首条 final 缺段号记
++  unknown，另加 0.0s 入样与覆盖两条；`tests/test_p4_07b_bench_stub.py` **8 条**。
++  全量 **609 passed / 2 xfailed**；GUI **38 项 37/0/1**。
+diff --git a/src/echobridge/capabilities.py b/src/echobridge/capabilities.py
+index 8b9f280..c4b5b41 100644
+--- a/src/echobridge/capabilities.py
++++ b/src/echobridge/capabilities.py
+@@ -225,15 +225,6 @@ SERVER_SENTENCE = SubtitlePolicy(
+     reveal_cps=40.0,
+ )
+ 
+-#: Azure Speech / Speech-Translate。
+-#: SDK 的 `recognizing`（中间结果）一律不带标点、全小写；`recognized`（final）
+-#: **也不给**——试过 `SpeechServiceResponse_RequestPunctuationBoundary="true"`，
+-#: 属性名在 Python SDK 里存在、设置不报错，但 `TranslationRecognizer` 的结果
+-#: 依旧是一串 `well let me just set the record straight it is a privilege…`。
+-#: 而且服务端断句很慢：实测 32 秒只给 3 条 final，第一条在 20.11 秒。
+-#:
+-#: 所以它和百度同一类：**本地补标点 + 靠停顿断句**（`cloud_punct=False`
+-#: 会让 `factory` 包上 `RulePunctuatedAsr`，段首大写、段末补句号）。
+ #: Google Speech-to-Text V2（chirp_3）流式。
+ #: 它的 `is_final` 是**音频片段级**的，不是句子级：32.5 秒实测 63 条 final，
+ #: 内容是同一句的逐版改写（`But let me just set.` → `set the record.` →
+@@ -253,6 +244,15 @@ GOOGLE_CHUNK = SubtitlePolicy(
+     tail_grace_ms=1200,
+ )
+ 
++#: Azure Speech / Speech-Translate。
++#: SDK 的 `recognizing`（中间结果）一律不带标点、全小写；`recognized`（final）
++#: **也不给**——试过 `SpeechServiceResponse_RequestPunctuationBoundary="true"`，
++#: 属性名在 Python SDK 里存在、设置不报错，但 `TranslationRecognizer` 的结果
++#: 依旧是一串 `well let me just set the record straight it is a privilege…`。
++#: 而且服务端断句很慢：实测 32 秒只给 3 条 final，第一条在 20.11 秒。
++#:
++#: 所以它和百度同一类：**本地补标点 + 靠停顿断句**（`cloud_punct=False`
++#: 会让 `factory` 包上 `RulePunctuatedAsr`，段首大写、段末补句号）。
+ AZURE_SENTENCE = SubtitlePolicy(
+     cloud_punct=False,
+     cased=False,
+diff --git a/tools/bench_e2e.py b/tools/bench_e2e.py
+index 89a76cf..12589aa 100644
+--- a/tools/bench_e2e.py
++++ b/tools/bench_e2e.py
+@@ -45,6 +45,7 @@ import shutil
+ import statistics
+ import sys
+ import tempfile
++import threading
+ import time
+ from pathlib import Path
+ 
+@@ -54,6 +55,7 @@ from echobridge import bench
+ from echobridge import capabilities as caps
+ from echobridge.audio.util import load_audio
+ from echobridge.config import CONFIG_PATH, AppConfig
++from echobridge.drain import stop_and_wait
+ from echobridge.engine import Engine
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+@@ -63,7 +65,8 @@ CLOCK_SAMPLE_MAX = 4000     # 时钟映射最多存多少个点；超出才等
+ 
+ CSV_COLS = [
+     "round", "row", "born_by", "segments", "dur_s", "a_on", "a_off",
+-    "L1_first_char_ms", "L2_stable_ms", "L3_final_ms", "L3p_placeholder_ms",
++    "L1_first_char_ms", "seg_ids", "seg_state", "l1_valid_seg",
++    "L2_stable_ms", "L3_final_ms", "L3p_placeholder_ms",
+     "L4_mt_first_ms", "L4_kind", "L4_applicable", "L4_failed", "L4_na_reason",
+     "L5_mt_final_ms", "mt_paired",
+     "L6_paint_after_partial_ms", "L6_paint_after_mt_ms", "L3_minus_engine_ms",
+@@ -96,14 +99,24 @@ class Collector:
+         self.first_event_t = 0.0
+         self.last_event_t = 0.0
+         self.text_events = 0          # partial/final/译文条数，用来判断"引擎真的出字了"
++        #: 收工后封存：迟到的 MT/事件记录不许再改账本，
++        #: 否则 `col.jobs.values()` 边遍历边加键会报 dictionary changed size。
++        self.frozen = False
+ 
+     def _row(self, rid: int) -> dict:
+         return self.rows.setdefault(
+             rid,
+-            {"partial": [], "final": [], "draft": [], "mt": [], "first": ""},
++            {
++                "partial": [], "final": [], "draft": [], "mt": [], "first": "",
++                #: 真实音频段号（`meta.seg`）。`segments` 只是 clocks/finals 的条数，
++                #: 同一段发两次定稿会让它为 2，不能拿它判“跨段”。
++                "psegs": [], "fsegs": [],
++            },
+         )
+ 
+     def __call__(self, ev) -> None:
++        if self.frozen:
++            return
+         if ev.kind in ("status", "metric", "error"):
+             if ev.kind == "error":
+                 self.errors.append(f"{ev.meta.get('scope', '')}:{ev.text}"[:120])
+@@ -117,8 +130,12 @@ class Collector:
+             g["first"] = ev.kind
+         if ev.kind in ("partial", "final", "draft_translation", "translation"):
+             self.text_events += 1
++        seg = ev.meta.get("seg")
+         if ev.kind == "partial":
+             g["partial"].append((t, ev.text))
++            # **保留位置**：缺段号也要占位，否则“首条 final 缺段号、后续有”会被
++            # 当成同段匹配（A 的反例）。判有效性时按位比较。
++            g["psegs"].append(seg if isinstance(seg, int) else None)
+             bench.note(
+                 "event", ev="partial", row=ev.seg_id, n=len(ev.text),
+                 h=bench.digest(ev.text), seg=ev.meta.get("seg"),
+@@ -126,11 +143,12 @@ class Collector:
+         elif ev.kind == "final":
+             ph = bool(ev.meta.get("placeholder"))
+             g["final"].append((t, ev.text, ph, ev.meta))
++            g["fsegs"].append(seg if isinstance(seg, int) else None)
+             bench.note(
+                 "event", ev="final", row=ev.seg_id, n=len(ev.text),
+                 h=bench.digest(ev.text), ph=ph, dur_s=ev.meta.get("dur_s"),
+                 fin_ms=ev.meta.get("finalize_ms"), rev=ev.meta.get("rev"),
+-                closed=ev.meta.get("closed"),
++                closed=ev.meta.get("closed"), seg=seg,
+             )
+         elif ev.kind == "draft_translation":
+             g["draft"].append((t, ev.text))
+@@ -146,6 +164,8 @@ class Collector:
+ 
+ def _route(rec: dict, col: Collector) -> None:
+     """旁路记录（paint / mt / seg_clock）不走事件流，单独归位。"""
++    if col.frozen:
++        return
+     kind = rec.get("kind")
+     rid = rec.get("row")
+     if kind == "paint":
+@@ -161,7 +181,102 @@ def _route(rec: dict, col: Collector) -> None:
+ 
+ 
+ # --------------------------------------------------------------------- 回放
+-def feed(eng: Engine, audio: np.ndarray, sr: int, block: int, pacing: str) -> int:
++class AudioPos:
++    """当前回放到的音频位置（秒）。压力替身与采样器都读它。
++
++    不能用 `bench.now()`：那是墙钟相对量；压力窗要按**音频时间**定义，
++    否则实时/快放两种节奏下窗口落点不同，压力不可复现。
++    """
++
++    __slots__ = ("pos",)
++
++    def __init__(self) -> None:
++        self.pos = 0.0
++
++
++class StubMt:
++    """确定性翻译替身：常态 `fast_ms`；压力窗内**阻塞到窗尾**再返回。
++
++    为什么按窗阻塞而不是按请求序号加延迟：120s 素材约 0.37 条/s（间隔 2.7s），
++    单条延迟要 >2.7s 才可能积压，爬到 12 条得等几十秒；按音频窗直接压住，
++    积压条数与窗口长度一一对应，且与调度快慢无关。
++    """
++
++    name = "stub"
++    supports_context = False
++    glossary_mode = "none"
++
++    def __init__(
++        self,
++        pos: AudioPos,
++        fast_ms: float = 300.0,
++        block: tuple[float | None, float | None] = (None, None),
++        stop: threading.Event | None = None,
++    ) -> None:
++        self._pos = pos
++        self._fast_ms = max(0.0, float(fast_ms))
++        self._from, self._until = block
++        self._stop = stop or threading.Event()
++        self.calls = 0
++
++    def warmup(self) -> None:
++        pass
++
++    def translate(self, text, context=None, *, terms=None) -> str:
++        self.calls += 1
++        if self._from is not None and self._until is not None:
++            if self._from <= self._pos.pos < self._until:
++                # 窗内：压住不返回，直到音频走过窗尾（或停止）
++                while self._pos.pos < self._until and not self._stop.is_set():
++                    time.sleep(0.02)
++        if self._fast_ms:
++            time.sleep(self._fast_ms / 1000.0)
++        return "T:" + text
++
++
++class PendingSampler(threading.Thread):
++    """按固定间隔采样队列占用，用来证明「满队」与 L1 测量确实重叠。"""
++
++    def __init__(self, eng: Engine, pos: AudioPos, stop: threading.Event, interval: float = 0.2) -> None:
++        super().__init__(name="pending-sampler", daemon=True)
++        self._eng = eng
++        self._pos = pos
++        self._stop = stop
++        self._interval = interval
++        self.samples: list[dict] = []
++
++    def run(self) -> None:
++        while not self._stop.is_set():
++            try:
++                qsize = self._eng._mtq.qsize()
++                pend = self._eng.pending
++            except Exception:
++                break
++            self.samples.append(
++                {
++                    "audio_pos": round(self._pos.pos, 3),
++                    "mtq": qsize,
++                    "queued": pend.get("queued", 0),
++                    "queued_finals": pend.get("queued_finals", 0),
++                    "inflight": pend.get("inflight", 0),
++                }
++            )
++            time.sleep(self._interval)
++
++
++def _parse_window(text: str) -> tuple[float | None, float | None]:
++    """`\"15-55\"` → (15.0, 55.0)；空串 → (None, None)。"""
++    raw = (text or "").strip()
++    if not raw:
++        return (None, None)
++    try:
++        a, b = raw.split("-", 1)
++        return (float(a), float(b))
++    except Exception as e:
++        raise SystemExit(f"--stub-block 需要形如 15-55 的音频秒区间：{e}")
++
++
++def feed(eng: Engine, audio: np.ndarray, sr: int, block: int, pacing: str, pos: AudioPos | None = None) -> int:
+     """按块喂音频。`realtime` 用绝对时刻排程，避免累积漂移。
+ 
+     返回**推进了多少块**——合成钟每块前进一个 `block_ms`，最后一小块也一样，
+@@ -175,6 +290,8 @@ def feed(eng: Engine, audio: np.ndarray, sr: int, block: int, pacing: str) -> in
+             if dt > 0:
+                 time.sleep(dt)
+         bench.clock.add(k / sr)
++        if pos is not None:
++            pos.pos = k / sr
+         eng.push(audio[k : k + block])
+         blocks += 1
+     return blocks
+@@ -232,6 +349,13 @@ def analyze(
+             continue
+ 
+         clocks = col.clocks.get(rid, [])
++        # 真实音频段：partial/final 的 `meta.seg`。**不改 clocks**——L3/L5 还要按
++        # final 与时钟逐条配对；`segments=len(clocks)` 只表示“定稿/时钟条数”，
++        # 同一段发两次定稿也会变成 2，不能拿来判跨段（A 的反例）。
++        psegs, fsegs = g.get("psegs", []), g.get("fsegs", [])
++        seg_ids = sorted({x for x in (psegs + fsegs) if isinstance(x, int)})
++        seg_state = _seg_state(psegs, fsegs)
++        l1_valid_seg = seg_state == "single"
+         # `clocks` 与"真正发出去的 final 事件"一一对应（被 Line 拒掉的 final
+         # 不会走到埋点那一步），所以按下标配对，不要一律取 `[-1]`：
+         # 一行可能先来真 final、再来占位 final，取最后一条会把基准推到后面的段上。
+@@ -300,6 +424,9 @@ def analyze(
+             "row": rid,
+             "born_by": born_by,
+             "segments": len(clocks),
++            "seg_ids": len(seg_ids),
++            "seg_state": seg_state,
++            "l1_valid_seg": l1_valid_seg,
+             "dur_s": round(dur_s, 2),
+             "a_on": round(a_on, 3) if a_on is not None else None,
+             "a_off": round(a_off_last, 3) if a_off_last is not None else None,
+@@ -451,6 +578,180 @@ def summarize(
+     }
+ 
+ 
++def _drain_failure_summary(
++    args, cfg: AppConfig, clip: Path, audio: np.ndarray, round_id: int, drain: dict
++) -> dict:
++    """超时轮的最小失败摘要：**不读 Collector**。
++
++    迟到的事件/MT 记录可能已经越过 `frozen` 检查，正在往 `col.rows/jobs` 里写。
++    这时再跑 `analyze/summarize`（要遍历这些字典）会直接抛
++    `dictionary changed size during iteration`，连失败摘要都落不了盘。
++    所以超时走独立分支：写死零行 + `drain_ok=false`，然后中止。
++    """
++    return {
++        "round": round_id,
++        "provider": args.provider,
++        "mt_provider": cfg.mt.provider,
++        "src": args.lang,
++        "dst": args.dst,
++        "clip": clip.name,
++        "clip_dur": round(float(audio.size) / cfg.audio.samplerate, 2),
++        "pacing": args.pacing,
++        "rows": 0,
++        "rows_measurable": 0,
++        "rows_born_by_final": 0,
++        "clock_ok": False,
++        "clock_reason": "drain_timeout",
++        "metrics": {},
++        "mt": {
++            "jobs": 0,
++            "drafts": 0,
++            "wait_p50": 0,
++            "wait_p95": 0,
++            "call_p50": 0,
++            "call_p95": 0,
++        },
++        "drain_ok": False,
++        "drain_ms": drain["drain_ms"],
++        "drain_budget_ms": drain["budget_ms"],
++        "drain_timeout_ms": drain["drain_ms"],
++        "queued_finals": drain["queued_finals"],
++        "evidence_ok": False,
++        "evidence_complete": False,
++    }
++
++
++FULL_FINALS = 8                 # 积压门槛：待译定稿 >= 8（A 定的“确实有积压”）
++MTQ_CAP = 12                    # _mtq 容量，用于区分“真的满格”
++#: 满队主统计窗（音频秒）：**冻结**，C/B 都按同一窗口选样。
++#: 窗外的 L1 另外报，不混进主判定。
++L1_MAIN_WINDOW = (0.0, 75.0)
++
++
++def _spans(samples: list[dict], pred) -> list[list[float]]:
++    """把采样折成满足条件的时段；段尾取**最后一个满足的采样**。"""
++    spans: list[list[float]] = []
++    start = None
++    prev = None
++    for smp in samples:
++        ok = pred(smp)
++        if ok and start is None:
++            start = smp["audio_pos"]
++        if not ok and start is not None:
++            spans.append([start, prev["audio_pos"] if prev else smp["audio_pos"]])
++            start = None
++        prev = smp
++    if start is not None:
++        spans.append([start, samples[-1]["audio_pos"]])
++    return spans
++
++
++def _single_seg_l1(
++    rows: list[dict],
++    window: tuple[float, float] = L1_MAIN_WINDOW,
++    spans: list[list[float]] | None = None,
++) -> dict:
++    """单音频段行的 L1：全轮一份、主统计窗一份。
++
++    “单段”按 **真实 `meta.seg`** 判（`seg_ids == 1` 且首个 partial 与首个 final 同段），
++    不用 `segments=len(clocks)`——同一段发两次定稿会让它为 2（A 的反例）。
++    跨段行仍进 `l1_all_*`，只是不进主判定；不能一律当伪影删掉。
++    """
++    lo, hi = window
++    valid = [
++        r for r in rows
++        if r.get("l1_valid_seg") and r.get("L1_first_char_ms") is not None
++    ]
++    # `a_on or -1` 会把恰好 0.0s 开口的行当假值丢掉（A 的纠正）：显式判 None。
++    in_win = [
++        r for r in valid
++        if r.get("a_on") is not None and lo <= r["a_on"] <= hi
++    ]
++    covered = [
++        r for r in in_win
++        if spans and any(a <= r["a_on"] <= b for a, b in spans)
++    ]
++    win_coverage_ok = None
++    if spans:
++        win_coverage_ok = bool(in_win) and len(covered) == len(in_win)
++    all_l1 = [r["L1_first_char_ms"] for r in rows if r.get("L1_first_char_ms") is not None]
++    vals = [r["L1_first_char_ms"] for r in valid]
++    win_vals = [r["L1_first_char_ms"] for r in in_win]
++
++    def _p50(xs):
++        return round(statistics.median(xs), 1) if xs else None
++
++    def _p95(xs):
++        return round(float(np.percentile(xs, 95, method="linear")), 1) if len(xs) >= 2 else None
++
++    return {
++        "l1_single_n": len(vals),
++        "l1_single_p50": _p50(vals),
++        "l1_single_p95": _p95(vals),
++        "l1_win_n": len(win_vals),
++        "l1_win_p50": _p50(win_vals),
++        "l1_win_p95": _p95(win_vals),
++        "l1_window": [lo, hi],
++        "l1_all_n": len(all_l1),
++        "l1_all_p50": _p50(all_l1),
++        "l1_win_covered_n": len(covered),
++        "l1_win_outside_n": len(in_win) - len(covered),
++        "win_coverage_ok": win_coverage_ok,
++        "l1_cross_seg_rows": sum(1 for r in rows if r.get("seg_state") == "cross"),
++        "l1_unknown_seg_rows": sum(1 for r in rows if r.get("seg_state") == "unknown"),
++        "l1_born_final": sum(1 for r in rows if r.get("born_by") == "final"),
++    }
++
++
++def _seg_state(psegs: list, fsegs: list) -> str:
++    """判定一行属于「单段 / 跨段 / 段号不明」。
++
++    **缺段号不算匹配**（A 的纠正）：只要首条 partial 或首条 final 的段号缺失，
++    就无法证明它们同段，记 `unknown`，不进主样本；旧产物可用同轮同 `(row, rev)`
++    的定稿 MT 记录补证（见 `tools/l1_recheck.py`）。
++    """
++    known = {s for s in (list(psegs) + list(fsegs)) if isinstance(s, int)}
++    if len(known) > 1:
++        return "cross"
++    if not psegs or not fsegs:
++        return "unknown"
++    if not isinstance(psegs[0], int) or not isinstance(fsegs[0], int):
++        return "unknown"
++    if len(known) == 1 and psegs[0] == fsegs[0]:
++        return "single"
++    return "unknown"
++
++
++def _saturation_stats(samples: list[dict]) -> dict:
++    """压力覆盖证据：`queued_finals≥8` 与 `_mtq==12` 分别记时段，不能混写。
++
++    A 的纠正：76.7s 是 `queued_finals≥8`；真正 `_mtq` 满格只有 53.5s 左右。
++    压力是否覆盖主统计窗，看这两个时段与 `l1_win_*` 是否重叠。
++    """
++    if not samples:
++        return {}
++    fins = _spans(samples, lambda s: s["queued_finals"] >= FULL_FINALS)
++    full = _spans(samples, lambda s: s["mtq"] >= MTQ_CAP)
++    return {
++        "pending_sampled": len(samples),
++        "mtq_peak": max(s["mtq"] for s in samples),
++        "queued_finals_peak": max(s["queued_finals"] for s in samples),
++        "pending_saturated_spans": [[round(a, 1), round(b, 1)] for a, b in fins],
++        "pending_saturated_s": round(sum(b - a for a, b in fins), 1),
++        "mtq_full_spans": [[round(a, 1), round(b, 1)] for a, b in full],
++        "mtq_full_s": round(sum(b - a for a, b in full), 1),
++    }
++
++
++def write_pending_csv(samples: list[dict], path: Path) -> None:
++    cols = ["audio_pos", "mtq", "queued", "queued_finals", "inflight"]
++    with path.open("w", encoding="utf-8", newline="") as f:
++        w = csv.DictWriter(f, fieldnames=cols)
++        w.writeheader()
++        for smp in samples:
++            w.writerow({k: smp.get(k) for k in cols})
++
++
+ # --------------------------------------------------------------------- 单轮
+ def run_round(args, audio: np.ndarray, cfg: AppConfig, round_id: int, outdir: Path) -> dict:
+     bench.clock.clear()
+@@ -473,10 +774,34 @@ def run_round(args, audio: np.ndarray, cfg: AppConfig, round_id: int, outdir: Pa
+ 
+     eng = Engine(cfg, col)
+     eng.prepare()
++    pos = AudioPos()
++    stub: StubMt | None = None
++    stub_stop = threading.Event()
++    if getattr(args, "mt_stub", False):
++        stub = StubMt(
++            pos,
++            fast_ms=getattr(args, "stub_fast_ms", 300.0),
++            block=_parse_window(getattr(args, "stub_block", "")),
++            stop=stub_stop,
++        )
++        eng._mt = stub
++        eng._provisional_on = False
++    elif getattr(args, "no_draft", False):
++        eng._provisional_on = False
+     eng.start(capture=False)
++    if getattr(args, "prefill_finals", 0):
++        # 预填：让整段测量窗内 `_mtq` 都是满的。真实素材的云端分段常是 15–20s 一条，
++        # 靠自然到达永远堆不到 8 条；预填把“满队”变成确定条件，且与音频无关。
++        for i in range(int(args.prefill_finals)):
++            eng._enqueue_mt(-1 - i, f"prefill final {i}", 1, -1 - i)
++    sampler: PendingSampler | None = None
++    sampler_stop = threading.Event()
++    if getattr(args, "sample_pending", False):
++        sampler = PendingSampler(eng, pos, sampler_stop)
++        sampler.start()
+     frame_zero: float | None = None
+     try:
+-        blocks = feed(eng, audio, cfg.audio.samplerate, cfg.audio.block_frames, args.pacing)
++        blocks = feed(eng, audio, cfg.audio.samplerate, cfg.audio.block_frames, args.pacing, pos)
+         # 诊断：合成钟与墙钟各自走到哪儿了。回放跑偏时，这条记录能立刻看出来，
+         # 而不是等到 `fin_ms` 莫名其妙变成 0 才怀疑时钟。
+         #
+@@ -510,22 +835,65 @@ def run_round(args, audio: np.ndarray, cfg: AppConfig, round_id: int, outdir: Pa
+         )
+         wait_quiet(eng, col, args.quiet_s, args.max_wait_s)
+     finally:
+-        eng.stop()
++        if sampler is not None:
++            sampler_stop.set()
++            sampler.join(1.0)
++        stub_stop.set()
++        drain = stop_and_wait(eng, args.drain_timeout)
++        # 先封存证据再汇总：超时后迟到的 MT 记录仍在往 col 里写，
++        # `col.jobs.values()` 遍历途中加键会直接抛异常，连失败摘要都写不出来。
++        col.frozen = True
+         time.sleep(0.2)
+ 
+-    ok = bench.clock.realtime and (eng.dropped_frames == 0)
++    if not drain["drain_ok"]:
++        # 超时直接结案：先把失败摘要落盘，再中止（main 看到 drain_ok=false 不再开下一轮）
++        summary = _drain_failure_summary(args, cfg, clip, audio, round_id, drain)
++        finish_round(summary, bench.note, bench.close, bench.status)
++        summary["evidence_complete"] = False
++        (outdir / f"{base}_summary.json").write_text(
++            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
++        )
++        write_csv([], outdir / f"{base}.csv")
++        return {"summary": summary, "jsonl": jsonl, "csv": outdir / f"{base}.csv", "rows": []}
++
++    ok = bench.clock.realtime and (eng.dropped_frames == 0) and drain["drain_ok"]
+     reason = bench.clock.invalid_reason or ("dropped_frames" if eng.dropped_frames else "")
++    if not drain["drain_ok"]:
++        reason = "drain_timeout" if not reason else f"{reason}+drain_timeout"
+     rows = analyze(
+         col, round_id, ok, frame_zero=bench.rel(frame_zero) if frame_zero is not None else None
+     )
+     summary = summarize(rows, ok, reason, col, eng.dropped_frames, eng.lag_ms_max)
+     summary.update(
+         provider=args.provider, mt_provider=cfg.mt.provider, src=args.lang, dst=args.dst,
+-        clip=clip.name, pacing=args.pacing, round=round_id,
++        clip=clip.name, clip_dur=round(float(audio.size) / cfg.audio.samplerate, 2),
++        pacing=args.pacing, round=round_id,
++        drain_ok=bool(drain["drain_ok"]), drain_ms=drain["drain_ms"],
++        drain_budget_ms=drain["budget_ms"],
+     )
+     # 注意顺序：**先写摘要、再关闭、关闭之后才取最终状态**。
+     # 刷盘与关文件的失败只可能发生在这两步里，提前读状态会把坏日志报成"有效基准"。
++    sat = _saturation_stats(sampler.samples) if sampler is not None else {}
++    summary.update(
++        _single_seg_l1(
++            rows,
++            _parse_window(args.l1_window),
++            sat.get("pending_saturated_spans"),
++        )
++    )
++    if sat:
++        summary.update(sat)
++        summary["mt_stub"] = True
++        summary["stub_fast_ms"] = getattr(args, "stub_fast_ms", None)
++        summary["stub_block"] = getattr(args, "stub_block", "")
++        summary["no_draft"] = True
++        write_pending_csv(sampler.samples, outdir / f"{base}_pending.csv")
++    if stub is not None:
++        summary["stub_calls"] = stub.calls
+     finish_round(summary, bench.note, bench.close, bench.status)
++    summary["evidence_complete"] = bool(summary.get("evidence_ok", True)) and bool(
++        drain["drain_ok"]
++    )
+ 
+     write_csv(rows, outdir / f"{base}.csv")
+     (outdir / f"{base}_summary.json").write_text(
+@@ -563,6 +931,14 @@ def write_csv(rows: list[dict], path: Path) -> None:
+             w.writerow(r)
+ 
+ 
++def should_abort_rounds(summary: dict) -> bool:
++    """该轮排空超时 -> 证据不完整，必须中止后续轮次。
++
++    旧线程可能还在排空/写日志，此时开下一轮会把它的记录混进新轮。
++    """
++    return not bool(summary.get("drain_ok", True))
++
++
+ # --------------------------------------------------------------------- 入口
+ def main(argv: list[str] | None = None) -> int:
+     ap = argparse.ArgumentParser(description=__doc__)
+@@ -572,6 +948,49 @@ def main(argv: list[str] | None = None) -> int:
+     ap.add_argument("--dst", default="en", help="目标语言；留空 = 只识别")
+     ap.add_argument("--mt", default="", help="覆盖翻译引擎；留空用配置里的")
+     ap.add_argument("--rounds", type=int, default=1)
++    ap.add_argument(
++        "--drain-timeout",
++        type=float,
++        default=20.0,
++        help="每轮停机总预算（秒）：从发起停止起覆盖 close/排空/收尾；超时该轮证据标不完整并中止后续轮次",
++    )
++    ap.add_argument(
++        "--mt-stub",
++        action="store_true",
++        help="用确定性翻译替身替代真实 MT（Gate 0 / L1 对照用）",
++    )
++    ap.add_argument(
++        "--stub-fast-ms",
++        type=float,
++        default=300.0,
++        help="替身常态延迟（毫秒）",
++    )
++    ap.add_argument(
++        "--stub-block",
++        default="",
++        help="压力窗（音频秒，形如 15-55）：窗内替身阻塞到窗尾，用于制造真实积压",
++    )
++    ap.add_argument(
++        "--no-draft",
++        action="store_true",
++        help="关闭草稿翻译：压力脚本要按定稿序号/时序复现，草稿会抢占慢槽位",
++    )
++    ap.add_argument(
++        "--l1-window",
++        default="0-75",
++        help="满队主统计窗（音频秒，形如 0-75）：C/B 必须同一窗口选样",
++    )
++    ap.add_argument(
++        "--prefill-finals",
++        type=int,
++        default=0,
++        help="压力档：启动后先塞 N 条合成定稿把 _mtq 占满（负 row 号，不进分析）",
++    )
++    ap.add_argument(
++        "--sample-pending",
++        action="store_true",
++        help="按 0.2s 采样 _mtq/pending，证明满队与 L1 测量重叠",
++    )
+     ap.add_argument("--pacing", choices=("realtime", "fast"), default="realtime")
+     ap.add_argument("--quiet-s", type=float, default=None,
+                     help="事件静默多久算收工；默认实时 3s / 快放 8s")
+@@ -623,13 +1042,22 @@ def main(argv: list[str] | None = None) -> int:
+         if not s.get("evidence_ok", True):
+             print(f"  ⚠ 观测失败：{s.get('log_error', '')}｜本轮日志不完整，不作为有效基准")
+         for k, m in s["metrics"].items():
+-            print(f"  {k:<28} n={m['n']:<3} p50={m['p50']:>8}  p95={m['p95']:>8}")
++            # n=0 的指标（如 L3p/L6 没有样本）只写 p50、没有 p95 键。
++            # 以前这里直接格式化 None，整轮跑完才在打印阶段崩掉，产物在、控制台报错。
++            p50 = m.get("p50")
++            p95 = m.get("p95")
++            p50_s = "—" if p50 is None else f"{p50:>8}"
++            p95_s = "—" if p95 is None else f"{p95:>8}"
++            print(f"  {k:<28} n={m['n']:<3} p50={p50_s}  p95={p95_s}")
+         j = s["mt"]
+         if j["jobs"]:
+             print(f"  MT 作业 {j['jobs']}（草稿 {j['drafts']}）"
+                   f" 排队 p50/p95 {j['wait_p50']}/{j['wait_p95']}ms"
+                   f" 调用 p50/p95 {j['call_p50']}/{j['call_p95']}ms")
+         print(f"  → {res['jsonl'].name}")
++        if should_abort_rounds(s):
++            print("  ⚠ drain_timeout：本轮证据不完整，后续轮次中止（避免旧线程写进下一轮）")
++            break
+ 
+     print("\n注：L1/L2/L4 以本行开口为基准，L3/L5 以本行最后一句话尾为基准；"
+           "L6 是绘制事件，不等于屏幕光子。")

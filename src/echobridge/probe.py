@@ -22,7 +22,7 @@ def hr(title: str) -> None:
 def run(wav: str = "samples/speech_zh.mp3", skip_asr: bool = False) -> int:
     cfg = AppConfig.load()
     if not cfg.baidu.ready():
-        print("✗ 百度账号未配置，先到「设置 → 账号与密钥」里填。")
+        print("✗ 百度语音账号未配置，请到「设置 → 语音识别」选择「百度实时」填写。")
         return 2
 
     print(f"AppID {cfg.baidu.app_id}  Key {cfg.baidu.api_key[:4]}***{cfg.baidu.api_key[-4:]}")

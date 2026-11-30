@@ -4,12 +4,16 @@
   - 要快（<800ms 出结果才有意义）
   - 要短（字幕一行读得完）
   - 允许"半句直译"（原文还没说完，不能脑补）
-所以这里不做逐词对齐、不做术语表强制替换，只保留上下文与风格约束。
+
+术语约束由 `mt/glossary.py` 提供，**是否进请求由调用方按 provider 能力决定**；
+本层只声明协议，不强制替换、不改写任何 provider 的默认行为。
 """
 
 from __future__ import annotations
 
 from typing import Protocol
+
+from .glossary import TermHint
 
 
 class TranslationError(RuntimeError):
@@ -19,8 +23,17 @@ class TranslationError(RuntimeError):
 class Translator(Protocol):
     name: str
     supports_context: bool
+    #: prompt = 术语进提示词；native = provider 原生术语参数；
+    #: check_only = 只能后置检查；none = 不参与。
+    glossary_mode: str
 
-    def translate(self, text: str, context: list[tuple[str, str]] | None = None) -> str: ...
+    def translate(
+        self,
+        text: str,
+        context: list[tuple[str, str]] | None = None,
+        *,
+        terms: list[TermHint] | None = None,
+    ) -> str: ...
 
 
 class PassthroughTranslator:
@@ -28,8 +41,15 @@ class PassthroughTranslator:
 
     name = "passthrough"
     supports_context = False
+    glossary_mode = "none"
 
-    def translate(self, text: str, context: list[tuple[str, str]] | None = None) -> str:
+    def translate(
+        self,
+        text: str,
+        context: list[tuple[str, str]] | None = None,
+        *,
+        terms: list[TermHint] | None = None,
+    ) -> str:
         return text
 
 

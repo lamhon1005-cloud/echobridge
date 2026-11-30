@@ -449,3 +449,41 @@ def test_load_audio_mp3_never_shells_out(monkeypatch):
     )
     out = u.load_audio("samples/speech_zh.mp3", 16000)
     assert out.size > 16000
+
+
+# ---------------------------------------------------------------- 配置写盘护栏
+def test_save_refuses_to_wipe_every_credential(tmp_path):
+    """一份出厂默认的 AppConfig() 不许把带密钥的配置覆盖成空账号。
+
+    事故现场：临时脚本用默认配置调了一次 save()，整份 config.json 变成空账号，
+    而且没有任何报错——事后只能靠别处的备份找回。
+    """
+    p = tmp_path / "config.json"
+    good = AppConfig()
+    good.baidu.app_id, good.baidu.api_key, good.tencent.api_key = "1024", "k" * 20, "t" * 20
+    good.save(p)
+    before = p.read_text(encoding="utf-8")
+
+    blank = AppConfig()
+    with pytest.raises(RuntimeError) as ei:
+        blank.save(p)
+    assert "凭证" in str(ei.value)
+    assert p.read_text(encoding="utf-8") == before, "被拦下时旧文件要原样不动"
+
+
+def test_save_keeps_one_generation_and_allows_normal_edits(tmp_path):
+    p = tmp_path / "config.json"
+    cfg = AppConfig()
+    cfg.baidu.app_id, cfg.baidu.api_key = "1024", "k" * 20
+    cfg.save(p)
+    first = p.read_text(encoding="utf-8")
+
+    cfg.ui.overlay_rows = 3
+    cfg.save(p)
+    assert (tmp_path / "config.json.bak").read_text(encoding="utf-8") == first
+    assert AppConfig.load(p).ui.overlay_rows == 3
+
+    # 只清掉一项是正常操作（换账号），不该拦
+    cfg.baidu.api_key = ""
+    cfg.save(p)
+    assert AppConfig.load(p).baidu.app_id == "1024"

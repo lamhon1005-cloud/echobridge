@@ -10,17 +10,14 @@
     "margin_db": 9.0,
     "floor_db": -55.0,
     "min_speech_ms": 180,
-    "min_silence_ms": 280,
+    "min_silence_ms": 650,
     "min_silence_ms_en": 1050,
     "preroll_ms": 300,
     "max_segment_s": 12.0,
     "cloud_silence_ms": 400
   },
   "asr": {
-    "provider": "aliyun",
-    "model_dir": "models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
-    "num_threads": 2,
-    "decoding_method": "greedy_search",
+    "provider": "rumble2_flash",
     "language": "auto",
     "dev_pid": 15372,
     "lm_id": 0,
@@ -42,8 +39,8 @@
   "aliyun": {
     "access_key_id": "",
     "access_key_secret": "",
-    "app_key": "XirgGpkadPlgO6rx",
-    "app_key_en": "jLj2hviCQxgs8K4Q",
+    "app_key": "",
+    "app_key_en": "",
     "language": "zh",
     "area": "cn-shanghai",
     "token": "",
@@ -85,10 +82,47 @@
     "silence_ms": 500,
     "phrases": {}
   },
+  "deepseek": {
+    "api_key": ""
+  },
+  "local_inference": {
+    "parallel": true,
+    "asr_threads": 0,
+    "qwen_threads": null,
+    "rumble_threads": null,
+    "rumble_english_silence_ms": 700,
+    "llama_bin": "",
+    "llama_model": "",
+    "llama_mmproj": "",
+    "llama_qwen_model": "",
+    "llama_qwen_mmproj": "",
+    "llama_ctx": 4096,
+    "llama_port": 0
+  },
+  "local_mt": {
+    "model": "hy-mt3:1.8b-q4",
+    "files": {
+      "hy-mt3:1.8b-q4": "Hy-MT3-1.8B-GGUF/Hy-MT3-1.8B-Q4_K_M.gguf",
+      "hy-mt3:1.8b": "Hy-MT3-1.8B-GGUF/Hy-MT3-1.8B-Q8_0.gguf",
+      "hy-mt3:7b": "Hy-MT3-7B-GGUF/Hy-MT3-7B-Q4_K_M.gguf"
+    },
+    "threads": 0,
+    "ctx": 8192,
+    "temperature": 0.7,
+    "num_predict": 4096,
+    "top_k": 20,
+    "top_p": 0.6,
+    "repeat_penalty": 1.05,
+    "port": 0,
+    "timeout_s": 60.0,
+    "profiles": {},
+    "context_turns": 0
+  },
   "tencent": {
     "api_key": "",
     "base_url": "https://tokenhub.tencentmaas.com/v1",
-    "model": "hy-mt3-pro"
+    "model": "hy-mt3-pro",
+    "streaming": false
   },
   "fanyi": {
     "app_id": "",
@@ -97,14 +131,21 @@
     "model": "nmt"
   },
   "mt": {
-    "provider": "baidu",
+    "provider": "llamacpp",
     "base_url": "https://api.deepseek.com/v1",
     "api_key": "",
     "model": "deepseek-chat",
     "source_lang": "zh",
     "target_lang": "en",
     "context_turns": 2,
-    "timeout_s": 12.0
+    "context_mode": "legacy",
+    "context_budget_chars": 400,
+    "prompt_layout": "legacy",
+    "timeout_s": 12.0,
+    "glossary_enabled": false,
+    "glossary_path": "",
+    "glossary_domain": "",
+    "glossary_limit": 8
   },
   "interim": {
     "enabled": true,
@@ -115,15 +156,19 @@
     "stale_s": 6.0
   },
   "ui": {
-    "overlay_font_px": 31,
-    "overlay_src_px": 32,
     "overlay_opacity": 0.8,
+    "overlay_font_scale": 100,
+    "overlay_source_font_scale": 100,
     "overlay_width": 1536,
     "overlay_height": 267,
     "overlay_bottom_margin": 130,
+    "overlay_rows": 0,
+    "overlay_row_gap": 0,
     "show_source": true,
-    "history_lines": 1,
     "stream_font_px": 18,
-    "stream_block_lines": 2
+    "stream_block_lines": 2,
+    "motion": "soft",
+    "motion_ms": 450,
+    "content_ratio": 0.95
   }
 }

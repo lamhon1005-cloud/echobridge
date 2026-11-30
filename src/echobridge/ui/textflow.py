@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 
 #: 每块几句。**两个视图共用同一个值**。
 #:
@@ -21,7 +22,7 @@ import re
 #: 字幕条就把三句塞进一个块，主面板却是三块，两边彻底对不上。
 BLOCK_SENTENCES = 1
 
-from ..subtitle import open_tail
+from ..subtitle import _prefix_index, caption_unit_sentences, group_sentences, is_prefix_version, open_tail
 
 # CJK 字/标点各自成一个可断点；连续非空白（英文单词、数字）算一个整体；空白单独成 token。
 # 这样中文按字断、英文按词断，不会把 "safety" 拆成 "safe" + "ty"。
@@ -36,7 +37,7 @@ _TOKEN = re.compile(
 _CLOSE = "，。、；：！？…·,.;:!?)]}》」』”’"
 
 
-def wrap_lines(text: str, measure, width: int) -> list[str]:
+def wrap_lines(text: str, measure, width: int, *, balance_tail: bool = True) -> list[str]:
     """按像素宽度折行。
 
     measure(s) 返回 s 的像素宽度（QFontMetrics.horizontalAdvance）。
@@ -69,7 +70,8 @@ def wrap_lines(text: str, measure, width: int) -> list[str]:
         if line.strip() or not lines:
             lines.append(line)
 
-        lines = _balance_last_line(lines, measure, width)
+        if balance_tail:
+            lines = _balance_last_line(lines, measure, width)
         lines = [ln.rstrip() for ln in lines]
         out.extend(_avoid_leading_punct(lines))
 
@@ -139,13 +141,19 @@ def split_blocks(text: str, measure, width: int, max_lines: int) -> list[str]:
 # 句末标点：中日文句号/问号/叹号/省略号，或英文句点（后面必须跟空白或结尾）。
 # 英文缩写不能当句末——"Mr. Smith"、"U.S. policy" 被切开，每块句数就乱了。
 _SENT_END = re.compile(r"[。！？!?…]+[”’」』）)]*|\.(?=\s|$)")
+_AZURE_SENT_END = re.compile(_SENT_END.pattern + r"|[；;]")
+_AZURE_UNITS = re.compile(r"[\u3400-\u9fff]|[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*")
+_AZURE_OPEN_CLAUSE = re.compile(r"(?:就是|只是|但是|不过|因为|如果|我|你|他|她|它)[。！？.!?\s]*$")
+_AZURE_EN_CONTINUATION = re.compile(r"^\s*(?:which|whose|whom|because|although|whereas|whether|of|than)\b", re.I)
+_AZURE_EN_QUESTION = re.compile(r"^\s*(?:what|who|whom|whose|when|where|why|how|which)\b", re.I)
+_AZURE_EN_ANSWER = re.compile(r"^\s*(?:ok(?:ay)?|yes|no|well|sure|right|yeah|it is|it's|the name)\b", re.I)
 _ABBREV = {
     "mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "no", "inc", "ltd",
     "co", "jr", "sr", "e.g", "i.e", "u.s", "fig", "al", "approx",
 }
 
 
-def _sentences(text: str) -> list[tuple[str, bool]]:
+def _sentences(text: str, punctuation: re.Pattern[str] = _SENT_END) -> list[tuple[str, bool]]:
     """切句，附带「这句是否已收口（有句末标点）」。
 
     最后那句通常还在长，标 closed=False：它不参与「满 N 句封块」的计数，
@@ -166,7 +174,7 @@ def _sentences(text: str) -> list[tuple[str, bool]]:
     """
     out: list[tuple[str, bool]] = []
     start = 0
-    for m in _SENT_END.finditer(text):
+    for m in punctuation.finditer(text):
         punct = m.group(0)
         if punct.startswith("."):
             word = re.search(r"([A-Za-z.]+)$", text[: m.start()])
@@ -188,6 +196,309 @@ def _sentences(text: str) -> list[tuple[str, bool]]:
 def split_sentences(text: str) -> list[str]:
     """按句末标点切句（标点留在句尾）。只用于排版分组。"""
     return [s for s, _ in _sentences(text)]
+
+
+def display_units(text: str, cfg=None) -> list[str]:
+    """显示块单位：英文本两句一块，中文一句一块（`caption_unit_sentences`）。
+
+    只在**不走 `live_caption_units` 的链路**用（本地 MT、模式=仅识别、其它云端
+    翻译）：那些链路的块边界原本就是 `split_sentences`，一句一块同样"滚太快"。
+    """
+    n = caption_unit_sentences(cfg)
+    sentences = split_sentences(text)
+    return group_sentences(sentences, n) if n > 1 else sentences
+
+
+def align_sentences(
+    chunks: list[str], dst: str, *, strict: bool = False, partial: bool = False
+) -> list[str]:
+    """按原文块序分配译文，句界不随字号和窗口尺寸改变。
+
+    块本身可能**不止一句**（英文本 `live_caption_units` 两句一块）：那就按句数
+    分配——两块四句 ↔ 四句译文，第一块吃前两句。句数凑不齐时才退回
+    「一句译文对一块」（老行为）或按比例切，不会因为多出来的一句让整排空掉。
+
+    `partial=True` 表示这条译文还在流（草稿）：比原文短时只往前发，不借上一句
+    的译文给还没翻到的块。
+    """
+    if not chunks or not dst.strip():
+        return []
+    counts = [max(1, len(split_sentences(chunk))) for chunk in chunks]
+    if sum(counts) > len(chunks):
+        return _align_sentence_text(chunks, counts, dst, partial=partial)
+    if strict and len(chunks) > 1:
+        targets = split_sentences(dst)
+        if len(targets) == len(chunks):
+            return targets
+        anchored = _align_by_punctuation(chunks, targets)
+        if anchored:
+            return anchored
+        # 抓不到问号/叹号锚点时：草稿（还在流）按句数往前发，别整排空掉；
+        # 终稿维持 `[]`——Azure 双边对齐要靠空表判"这一组不能拆"。
+        return _align_sentence_text(chunks, counts, dst, partial=True) if partial else []
+    return _align_sentence_text(chunks, [1] * len(chunks), dst, partial=partial)
+
+
+class AzureSentenceEvidence:
+    """同一个音频段先前收到的原译文配对，用于证实段内句界。"""
+
+    def __init__(self) -> None:
+        self._sources: dict[str, str] = {}
+        self._targets: dict[str, str] = {}
+        self._paused: dict[tuple[str, str], int] = {}
+        self._confirmed: dict[tuple[str, str], tuple[str, str]] = {}
+
+    @staticmethod
+    def _key(text: str) -> str:
+        return " ".join(text.rstrip(".!?。！？…;；”’」』）) \t\r\n").casefold().split())
+
+    def note(self, source: str, target: str, *, speech_pause_ms: int = 0) -> None:
+        if not source or not target:
+            return
+        if speech_pause_ms:
+            key = (source, target)
+            if key not in self._paused and len(self._paused) >= 32:
+                self._paused.pop(next(iter(self._paused)))
+            self._paused[key] = max(speech_pause_ms, self._paused.get(key, 0))
+        for index, key, text in (
+            (self._sources, self._key(target), source),
+            (self._targets, self._key(source), target),
+        ):
+            if key and not is_prefix_version(index.get(key, ""), text):
+                if key not in index and len(index) >= 64:
+                    index.pop(next(iter(index)))
+                index[key] = text
+
+    @classmethod
+    def _punctuated_prefixes(cls, text: str) -> dict[str, str]:
+        prefix = ""
+        prefixes = {}
+        for chunk, _ in _sentences(text, _AZURE_SENT_END)[:-1]:
+            prefix += chunk
+            prefixes[cls._key(prefix)] = prefix
+        return prefixes
+
+    @staticmethod
+    def _offset(prefix: str, text: str) -> int:
+        if not is_prefix_version(prefix, text):
+            return 0
+        end = _prefix_index(prefix, text)
+        while end < len(text) and text[end] in "。！？!?…；;，,.”’」』）)":
+            end += 1
+        return end if text[end:].strip() else 0
+
+    @classmethod
+    def _revised_target_offset(cls, previous: str, current: str, *, confirmed: bool) -> int:
+        """定位改写后的译文边界。原文和这个停顿必须已经确认过。"""
+        old = _AZURE_UNITS.findall(previous.casefold())
+        if len(old) < 8:
+            return 0
+        spans = list(_AZURE_UNITS.finditer(current))
+        new = [span.group().casefold() for span in spans]
+        tail = old[-5:]
+        positions = [i for i in range(len(tail), len(new)) if new[i - len(tail):i] == tail]
+        if len(positions) != 1:
+            if not confirmed or positions:
+                return 0
+            # 已上屏的句界允许译文句尾改写，但只认一个高度吻合、带句界的前缀。
+            matches = []
+            for prefix in cls._punctuated_prefixes(current).values():
+                words = _AZURE_UNITS.findall(prefix.casefold())
+                if len(words) == len(old) and SequenceMatcher(None, old, words, autojunk=False).ratio() >= 0.90:
+                    matches.append(prefix)
+            return cls._offset(matches[0], current) if len(matches) == 1 else 0
+        position = positions[0]
+        end = spans[position - 1].end()
+        separators = ".。!,，！?？;；" if confirmed else ".。!！?？;；"
+        if end == len(current) or current[end] not in separators:
+            return 0
+        if SequenceMatcher(None, old, new[:position], autojunk=False).ratio() < 0.85:
+            return 0
+        return cls._offset(current[:end], current)
+
+    @classmethod
+    def _following_target_offset(cls, previous: tuple[str, str], source_tail: str, target: str) -> int:
+        """前句译文改写较大时，从已配对的下一句定位原切点。"""
+        old_source, old_target = previous
+        anchor_size = 5
+        source_head = _AZURE_UNITS.findall(old_source.casefold())[:anchor_size]
+        target_head = _AZURE_UNITS.findall(old_target.casefold())[:anchor_size]
+        if (len(source_head) < anchor_size or len(target_head) < anchor_size
+                or _AZURE_UNITS.findall(source_tail.casefold())[:anchor_size] != source_head):
+            return 0
+        spans = list(_AZURE_UNITS.finditer(target))
+        tokens = [span.group().casefold() for span in spans]
+        matches = [span.start() for i, span in enumerate(spans) if tokens[i:i + anchor_size] == target_head]
+        if len(matches) != 1:
+            return 0
+        anchor = matches[0]
+        end = max((len(prefix) for prefix in cls._punctuated_prefixes(target).values()
+                   if len(prefix) <= anchor), default=0)
+        # 译文可在已核实的下一句前加一个衔接词，切点仍在这个词之前。
+        return end if len(_AZURE_UNITS.findall(target[end:anchor])) <= 1 else 0
+
+    def cuts(self, source: str, target: str, allow_new_cuts: bool) -> list[tuple[int, int]]:
+        sources = self._punctuated_prefixes(source)
+        targets = self._punctuated_prefixes(target)
+        proposed = []
+        if allow_new_cuts:
+            proposed = [
+                *self._paused,
+                *((prefix, self._targets.get(key, "")) for key, prefix in sources.items()),
+                *((self._sources.get(key, ""), prefix) for key, prefix in targets.items()),
+            ]
+        candidates: dict[tuple[int, int], tuple[int, str, str]] = {}
+        for left, right in dict.fromkeys([*self._confirmed, *proposed]):
+            src_end = self._offset(left, source)
+            if not src_end:
+                continue
+            confirmed = (left, right) in self._confirmed
+            paused_ms = self._paused.get((left, right), 0)
+            dst_end = self._offset(right, target)
+            rephrased = not dst_end
+            if not dst_end and paused_ms and (confirmed or paused_ms >= 260):
+                dst_end = self._revised_target_offset(right, target, confirmed=confirmed)
+            if not dst_end and confirmed:
+                dst_end = self._following_target_offset(self._confirmed[left, right], source[src_end:], target)
+            if not dst_end:
+                continue
+            punctuated = self._key(source[:src_end]) in sources, self._key(target[:dst_end]) in targets
+            if not confirmed and not all(punctuated):
+                # 两边均无标点时，要求更清楚的停顿。较短停顿需至少一边已经有句界。
+                minimum_pause = 140 if any(punctuated) else 260
+                if paused_ms < minimum_pause:
+                    continue
+                if not punctuated[0] and _AZURE_EN_CONTINUATION.match(source[src_end:]):
+                    continue
+                # 英文问句和下一话轮靠得很近时，先前草稿可能还缺最后一个词。
+                if (rephrased and not punctuated[0] and target[:dst_end].rstrip().endswith(("?", "？"))
+                        and _AZURE_EN_QUESTION.match(left) and not _AZURE_EN_ANSWER.match(source[src_end:])):
+                    continue
+                # 两边还没写出句界时，给下一小句多一点上下文再切。
+                minimum_tail = 2 if any(punctuated) else 4
+                # 有停顿时也保留明显未说完的部分，例如停在连词或主语之后。
+                if any(
+                    len(_AZURE_UNITS.findall(prefix)) < 5
+                    or len(_AZURE_UNITS.findall(rest)) < minimum_tail
+                    or open_tail(self._key(prefix) + "。")
+                    or _AZURE_OPEN_CLAUSE.search(prefix)
+                    for prefix, rest in ((left, source[src_end:]), (right, target[dst_end:]))
+                ):
+                    continue
+            cuts = (src_end, dst_end)
+            # 当前版本还能核对的旧切点优先，避免定稿换一套标点时字幕折回。
+            score = 4 * confirmed + sum(punctuated) + bool(paused_ms)
+            if cuts not in candidates or score > candidates[cuts][0]:
+                candidates[cuts] = (score, left, right)
+        accepted: dict[tuple[int, int], tuple[str, str]] = {}
+        for (i, j), (_, left, right) in sorted(candidates.items(), key=lambda item: -item[1][0]):
+            if any((i - old_i) * (j - old_j) <= 0 for old_i, old_j in accepted):
+                continue
+            accepted[i, j] = (left, right)
+        # 只保留当前两边仍吻合的切点，后续补标点不会让这一组重新合并。
+        self._confirmed = {boundary: (source[i:], target[j:]) for (i, j), boundary in accepted.items()}
+        return sorted(accepted)
+
+
+def azure_sentence_pairs(
+    source: str, covered: str, target: str, evidence: AzureSentenceEvidence | None = None,
+    *, allow_new_cuts: bool = True, cfg=None,
+) -> tuple[list[str], list[str], list[str]]:
+    """同一 SDK 结果中的双语句界不明确时保留原译文整组。"""
+    chunks = split_sentences(source)
+    if not target or not (covered == source or is_prefix_version(covered, source)):
+        return display_units(source, cfg), [], []
+    if evidence is not None:
+        # 英文有时把一个中文复句拆成两句，也会把另外两句合起来。
+        # 两边标点数碰巧相等时，仍需逐个核对切点。
+        cuts = evidence.cuts(covered, target, allow_new_cuts)
+        start_src = start_cover = start_dst = 0
+        sources, covers, destinations = [], [], []
+        for end_cover, end_dst in cuts:
+            end_src = end_cover if source == covered else evidence._offset(covered[:end_cover], source)
+            if end_src <= start_src:
+                break
+            sources.append(source[start_src:end_src])
+            covers.append(covered[start_cover:end_cover])
+            destinations.append(target[start_dst:end_dst])
+            start_src, start_cover, start_dst = end_src, end_cover, end_dst
+        return (
+            [*sources, source[start_src:]],
+            [*covers, covered[start_cover:]],
+            [*destinations, target[start_dst:]],
+        )
+    translated = split_sentences(covered)
+    dst = align_sentences(translated, target, strict=True)
+    # 草稿正文可能还在长。只有每块覆盖的是相同位置，才能按块直接更新。
+    if dst and len(chunks) >= len(translated) and all(
+        is_prefix_version(old, current) for old, current in zip(translated, chunks)
+    ):
+        return chunks, translated, dst
+    return [source], [covered], [target]
+
+
+def _align_by_punctuation(sources: list[str], targets: list[str]) -> list[str]:
+    """句数不同时，只用按顺序唯一匹配的问号或感叹号定位句界。"""
+    def ending(text: str) -> str:
+        return text.rstrip().rstrip('”’」』）)"').rstrip()[-1:].translate(
+            str.maketrans("？！", "?!")
+        )
+
+    boundaries = [ending(text) for text in sources[:-1]]
+    if any(mark not in ("?", "!") for mark in boundaries):
+        return []
+    cuts = [(i + 1, ending(text)) for i, text in enumerate(targets[:-1])]
+    anchors = [(i, mark) for i, mark in cuts if mark in ("?", "!")]
+    if [mark for _, mark in anchors] != boundaries:
+        return []
+    positions = [0, *(i for i, _ in anchors), len(targets)]
+    return ["".join(targets[a:b]) for a, b in zip(positions, positions[1:])]
+
+
+def _align_sentence_text(
+    chunks: list[str], counts: list[int], dst: str, *, partial: bool = False
+) -> list[str]:
+    if len(chunks) == 1:
+        return [dst]
+    sentences = split_sentences(dst)
+    short = all(counts) and len(sentences) < sum(counts)
+    if all(counts) and len(sentences) == sum(counts):
+        out = []
+        pos = 0
+        for count in counts:
+            out.append("".join(sentences[pos : pos + count]))
+            pos += count
+        return out
+
+    if short and partial:
+        # **译文还在流**（草稿）且比原文短：只按块内句数往前发，发到没有为止，
+        # 后面的块留空。不能按比例切——那会把上一句的译文切半段挂到下一块上，
+        # 屏幕上就是「这句原文 + 上一句的译文」，而悬浮条那边是 `…`，两个视图
+        # 当场不一致（实测英医学素材：每段 0.2–1.4 秒）。
+        # 终稿不这么办：终稿比原文短说明模型合了句，按比例摊开才不至于空一块。
+        out = []
+        pos = 0
+        for count in counts:
+            if pos >= len(sentences):
+                out.append("")
+                continue
+            take = sentences[pos : pos + count]
+            out.append("".join(take))
+            pos += len(take)
+        return out
+
+    # 句数对不上（终稿合句 / 译文句更多）：保留全部文本，按长度比例分配，
+    # 切点吸标点。
+    total = sum(len(c) for c in chunks) or 1
+    out = []
+    pos = 0
+    for i, chunk in enumerate(chunks):
+        cut = len(dst)
+        if i < len(chunks) - 1 and pos < len(dst):
+            cut = _snap_cut(dst, pos, pos + round(len(dst) * len(chunk) / total))
+        out.append(dst[pos:cut])
+        pos = cut
+    return out
 
 
 #: 次级停顿（逗号、顿号、分号、冒号）。有这些说明是**正常语言**，
@@ -218,7 +529,7 @@ def _split_sentence_blocks(
     def _seal() -> None:
         nonlocal buf, closed
         if buf:
-            blocks.append(("".join(buf).lstrip(), False, closed))
+            blocks.append(("".join(buf).lstrip(), False, len(buf)))
             buf = []
             closed = 0
 
@@ -228,7 +539,7 @@ def _split_sentence_blocks(
         if not is_closed and len(lines) > cap and not _SOFT_PUNCT.search(sent):
             _seal()
             for i in range(0, len(lines), cap):
-                blocks.append(("\n".join(lines[i : i + cap]), True, 1))
+                blocks.append(("\n".join(lines[i : i + cap]), True, 0))
             continue
         # **已收口但长得离谱的**也要拆。正常一句话 2–4 行，`cap*4` 碰不到；
         # 但 Azure/百度会把"到最后才补一个句号"的整段（实测 510 字符、20 行）
@@ -237,7 +548,7 @@ def _split_sentence_blocks(
         if is_closed and len(lines) > cap * 4:
             _seal()
             for i in range(0, len(lines), cap):
-                blocks.append(("\n".join(lines[i : i + cap]), True, 1))
+                blocks.append(("\n".join(lines[i : i + cap]), True, 0))
             continue
         buf.append(sent)
         if is_closed:
@@ -251,7 +562,7 @@ def _split_sentence_blocks(
     for body, prewrapped, count in blocks:
         text_out = body if prewrapped else "\n".join(wrap_lines(body, measure, width))
         if text_out.strip():
-            out.append((text_out, max(1, count)))
+            out.append((text_out, count))
     return out
 
 
@@ -272,17 +583,17 @@ def align_blocks(
     width: int,
     max_lines: int,
     max_sentences: int = 0,
+    covered: str = "",
+    partial: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """把原文和译文对齐切块，**块数由原文决定**。
+    """按原文分块，句数对不上时把整行译文作为独立展示块。
 
-    原文是实时流，块边界必须稳定：文本只会往后长，前面的块不能跟着重排，
-    否则每来一个中间结果整屏都在抖。
+    按视觉行拆开的长句也不能逐块配译文。显式按行排版时仍按行数比例分配。
 
-    `max_sentences > 0` 时按句分组（每块最多这么多句），否则退回按行切。
-
-    译文分配：句模式下**按句对齐**——原文块里有几句，译文就给几句，
-    这样译文块也停在句号上，不会出现"所以我们｜必须非常明确"这种半句断开。
-    译文的句数和原文对不上（少太多或断句差异大）时退回按行数比例分配。
+    `covered` 是**这条译文实际翻到的原文**（`cover_text`）。行还在长的时候它比
+    `src` 短，后面那几个块根本没送过翻译；不传的话按比例分配会把上一句的译文
+    切一段"借"给它们——屏幕上就是「一句原文 + 牛头不对马嘴的半句译文」，
+    而悬浮字幕条那边是空着的（`…`），两个视图当场不一致。
     """
     if max_sentences > 0:
         src_blocks = _split_sentence_blocks(src, measure_src, width, max_sentences, max_lines)
@@ -296,46 +607,23 @@ def align_blocks(
     if not dst_lines:
         return src_chunks, []
 
-    counts = [n for _, n in src_blocks]
-    dst_sents = _sentences(dst)
-    #: 只有**句数严格相等**才按句一一对齐。
-    #: 用 `>= 0.6` 这种宽松阈值时，原文 8 句、译文 7 句照样走句对齐，
-    #: 前 7 块各拿 1 句、第 8 块空；等译文少得再多一点，就从某一块开始整体后移一个字——
-    #: 屏幕上就是"每块译文都是上一句的"（Qwen 实测：第 8 块之后全错一位）。
-    use_sentences = max_sentences > 0 and bool(counts) and all(counts) and len(dst_sents) == sum(counts)
+    if max_sentences > 0:
+        limit = len(src_chunks)
+        if covered and covered != src and not is_prefix_version(covered, src):
+            covered = ""                     # 不是前缀：这条译文已经不适用，交给调用方
+        if covered and covered != src:
+            limit = len(_split_sentence_blocks(covered, measure_src, width, max_sentences, max_lines))
+            limit = max(1, min(limit, len(src_chunks)))
+        targets = _align_sentence_text(
+            src_chunks[:limit], [n for _, n in src_blocks[:limit]], dst, partial=partial
+        )
+        targets += [""] * (len(src_chunks) - len(targets))
+        return src_chunks, ["\n".join(wrap_lines(t, measure_dst, width)) if t else "" for t in targets]
 
-    out: list[str] = []
-    pos = 0
-    if use_sentences:
-        for i, cnt in enumerate(counts):
-            take = cnt if i < len(counts) - 1 else len(dst_sents) - pos
-            take = max(0, min(take, len(dst_sents) - pos))
-            body = "".join(t for t, _ in dst_sents[pos : pos + take])
-            out.append("\n".join(wrap_lines(body, measure_dst, width)))
-            pos += take
-        return src_chunks, out
-
-    # 句数不等：按**顺序**一一分配——每块取 `cnt` 句，取不到就空着，
-    # 多出来的全堆给最后一块。
-    #
-    # 试过按位置切（字符占比 + 吸附句末），不行：中英文长度比在 0.24–0.33 之间
-    # 逐句波动（"Nobody has the right… questions." 110 字符只有 26 字中文），
-    # 累积起来照样从第 8 块开始漂，还会把两句挤进一块。
-    # 顺序分配至少保证"前面能对的都对上"，缺的留在末尾等下一版译文。
-    if dst_sents and counts and all(counts):
-        for i, cnt in enumerate(counts):
-            if i == len(counts) - 1:
-                take = len(dst_sents) - pos
-            else:
-                take = min(cnt, max(0, len(dst_sents) - pos))
-            body = "".join(t for t, _ in dst_sents[pos : pos + take])
-            out.append("\n".join(wrap_lines(body, measure_dst, width)))
-            pos += take
-        return src_chunks, out
-
-    # 连句都切不出来（纯数字、无标点）：按原文各块行数占比分译文行
     weights = [c.count("\n") + 1 for c in src_chunks]
     total = max(1, sum(weights))
+    out = []
+    pos = 0
     acc = 0
     for i, w in enumerate(weights):
         acc += w
@@ -344,6 +632,31 @@ def align_blocks(
         out.append("\n".join(dst_lines[pos : pos + take]))
         pos += take
     return src_chunks, out
+
+
+def _snap_cut(text: str, start: int, target: int, window: int = 12) -> int:
+    """把译文切点挪到标点之后；挪不动就按目标位置硬切。
+
+    只在句数对不上时用：整段译文按原文长度比例分配，切点落在一个词/句中间
+    会很难看，优先吸到 `。！？…` 之后，其次是 `，；,;` 之后。
+    """
+    n = len(text)
+    start = max(0, min(start, n))
+    target = max(start + 1, min(target, n - 1))
+    lo = max(start + 1, target - window)
+    hi = min(n - 1, target + window)
+    best_sent = best_soft = -1
+    for i in range(lo, hi + 1):
+        ch = text[i - 1]
+        if ch in "。！？…!?":
+            best_sent = i
+        elif ch in "，；,;：:":
+            best_soft = i
+    if best_sent > 0:
+        return best_sent
+    if best_soft > 0:
+        return best_soft
+    return target
 
 
 def _fit_chars(s: str, measure, width: int) -> int:

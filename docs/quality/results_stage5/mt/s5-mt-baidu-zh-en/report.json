@@ -1,0 +1,114 @@
+{
+  "run_id": "s5-mt-baidu-zh-en",
+  "eval_version": "p4-eval-v1.0",
+  "harness_version": "p4-harness-v1.0",
+  "provider": "baidu",
+  "model": "baidu",
+  "dir": "zh>en",
+  "switches": {
+    "glossary": false,
+    "context": false
+  },
+  "counts": {
+    "total": 60,
+    "ok": 60,
+    "empty": 0,
+    "timeout": 0,
+    "error": 0,
+    "ambiguous_excluded": 1
+  },
+  "coverage": {
+    "ok_rate": 1.0,
+    "failure_rate": 0.0
+  },
+  "latency_ms": {
+    "complete": {
+      "n": 59,
+      "p50": 493.1,
+      "p95": 1718.6,
+      "scope": "warm_calls_only",
+      "cold_start_excluded": true
+    },
+    "cold_start": {
+      "n": 1,
+      "status": "ok",
+      "value_ms": 7207.5,
+      "included_in_warm": false
+    }
+  },
+  "diagnostics": {
+    "note": "惩罚统计与失败明细只作诊断，不作默认替换门槛",
+    "timeout_penalty": {
+      "n": 59,
+      "p50": 493.1,
+      "p95": 1718.6,
+      "scope": "warm_calls_only",
+      "cold_start_excluded": true,
+      "timeout_ceiling": 12000,
+      "kind": "penalty",
+      "note": "按超时上限填充的惩罚统计，不是实际完成耗时 P95，也不是最坏上界"
+    },
+    "timeout_detail": [],
+    "failures": {
+      "empty": [],
+      "timeout": [],
+      "error": []
+    }
+  },
+  "terms": {
+    "status": "pending_p4_05",
+    "strict": null,
+    "preferred": null
+  },
+  "suspected": {
+    "status": "pending_p4_05"
+  },
+  "human": {
+    "status": "pending",
+    "n": 0,
+    "faithfulness_mean": null,
+    "severe_rate": null
+  },
+  "rewrite": null,
+  "stage5_checks": {
+    "terms": {
+      "strict": {
+        "hit": 34,
+        "denom": 49,
+        "rate": 0.6939
+      },
+      "excluded": 0,
+      "missing": [
+        "FIN-Z-008:营业利润率→operating margin",
+        "FIN-Z-013:前收盘价→prior close",
+        "FIN-Z-019:浮动利率→floating rate",
+        "MED-Z-005:肾功能→renal function",
+        "MED-Z-008:原始毒株→parent strain",
+        "MED-Z-009:标准治疗→standard care",
+        "MED-Z-011:美国食品药品监督管理局→FDA",
+        "MED-Z-012:糖化血红蛋白→HbA1c",
+        "MED-Z-015:无菌检测→sterility test",
+        "MED-Z-016:肝功能不全→hepatic impairment",
+        "TECH-Z-004:源站→origin",
+        "TECH-Z-008:静态数据→data at rest",
+        "TECH-Z-009:时钟频率→clock speed",
+        "TECH-Z-015:托管服务→hosted service",
+        "TECH-Z-016:限流→throttled"
+      ]
+    },
+    "numbers": {
+      "value_present": {
+        "hit": 47,
+        "denom": 47,
+        "rate": 1.0
+      },
+      "note": "只查数值是否还在；角色错配/极性/归属不判",
+      "missing": []
+    },
+    "chrf": {
+      "n": 59,
+      "mean": 0.7723,
+      "note": "字符 n-gram 表面相似度，不是语义评分"
+    }
+  }
+}

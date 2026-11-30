@@ -8,8 +8,10 @@
 能重算什么、不能重算什么
 ------------------------
 * **能**：`L4`、`L4_kind`、`L4_na_reason`、`L5`、`mt_paired`、`R1` 的分子/分母
-  （由旧表的 `R1_prefix_stable` 与 `n_partial` 反推，二者定义等价）。
-* **不能**：`L1/L2/L3`、`R1_prefix_stable` 本身、`R2`——这些依赖 partial/final
+  （由旧表的 `R1_prefix_stable` 与 `n_partial` 反推，二者定义等价）；
+  `L3` 也能重算——它只要 final 到达时刻与该条 final 对应音频段的句尾
+  （`seg_clock`），不需要文本；撤行记录会让该行退出 L3 分母。
+* **不能**：`L1/L2`、`R1_prefix_stable` 本身、`R2`——这些依赖 partial/final
   的**文本**，而日志按隐私口径只存长度与指纹，无法离线复原。这几列沿用旧表。
 
 时间基准（与 ClockMap 的差异必须说清楚）
@@ -91,12 +93,43 @@ def load(path: Path) -> tuple[list[dict], dict]:
     }
 
 
-def collect(recs: list[dict], base: dict) -> dict[int, dict]:
-    """按行号归集：final 的 rev、译文的 t/rev、seg_clock 的句尾、草稿长度。"""
+def collect(
+    recs: list[dict], base: dict
+) -> tuple[dict[int, dict], set[int], list[dict], dict[int, dict]]:
+    """按行号归集：final 的 rev、译文、句尾、草稿长度、撤行与绘制记录。
+
+    `retract` / `paint` 都从**现场实际写出的 JSONL** 读：撤行行号/段/时刻/原因，
+    以及绘制记录（`(which, v)` 同版本只保留**最早**一次，与现场 `_route` 一致）。
+    离线不另立一套去重口径。
+    """
     rows: dict[int, dict] = {}
+    retract_rows: set[int] = set()
+    retracts: list[dict] = []
+    paints: dict[int, dict[tuple[str, int], dict]] = {}
     for r in recs:
         k = r.get("kind")
         rid = r.get("row")
+        if k == "event" and r.get("ev") == "retract":
+            if rid is not None:
+                rid = int(rid)
+                retract_rows.add(rid)
+                retracts.append(
+                    {
+                        "row": rid,
+                        "seg": r.get("seg"),
+                        "t": r.get("t"),
+                        "reason": r.get("reason") or "",
+                    }
+                )
+            continue
+        if k == "paint":
+            if rid is None:
+                continue
+            rid = int(rid)
+            slot = paints.setdefault(rid, {})
+            # 与现场 `_route` 共用同一份去重：同 (which, v) 只留最早一次
+            bench.paint_keep_earliest(slot, r)
+            continue
         if k == "event" and r.get("ev") in ("final", "mt", "draft"):
             g = rows.setdefault(rid, {"final": [], "mt": [], "draft": [], "clocks": []})
             t = float(r["t"])
@@ -115,7 +148,7 @@ def collect(recs: list[dict], base: dict) -> dict[int, dict]:
                     (float(off) - base["t0"]) if off is not None else None,
                 )
             )
-    return rows
+    return rows, retract_rows, retracts, paints
 
 
 def _l4_reason(born: str, a_on: float | None, has_mt: bool, readable: bool) -> str:
@@ -125,7 +158,7 @@ def _l4_reason(born: str, a_on: float | None, has_mt: bool, readable: bool) -> s
 
 def rescore(jsonl: Path) -> tuple[list[dict], dict]:
     recs, base = load(jsonl)
-    rows = collect(recs, base)
+    rows, retract_rows, retracts, paints = collect(recs, base)
     csv_path = jsonl.with_suffix(".csv")
     old = list(csv.DictReader(csv_path.open(encoding="utf-8-sig"))) if csv_path.exists() else []
 
@@ -181,6 +214,31 @@ def rescore(jsonl: Path) -> tuple[list[dict], dict]:
         rate = float(rec["R1_prefix_stable"]) if rec.get("R1_prefix_stable") else None
         rewritten = None if rate is None else compared - round(rate * compared)
 
+        # ---- L3：真 final 到达 − 该条 final 对应音频段的句尾 ----------
+        # 不需要文本：final 事件带时刻、`seg_clock` 带句尾，按 final 下标配对。
+        # 撤行不进分母（与现场共用 `bench.l3_eligible`）。
+        finals = g["final"]
+        exact_idx = [i for i, f in enumerate(finals) if not f[2]]
+        l3 = None
+        if exact_idx:
+            i_fin = exact_idx[-1]
+            if i_fin < len(g["clocks"]) and g["clocks"][i_fin][1] is not None:
+                a_off = g["clocks"][i_fin][1] - a0
+                l3 = round((finals[i_fin][0] - mono_at(a_off)) * 1000, 1)
+        retracted = rid in retract_rows
+
+        # ---- 显示变更：从 JSONL 的 `paint` 复算，去重与计数走现场同一份实现 ----
+        # `(which, v)` 同版本只留最早一次（见 `collect`），再按版本号排序取 op；
+        # 没有绘制记录 → `display_missing`，显示变更记 0 不等于"没改过"。
+        paint_list = sorted(
+            (paints.get(rid) or {}).values(), key=lambda p: float(p.get("t") or 0)
+        )
+        # 去重后的 `(which, v)` 记录 → 按版本排序取 op（与现场共用 `bench.paint_ops`）
+        src_ops = bench.paint_ops(paints.get(rid), "src")
+        dst_ops = bench.paint_ops(paints.get(rid), "dst")
+        disp_src = bench.displayed_rewrite_counts(src_ops)
+        disp_dst = bench.displayed_rewrite_counts(dst_ops)
+
         row = dict(rec)
         row.update(
             {
@@ -193,6 +251,26 @@ def rescore(jsonl: Path) -> tuple[list[dict], dict]:
                 "mt_paired": paired,
                 "R1_rewritten": "" if rewritten is None else rewritten,
                 "R1_compared": compared,
+                # 离线与现场同一判据：`n_final` 取事件日志、`retracted` 取撤行记录，
+                # 再由 `bench.l3_eligible` 决定进不进 L3 分母。
+                "n_final": len(finals),
+                "retracted": retracted,
+                "L3_eligible": bench.l3_eligible(
+                    {"n_final": len(finals), "retracted": retracted}
+                ),
+                "L3_final_ms": "" if (l3 is None or retracted) else l3,
+                # 显示变更与现场同名字段；撤行不扣这些统计（画过就是画过）。
+                "display_src_rewrites": disp_src["rewrites"],
+                "display_src_compared": disp_src["compared"],
+                "display_src_appends": disp_src["appends"],
+                "display_src_reorders": disp_src["reorders"],
+                "display_dst_rewrites": disp_dst["rewrites"],
+                "display_dst_compared": disp_dst["compared"],
+                "display_dst_appends": disp_dst["appends"],
+                "display_dst_reorders": disp_dst["reorders"],
+                "display_src_seen": any(q.get("which") == "src" for q in paint_list),
+                "display_dst_seen": any(q.get("which") == "dst" for q in paint_list),
+                "display_missing": not paint_list,
             }
         )
         out.append(row)
@@ -217,6 +295,19 @@ def rescore(jsonl: Path) -> tuple[list[dict], dict]:
         },
         "L4": _l4_stat(out),
         "L5": _stat(out, "L5_mt_final_ms"),
+        "L3": _l3_stat(out),
+        # 与现场 `summarize` 同名字段：显示变更、撤行、缺绘制证据
+        "display": _display_stat(out),
+        "rows_display_missing": sum(1 for r in out if r.get("display_missing")),
+        "retract": {
+            "n": len({x["row"] for x in retracts}),
+            "events": len(retracts),
+            "drawn": sum(1 for rid in retract_rows if paints.get(rid)),
+            "by_reason": {
+                k: sum(1 for x in retracts if (x.get("reason") or "") == k)
+                for k in sorted({x.get("reason") or "" for x in retracts})
+            },
+        },
         "R1": {
             "rewritten": sum(int(r["R1_rewritten"]) for r in out if r.get("R1_rewritten") not in ("", None)),
             "compared": sum(int(r["R1_compared"]) for r in out if r.get("R1_compared") not in ("", None)),
@@ -249,7 +340,10 @@ def rescore(jsonl: Path) -> tuple[list[dict], dict]:
                 "L4/L5 的基准都会受影响，幅度随位置变化，且只对应本批这几行"
             ),
         },
-        "note": "L1/L2/L3/R1/R2 沿用旧表：文本未落盘，无法离线重算。",
+        "note": (
+            "L1/L2/R1/R2 沿用旧表：文本未落盘，无法离线重算；"
+            "L3 已按 final + seg_clock 重算，撤行不进分母（与现场同一判据）。"
+        ),
     }
     return out, summary
 
@@ -271,6 +365,45 @@ def _l4_stat(rows: list[dict]) -> dict:
     elig = sum(1 for r in rows if str(r.get("L4_applicable")) == "True")
     vals = [float(r["L4_mt_first_ms"]) for r in rows if r.get("L4_mt_first_ms") not in ("", None)]
     out: dict = {"n": len(vals), "eligible": elig, "failed": elig - len(vals)}
+    if vals:
+        out.update(
+            p50=round(bench.pct(vals, 50), 1),
+            p95=round(bench.pct(vals, 95), 1),
+            max=round(max(vals), 1),
+        )
+    return out
+
+
+def _display_stat(rows: list[dict]) -> dict:
+    """显示变更汇总：字段与现场 `bench_e2e.summarize` 的 `display` 完全一致。"""
+
+    def one(prefix: str) -> dict:
+        return {
+            "rewrites": sum(int(r.get(f"display_{prefix}_rewrites") or 0) for r in rows),
+            "compared": sum(int(r.get(f"display_{prefix}_compared") or 0) for r in rows),
+            "appends": sum(int(r.get(f"display_{prefix}_appends") or 0) for r in rows),
+            "reorders": sum(int(r.get(f"display_{prefix}_reorders") or 0) for r in rows),
+            "rows_with_compared": sum(
+                1 for r in rows if int(r.get(f"display_{prefix}_compared") or 0) > 0
+            ),
+        }
+
+    return {"src": one("src"), "dst": one("dst")}
+
+
+def _l3_stat(rows: list[dict]) -> dict:
+    """L3 覆盖账：eligible / valid / missing + 撤行数（现场同名口径）。"""
+    elig = sum(1 for r in rows if r.get("L3_eligible"))
+    vals = [
+        float(r["L3_final_ms"]) for r in rows
+        if r.get("L3_eligible") and r.get("L3_final_ms") not in ("", None)
+    ]
+    out: dict = {
+        "eligible": elig,
+        "valid": len(vals),
+        "missing": max(0, elig - len(vals)),
+        "retracted": sum(1 for r in rows if r.get("retracted")),
+    }
     if vals:
         out.update(
             p50=round(bench.pct(vals, 50), 1),

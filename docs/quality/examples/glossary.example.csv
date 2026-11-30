@@ -1,0 +1,9 @@
+﻿source,target,src_lang,dst_lang,domain,mandatory,aliases,note
+Series B,B轮融资,en,zh,finance,true,B 轮|B轮|B round,融资轮次
+EBITDA,息税折旧摊销前利润,en,zh,finance,false,,可保留 EBITDA
+估值,valuation,zh,en,finance,false,估值水平,
+adverse event,不良事件,en,zh,medicine,true,adverse events|AE,临床试验
+HbA1c,糖化血红蛋白,en,zh,medicine,true,glycated hemoglobin,
+肝功能不全,hepatic impairment,zh,en,medicine,true,肝功能损害,
+backward compatible,向后兼容,en,zh,technology,true,向后兼容性,
+限流,throttled,zh,en,technology,true,限速,API 限流

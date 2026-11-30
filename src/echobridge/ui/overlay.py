@@ -1,19 +1,22 @@
-"""悬浮字幕窗：无边框、置顶、半透明、可拖动、可点击穿透。
-
-这块是同传的"显示屏"。设计上有三条克制：
-  1. 只显示最近 N 句，不做滚动条——看字幕的人不该在开会时操作鼠标；
-  2. 原文小、译文大，颜色压暗原文，视线天然落在译文上；
-  3. 临时译文用偏灰蓝、定稿转为纯白，靠颜色告诉用户"这句还会变"。
-"""
+"""悬浮字幕条并排保留时间相邻的两组原文和译文，向上滚动。"""
 
 from __future__ import annotations
 
 import os
+from math import ceil
+from time import monotonic
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication
+from PySide6.QtCore import (
+    QEasingCurve,
+    QPoint,
+    QRect,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import QAction, QFont, QFontMetrics, QGuiApplication
 from PySide6.QtWidgets import (
-    QApplication,
     QFrame,
     QLabel,
     QMenu,
@@ -22,28 +25,110 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import AppConfig
+from ..capabilities import (
+    LANG_NAME, LANG_SHORT, can_interp, can_reverse_direction, default_lang, langs_of,
+    uses_live_caption_units,
+)
+from ..config import AppConfig, UiConfig
 from ..events import Event
-from .textflow import BLOCK_SENTENCES, align_blocks, wrap_lines
+from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_caption_units, open_tail
+from .caption import (
+    CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target, local_caption_groups, short_caption,
+    store_caption, translation_fits, uses_local_mt,
+)
+from .event_order import RowOrderGuard
+from .icon_library import ui_icon
+from .motion import MOTION_MS
+from .motion import enabled as motion_enabled
+from .textflow import (
+    AzureSentenceEvidence, align_sentences, azure_sentence_pairs, display_units, split_sentences, wrap_lines,
+)
 from .theme import overlay_qss
 
-#: 手动高度下"内容长高时把窗口跟着长高"。默认开；`EB_UI_FIT_CLIP=0` 回到旧行为
-#: （用户设过高度就硬钉住，多出来的行直接裁掉）——这是本次改动的回滚开关。
+# 旧版裁切回归探针使用的开关。
 FIT_CLIP_FIX = os.environ.get("EB_UI_FIT_CLIP", "1") != "0"
+
+REF_WIDTH = 1200
+REF_HEIGHT = 180
+BASE_FONT_PX = 31
+MIN_FONT_PX = 9
+MIN_HEIGHT = 80
+PAD_MIN = 8
+SHORT_TAIL_WAIT_MS = 1000
+OPEN_TAIL_WAIT_MS = 1500
+HISTORY_WAIT_MS = 1400
+HISTORY_READ_MS = 900
+#: 自动段数的上限。再高就说明窗口已经很高，再多也没人一眼看得过来。
+MAX_AUTO_ROWS = 6
+#: 内存里至少保留几段，供「拉高窗口」时多显示；不够就变不出旧句子。
+ROWS_KEEP = 6
+#: 工具栏按钮统一高度：不统一时「开始」比另外几个矮 4px，一排看着是歪的。
+TOOLBAR_BTN_H = 24
+
+
+def overlay_font_px(width: int, height: int, scale: int = 100) -> int:
+    base = max(12, min(96, round(BASE_FONT_PX * min(width / REF_WIDTH, height / REF_HEIGHT))))
+    return max(MIN_FONT_PX, round(base * max(50, min(200, scale)) / 100))
+
+
+def overlay_font_sizes(width: int, height: int, source_scale: int, target_scale: int,
+                       asr_only: bool) -> tuple[int, int]:
+    source = overlay_font_px(width, height, source_scale)
+    if asr_only:
+        return source, source
+    return max(8, int(source * 0.70)), overlay_font_px(width, height, target_scale)
+
+
+def preferred_height(width: int, height: int) -> int:
+    return max(MIN_HEIGHT, height or round(REF_HEIGHT * width / REF_WIDTH))
+
+
+def sentence_gap(font_px: int) -> int:
+    return max(6, min(28, round(font_px * 0.55)))
+
+
+def row_gap(font_px: int, fixed: int = 0) -> int:
+    """段与段之间的距离。`fixed` > 0 时用用户设的像素值，0 = 跟随字号。
+
+    只作用在「一段原文译文」与「下一段」之间；段内原文/译文之间的间距
+    仍由 `SubtitleRow` 按字号算，两者分开调，互不影响。
+    """
+    if fixed and fixed > 0:
+        return max(0, min(160, int(fixed)))
+    return sentence_gap(font_px)
+
+
+def lang_text(code: str) -> str:
+    """语言短名：按钮上只放一个汉字，塞得进窄条。"""
+    code = (code or "").strip()
+    return LANG_SHORT.get(code) or LANG_NAME.get(code) or (code or "—")[:2]
+
+
+def auto_rows(avail: int, font_px: int, gap: int) -> int:
+    """按可用高度算能放几段（一段 = 一行原文 + 一行译文）。
+
+    这里计算候选段数上限，实际显示数量按设定字号逐段量高。
+
+    系数 2.0 是按实际版式标出来的：1200×180（出厂参考尺寸）在 28px 字下
+    正好放两段——和改版前「上一句 + 当前句」的观感一致；再高就多一段。
+    """
+    unit = max(1, round(font_px * 2.0))
+    return max(1, min(MAX_AUTO_ROWS, (max(1, avail) + gap) // (unit + gap)))
 
 
 class SubtitleRow(QWidget):
     def __init__(self, width: int, font_px: int = 30, seg_id: int = 0) -> None:
         super().__init__()
         self.seg_id = seg_id
-        self.chunk = 0
+        self.caption = ("", False, "", False)
+        self.elided_height: int | None = None
+        self.translation_shown_at: float | None = None
         #: 上一次算高度时的（宽度, 原文, 译文, 字号）。内容没变就不再重排——
         #: 无条件 setFixedHeight 会让整条字幕条抖（"字词上下跳"的一半原因）。
         self._fit_key: tuple | None = None
         self._font_key: tuple = ()
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 12)
-        lay.setSpacing(2)
+        lay.setContentsMargins(0, 4, 0, 4)
         self.src = QLabel("")
         self.src.setObjectName("src")
         self.src.setWordWrap(True)
@@ -56,13 +141,15 @@ class SubtitleRow(QWidget):
         # 上下会一起被裁，观众看到的是"中间几个字"甚至整块空白。
         # 顶对齐后即使被裁，也是裁掉句尾，句子开头始终在。
         for lab in (self.src, self.dst):
-            lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            lab.setTextFormat(Qt.TextFormat.PlainText)
+            lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignAbsolute)
         self.apply_font(font_px)
         self.src.hide()
         lay.addWidget(self.src)
         lay.addWidget(self.dst)
         self.line = QFrame()
         self.line.setFixedHeight(1)
+        self.line.hide()
         self.line.setStyleSheet("background:rgba(255,255,255,0.10);")
         lay.addWidget(self.line)
 
@@ -80,7 +167,10 @@ class SubtitleRow(QWidget):
         **内容没变就直接返回**：中间结果每 120ms 刷一次，无条件 `setFixedHeight`
         会让整条字幕条反复重排，屏幕上就是"字词上下跳"（明明这句话没长）。
         """
-        key = (int(width), self.src.text(), self.dst.text(), self.src.isVisible(), self._font_key)
+        source_on, target_on, divider_on = (
+            not self.src.isHidden(), not self.dst.isHidden(), not self.line.isHidden(),
+        )
+        key = (int(width), self.src.text(), self.dst.text(), source_on, target_on, divider_on, self._font_key)
         if self._fit_key == key:
             return self.height()
         self._fit_key = key
@@ -90,33 +180,39 @@ class SubtitleRow(QWidget):
         for lab in (self.src, self.dst):
             lab.setMinimumHeight(0)
             lab.setMaximumHeight(16777215)
-        h = 0
-        if self.src.isVisible() and self.src.text():
-            self.src.setFixedHeight(max(1, self.src.heightForWidth(width)))
-            h += self.src.height() + 2
-        if self.dst.text():
-            self.dst.setFixedHeight(max(1, self.dst.heightForWidth(width)))
-            h += self.dst.height() + 2
-        total = h + 13          # 12 底边距 + 1px 分隔线
+        layout = self.layout()
+        margins = layout.contentsMargins()
+        total = margins.top() + margins.bottom() + int(divider_on)
+        for lab, visible in ((self.src, source_on), (self.dst, target_on)):
+            if visible:
+                lab.setFixedHeight(max(1, lab.heightForWidth(width)))
+                total += lab.height()
+        total += max(0, source_on + target_on + divider_on - 1) * layout.spacing()
         if self.height() != total:
             self.setFixedHeight(total)
         return total
 
-    def apply_font(self, font_px: int, src_px: int | None = None) -> None:
-        """字号必须落到 QFont 上，否则 heightForWidth() 算的还是默认字号。
+    def target_offset(self) -> int:
+        layout = self.layout()
+        return layout.contentsMargins().top() + (
+            0 if self.src.isHidden() else self.src.height() + layout.spacing()
+        )
 
-        `src_px` 不传时按 0.52 倍缩小（同传：译文才是主角）。
-        识别模式下只有原文，调用方会直接把主字号传进来。
-        """
+    def apply_font(self, font_px: int, src_px: int | None = None) -> None:
+        """字号直接写到 QFont，供 heightForWidth() 量行高。"""
+        key = (font_px, src_px)
+        if self._font_key == key:
+            return
         f = QFont(self.dst.font())
-        f.setPixelSize(max(14, int(font_px)))
+        f.setPixelSize(font_px)
         f.setBold(True)
         self.dst.setFont(f)
         g = QFont(self.src.font())
-        g.setPixelSize(max(12, int(src_px if src_px else font_px * 0.70)))
+        g.setPixelSize(src_px if src_px else max(8, int(font_px * 0.70)))
         g.setBold(False)
         self.src.setFont(g)
-        self._font_key = (int(font_px), int(src_px if src_px else 0))
+        self.layout().setSpacing(max(3, min(12, round(font_px * 0.16))))
+        self._font_key = key
         self._fit_key = None        # 字号变了，高度必须重算
 
     def set_source(self, text: str, draft: bool = False, visible: bool = True) -> None:
@@ -136,26 +232,37 @@ class SubtitleRow(QWidget):
 
     def set_target(self, text: str, draft: bool = False) -> None:
         self.dst.setText(text)
-        self.dst.setObjectName("dstDraft" if draft else "dst")
-        self.dst.style().unpolish(self.dst)
-        self.dst.style().polish(self.dst)
+        self.dst.setVisible(bool(text))
+        name = "dstDraft" if draft else "dst"
+        if self.dst.objectName() != name:
+            self.dst.setObjectName(name)
+            self.dst.style().unpolish(self.dst)
+            self.dst.style().polish(self.dst)
 
 
 class Overlay(QWidget):
     backRequested = Signal()   # 「回主界面」：把主窗口叫回来
     runToggled = Signal()      # 「开始 / 暂停」：字幕条上直接控制同传
-    fontChanged = Signal(int)  # 字号变了：面板的滑块要跟着动
+    modeToggled = Signal()     # 「同传 / 识别」：不起主界面就换工作模式
+    langSwapRequested = Signal()   # 「中 → 英」：互换语向
+    settingsRequested = Signal()   # 「设置」：打开设置窗口
 
     def __init__(self, cfg: AppConfig) -> None:
         super().__init__()
         self.cfg = cfg
         self._read_ui()
-        # 一个字幕段可能占好几块：每块最多 N 行（与主界面同一个设置）。
-        # 块只是显示单位，识别与翻译那边仍是一整段。
         self._blocks: dict[int, list[SubtitleRow]] = {}
         self._flat: list[SubtitleRow] = []          # 全部块，按屏幕顺序
+        #: 迟到旧原文/旧译文的拦截台账（与主面板共用同一份判据）
+        self._order = RowOrderGuard()
         self._src_raw: dict[int, tuple[str, bool]] = {}
         self._dst_raw: dict[int, tuple[str, bool]] = {}
+        self._dst_source: dict[int, str] = {}
+        self._azure_evidence: dict[int, AzureSentenceEvidence] = {}
+        self._dst_parts: dict[int, dict[int, CaptionPart]] = {}
+        self._stream_preview: Event | None = None
+        self._closed_stream = 0
+        self._retired_through = -1
         # 逐字 partial 每秒 20 次；字幕条只有几行，重排一次也要量字宽。
         # 攒 50ms 合并成一次，视觉上反而更稳（不会一行字左右抖）。
         self._dirty: set[int] = set()
@@ -163,10 +270,20 @@ class Overlay(QWidget):
         self._dirty_timer.setSingleShot(True)
         self._dirty_timer.setInterval(50)
         self._dirty_timer.timeout.connect(self._flush_dirty)
+        self._draft_handoff = DraftHandoff(self)
+        self._pairs = PairedCaptions()
+        self._local_previews = LocalMtPreviews()
         self._sealed: set[int] = set()
+        self._target_positions: dict[SubtitleRow, int] = {}
         self._visible_ids: set[int] = set()         # 当前真正显示的块
         self._shown = 0                              # 显示几块（高度不够时会减）
         self.active_id: int | None = None
+        # 固定视口里共用一条滚动轨道，任意一句都只绘制一份。
+        self._wipe_anim: QVariantAnimation | None = None
+        self._wipe_clones: list[SubtitleRow] = []
+        self._wipe_rows: list[tuple[SubtitleRow, int, int]] = []
+        self._wipe_busy = False
+        self._font_size_key: tuple[int, int, int] | None = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -182,26 +299,33 @@ class Overlay(QWidget):
         self._click_through = False
         self.setMouseTracking(True)
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        self.frame = QFrame()
+        self.frame = QFrame(self)
         self.frame.setObjectName("overlay")
-        outer.addWidget(self.frame)
+        self.frame.setGeometry(self.rect())
 
-        pad = 22
+        # 兼容位：老代码/探针里有 `overlay.box.activate()`，这里保留一个空的
+        # 布局对象，但**不把字幕块交给它**——块的位置全部由 `_place_rows()`
+        # 按内容列算。布局管理器在"窗口正在缩放"和"块刚创建"时给出的 y 不可靠。
         self.box = QVBoxLayout(self.frame)
-        self.box.setContentsMargins(pad, 16, pad, 18)
-        self.box.setSpacing(8)
+        self.box.setContentsMargins(0, 0, 0, 0)
+        self.box.setSpacing(0)
+
+        # 内容窗格：高度 = 本屏内容高，块挂在它里面。它的边界就是幕帘的
+        # 裁剪边——Qt 会把子控件裁在父控件矩形内（实测文字像素不会越界）。
+        self.view = QWidget(self.frame)
+        self.view.setObjectName("ovView")
+        self.view.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.view.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.view.setAutoFillBackground(False)
 
         # 右上角「回主界面」：进字幕条模式后主窗口是藏起来的，
         # 没有这个按钮就只能去任务栏找，等于把人关在字幕里。
-        self.btn_back = QPushButton("主界面", self.frame)
+        self.btn_back = QPushButton(ui_icon("view-main-panel", "#ffffff"), "主界面", self.frame)
         self.btn_back.setObjectName("ovBtn")
         self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_back.setToolTip("回到主界面")
         self.btn_back.clicked.connect(self.backRequested.emit)
         self.btn_back.adjustSize()
-        self.btn_back.raise_()
 
         # 字幕条上直接开始/暂停：切到字幕条以后主窗口是藏着的，
         # 想停一下还得先回主界面，在会议现场很别扭。
@@ -211,163 +335,472 @@ class Overlay(QWidget):
         self.btn_run.setToolTip("开始 / 暂停同传（不用回主界面）")
         self.btn_run.clicked.connect(self.runToggled.emit)
         self.btn_run.adjustSize()
-        self.btn_run.raise_()
         self._running = False
+        self._run_text = "开始"
+        self._run_icon = "session-start"
         self._style_run_btn()
 
-        self._empty = QLabel("EchoBridge · 待命")
-        self._empty.setObjectName("badge")
-        self.box.addWidget(self._empty)
-        self.box.addStretch(1)
+        # 工作模式 / 语向 / 设置：投屏或全屏看片时主界面是藏着的，
+        # 这三件事最常临时改，不给按钮就得切回主界面（画面会断）。
+        self.btn_mode = QPushButton(self.frame)
+        self.btn_mode.setObjectName("ovBtn")
+        self.btn_mode.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode.clicked.connect(lambda: self.modeToggled.emit())
+        self.btn_mode.adjustSize()
 
-        # 再减 2：QSS 给 #overlay 画了 1px 边框，标签比可用宽度宽 2px 会裁掉行尾
-        self._content_width = self.overlay_w - pad * 2 - 2
-        # 字幕窗的高度预算：超过这个高度就整行淘汰最旧的一句，
-        # 不是把某一句从中间裁断——被裁断的那句等于"看不见了"。
+        self.btn_lang = QPushButton(self.frame)
+        self.btn_lang.setObjectName("ovBtn")
+        self.btn_lang.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lang.clicked.connect(lambda: self.langSwapRequested.emit())
+        self.btn_lang.adjustSize()
+
+        self.btn_settings = QPushButton(ui_icon("app-settings", "#ffffff"), "设置", self.frame)
+        self.btn_settings.setObjectName("ovBtn")
+        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_settings.setToolTip("打开设置（字幕条、引擎、账号）")
+        self.btn_settings.clicked.connect(self.settingsRequested.emit)
+        self.btn_settings.adjustSize()
+        #: 0 = 全部带文字；1 = 收起主界面和设置文字；2 = 仅保留语向文字
+        self._btn_level = -1
+        self.sync_controls()
+
+        self._empty = QLabel("EchoBridge · 待命", self.frame)
+        self._empty.setObjectName("badge")
+        self._empty.adjustSize()
+        # Captions are children of view. The buttons only need to be stacked
+        # above that view and the idle badge once, when all siblings exist.
+        for button in (self.btn_back, self.btn_run, self.btn_settings,
+                       self.btn_lang, self.btn_mode):
+            button.raise_()
+
+        # 内容列宽度由 `content_ratio` 决定。
+        # 具体值每次排版都由 `_content_rect_now()` 重算，这里只是初始值。
+        self._content_width = max(120, int(round(self.overlay_w * self._content_ratio())))
+        # 自动高度的屏幕预算。手动高度由用户决定。
         screen = QGuiApplication.primaryScreen()
         screen_h = screen.availableGeometry().height() if screen else 900
         self.max_h = max(240, int(screen_h * 0.42))
-        self._pending = False
-        self._last_geo: tuple[int, int] | None = None
+        self._layout_timer = QTimer(self)
+        self._layout_timer.setSingleShot(True)
+        self._layout_timer.setInterval(16)
+        self._layout_timer.timeout.connect(self._flush_layout)
+        self._short_tail: tuple[SubtitleRow, str] | None = None
+        self._short_tail_timer = QTimer(self)
+        self._short_tail_timer.setSingleShot(True)
+        self._short_tail_timer.setInterval(SHORT_TAIL_WAIT_MS)
+        self._short_tail_timer.timeout.connect(self._flush_layout)
+        self._history_hold: tuple[SubtitleRow, float] | None = None
+        self._history_timer = QTimer(self)
+        self._history_timer.setSingleShot(True)
+        self._history_timer.timeout.connect(self._flush_layout)
         # 不再 setFixedWidth：用户可以直接拖边框改大小
-        self.setMinimumSize(320, 56)
-        self.resize(self.overlay_w, self.overlay_h or 64)
+        self.setMinimumSize(320, MIN_HEIGHT)
+        # 样式先上：按钮的 padding 来自 QSS，polish 之前量出来的宽度偏窄，
+        # 先摆位会把「设置/语向」叠在一起（第一帧就能看见）。
         self._apply_style()
+        self.resize(self.overlay_w, self._preferred_height(self.overlay_w))
+        self._place_btns()
+        self._sync_metrics()
         self._place()
 
+    # ------------------------------------------------------------------ 工具栏
+    def _toolbar(self) -> list[QPushButton]:
+        """右上角那一排，从右往左：主界面 / 开始 / 设置 / 语向 / 模式。"""
+        out = []
+        for name in ("btn_back", "btn_run", "btn_settings", "btn_lang", "btn_mode"):
+            button = getattr(self, name, None)
+            if button is not None:
+                out.append(button)
+        return out
+
+    def _btn_texts(self) -> dict[str, tuple[str, str]]:
+        """按钮的完整文案与图标。`_apply_btn_text` 按窗口宽度决定要不要收成图标。"""
+        mode_text = "同传" if self.cfg.mode != "asr" else "识别"
+        mode_icon = "mode-interpret" if self.cfg.mode != "asr" else "mode-transcribe"
+        return {
+            "btn_back": ("主界面", "view-main-panel"),
+            "btn_run": (self._run_text, self._run_icon),
+            "btn_settings": ("设置", "app-settings"),
+            "btn_lang": (self._lang_caption(), "swap-horizontal"),
+            "btn_mode": (mode_text, mode_icon),
+        }
+
+    def _apply_btn_text(self, level: int) -> None:
+        """按 `level` 决定每个按钮带不带文字，并重新量宽。"""
+        for name, (text, icon) in self._btn_texts().items():
+            button = getattr(self, name, None)
+            if button is None:
+                continue
+            hide = (level == 2 and name != "btn_lang") or (level == 1 and name in ("btn_back", "btn_settings"))
+            button.setText("" if hide else text)
+            if name != "btn_run":       # 运行按钮的图标与配色由 _style_run_btn 管
+                button.setIcon(ui_icon(icon, "#ffffff"))
+            button.adjustSize()
+            button.setFixedHeight(TOOLBAR_BTN_H)
+
     def _place_btns(self) -> None:
-        if getattr(self, "btn_back", None) is None:
+        """把工具栏从右往左摆好，优先保留语向文字。
+
+        用 `self.width()` 而不是 `frame.width()`：resizeEvent 触发时外层布局
+        还没激活，frame 的宽度仍是旧值，按钮会跑到窗口外面去。
+        """
+        btns = self._toolbar()
+        if not btns:
             return
-        y = 8
-        # 用 max(hint, 实际宽度)：按钮的 padding 来自 QSS，polish 之前 sizeHint
-        # 会比真实宽度小一截，只按 hint 摆会把按钮推出窗口右边界。
-        bw = max(self.btn_back.sizeHint().width(), self.btn_back.width())
-        # 用 self.width() 而不是 frame.width()：resizeEvent 触发时外层布局还没激活，
-        # frame 的宽度仍是旧值，按钮会跑到窗口外面去
-        bx = max(4, self.width() - bw - 12)
-        self.btn_back.move(bx, y)
-        self.btn_back.raise_()
-        run = getattr(self, "btn_run", None)
-        if run is not None:
-            rw = max(run.sizeHint().width(), run.width())
-            run.move(max(4, bx - rw - 8), y)
-            run.raise_()
+        avail = max(60, self.width() - 16)
+        for level in (0, 1, 2):
+            if level != self._btn_level:
+                self._btn_level = level
+                self._apply_btn_text(level)
+            total = sum(b.width() for b in btns) + 8 * (len(btns) - 1)
+            if total <= avail or level == 2:
+                break
+        x = max(4, self.width() - 12)
+        for button in btns:
+            x -= button.width()
+            button.move(max(4, x), 8)
+            x -= 8
+
+    def _direction(self) -> tuple[str, str]:
+        """当前语向。`source_lang` 还是 `auto` 时按引擎默认语言显示。
+
+        主面板会把 `mt.source_lang` 落成具体语言码，但只开字幕条（或刚载入
+        配置还没建面板）时它可能仍是 `auto`——按钮不能显示成「au → 中」。
+        """
+        src = (self.cfg.mt.source_lang or "").strip()
+        dst = (self.cfg.mt.target_lang or "").strip()
+        if src in ("", "auto"):
+            src = (getattr(self.cfg.azure, "language", "") or "").strip()
+        if src in ("", "auto"):
+            src = default_lang(self.cfg.asr.provider)
+        return src, dst
+
+    def _lang_caption(self) -> str:
+        """「中 → 英」。识别模式没有目标语言，只显示听什么。"""
+        src, dst = self._direction()
+        if self.cfg.mode == "asr" or not dst or dst == src:
+            name = LANG_NAME.get(src, lang_text(src))
+            return name if self.cfg.mode == "asr" else f"{lang_text(src)} → ?"
+        return f"{lang_text(src)} → {lang_text(dst)}"
+
+    def _sync_lang_button(self) -> None:
+        src, dst = self._direction()
+        source_name = LANG_NAME.get(src, lang_text(src))
+        if self.cfg.mode == "asr":
+            enabled = len(langs_of(self.cfg.asr.provider)) > 1
+            action = "点击切换识别语言。" if enabled else "当前引擎仅支持这一种识别语言。"
+            tip = f"识别语言：{source_name}。{action}"
+        else:
+            enabled = can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider, src, dst)
+            action = "点击互换方向。" if enabled else "当前引擎组合不支持反向。"
+            tip = f"当前 {source_name} → {LANG_NAME.get(dst, lang_text(dst))}。{action}"
+        self.btn_lang.setEnabled(enabled)
+        self.btn_lang.setToolTip(tip)
+
+    def sync_controls(self) -> None:
+        """按钮文案与 cfg 对齐（模式/语向/引擎在别处改过之后调用）。"""
+        if getattr(self, "btn_mode", None) is not None:
+            interp = self.cfg.mode != "asr"
+            self.btn_mode.setToolTip(
+                "当前：同声传译（原文 + 译文）。点击切到纯识别。"
+                if interp else
+                "当前：语音识别（只出原文）。点击切到同声传译。"
+            )
+            possible = can_interp(self.cfg.asr.provider, self.cfg.mt.provider)
+            self.btn_mode.setEnabled(interp or possible)
+            if not possible:
+                self.btn_mode.setToolTip("没有可用的翻译引擎：请先在设置里选一家。")
+        if getattr(self, "btn_lang", None) is not None:
+            self._sync_lang_button()
+        self._btn_level = -1
+        self._place_btns()
+
+    def refresh_mode(self) -> None:
+        """工作模式切换后重画字幕：识别模式没有译文，字号基准也不同。"""
+        self._finish_wipe()
+        self._font_size_key = None
+        self._sync_metrics()
+        self._reflow_all()
+        self._flush_layout()
 
     def set_running(self, running: bool) -> None:
         """主窗口开始/停止后同步这个按钮：文字、颜色、宽度、位置。"""
         self._running = bool(running)
         self._style_run_btn()
-        # 文案长度会变（"启动中…" 比 "开始" 宽），每次都要重新量宽再摆位
-        self.btn_run.adjustSize()
-        self._place_btns()
 
     def set_busy(self, busy: bool, text: str = "启动中…") -> None:
         """启动/停止过程中给个反馈：字幕条是唯一可见界面时，按钮没反应最难受。"""
         self.btn_run.setEnabled(not busy)
         if busy:
-            self.btn_run.setText(text)
-            self.btn_run.adjustSize()
+            self._run_text, self._run_icon = text, "status-working"
+            self.btn_run.setIcon(ui_icon("status-working", disabled="#ffffff"))
+            self._btn_level = -1
             self._place_btns()
         else:
             self._style_run_btn()
 
     def _style_run_btn(self) -> None:
         if self._running:
-            text, bg, hover = "暂停", "rgba(206,132,36,0.92)", "rgba(232,156,50,0.98)"
+            text, icon, bg, hover = "暂停", "session-pause", "rgba(206,132,36,0.92)", "rgba(232,156,50,0.98)"
         else:
-            text, bg, hover = "开始", "rgba(38,150,104,0.92)", "rgba(48,175,122,0.98)"
-        self.btn_run.setText(text)
+            text, icon, bg, hover = "开始", "session-start", "rgba(38,150,104,0.92)", "rgba(48,175,122,0.98)"
+        self._run_text, self._run_icon = text, icon
+        self.btn_run.setIcon(ui_icon(icon, "#ffffff"))
         self.btn_run.setStyleSheet(
             "QPushButton{background:%s;color:#ffffff;border:none;border-radius:11px;"
             "padding:4px 10px;font-size:12px;font-weight:600;}"
             "QPushButton:hover{background:%s;}" % (bg, hover)
         )
+        # 文案长度会变（"启动中…" 比 "开始" 宽），每次都要重新量宽再摆位
+        self._btn_level = -1
+        self._place_btns()
 
     def resizeEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
         super().resizeEvent(e)
-        self._place_btns()
+        self._finish_wipe()
+        self._flush_layout()
+
+    def closeEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
+        self._finish_wipe()
+        super().closeEvent(e)
+
+    def hideEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
+        self._finish_wipe()
+        super().hideEvent(e)
 
     # ------------------------------------------------------------------ 配置
     def _read_ui(self) -> None:
-        """把 ui 配置读进实例。构造和"设置页保存"两处共用。"""
         ui = self.cfg.ui
-        self.font_px = max(14, min(72, int(ui.overlay_font_px)))
-        self.history = max(1, min(8, int(ui.history_lines)))
+        try:
+            fixed = int(getattr(ui, "overlay_rows", 0) or 0)
+        except (TypeError, ValueError):
+            fixed = 0
+        self._rows_fixed = max(0, min(MAX_AUTO_ROWS, fixed))
+        self._pinned_history = False
+        self._history = self._rows_fixed or 2
         self.overlay_w = max(320, int(ui.overlay_width))
-        self.overlay_h = max(0, int(getattr(ui, "overlay_height", 0) or 0))
-        # 高度是用户手动拉过的（>0）就不再自动伸缩
+        self.overlay_h = max(0, int(ui.overlay_height or 0))
         self._manual_h = self.overlay_h > 0
+        self._source_base_px, self.font_px = self._font_sizes(
+            self.overlay_w, preferred_height(self.overlay_w, self.overlay_h)
+        )
 
-    def _src_font_px(self) -> int:
-        """原文字号。
+    @property
+    def history(self) -> int:
+        """当前显示几段（自动值随窗口高度变）。"""
+        return self._history
 
-        识别模式下屏幕上只有原文，再用 0.52 倍缩小就小得没法看了——
-        这时直接用主字号。同传模式仍按 0.52 倍，除非用户单独指定。
+    @history.setter
+    def history(self, value: int) -> None:
+        """外部写死段数（老用例/探针）：之后不再随高度重算。"""
+        self._history = max(1, int(value))
+        self._pinned_history = True
+
+    def _gap_setting(self) -> int:
+        try:
+            return max(0, min(160, int(getattr(self.cfg.ui, "overlay_row_gap", 0) or 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    def _update_history(self) -> None:
+        """按窗口高度重算段数：压到最矮只剩一段，拉高就多显示几段。
+
+        自动档按窗口几何估算上限，排版时再按每段的实际折行高度取舍。
         """
-        manual = int(getattr(self.cfg.ui, "overlay_src_px", 0) or 0)
-        if manual > 0:
-            return manual
-        if self.cfg.mode == "asr":
-            return self.font_px
-        # 同传也常要对照原文（听不清、术语、数字都靠它），52% 太小了
-        return max(12, int(self.font_px * 0.70))
+        if self._rows_fixed:
+            self._history = self._rows_fixed
+            return
+        if self._pinned_history:
+            return
+        rect = self._content_rect_now()
+        avail = max(1, rect.height() - self._top_floor(rect) - PAD_MIN)
+        font = self._font_sizes(self.width(), self.height())[1]
+        gap = row_gap(font, self._gap_setting())
+        self._history = auto_rows(avail, font, gap)
+
+    def _font_sizes(self, width: int, height: int) -> tuple[int, int]:
+        ui = self.cfg.ui
+        return overlay_font_sizes(width, height, ui.overlay_source_font_scale, ui.overlay_font_scale,
+                                  self.cfg.mode == "asr")
+
+    def _preferred_height(self, width: int) -> int:
+        height = preferred_height(width, self.overlay_h)
+        return height if self._manual_h else min(height, int(self.max_h * 1.4))
+
+    def _content_ratio(self) -> float:
+        """内容列占字幕条的宽度比例。"""
+        try:
+            r = float(getattr(self.cfg.ui, "content_ratio", UiConfig.content_ratio) or UiConfig.content_ratio)
+        except (TypeError, ValueError):
+            r = UiConfig.content_ratio
+        return max(0.40, min(1.0, r))
+
+    # ------------------------------------------------------------------ 排版
+    def _content_rect_now(self) -> QRect:
+        """从左内边距排字幕，右上角按钮由纵向排版避让。"""
+        fw = max(1, self.frame.width())
+        fh = max(1, self.frame.height())
+        cw = int(round(fw * self._content_ratio()))
+        inset = max(12, min(24, round(fw * 0.02)))
+        cw = max(120, min(cw, fw - 2 * inset))
+        return QRect(inset, 0, cw, fh)
+
+    def _sync_metrics(self) -> None:
+        self.frame.setGeometry(self.rect())
+        width = self._content_rect_now().width()
+        key = (self.width(), self.height(), width)
+        if key == self._font_size_key:
+            return
+        self._target_positions.clear()
+        self._font_size_key = key
+        self._content_width = width
+        self._source_base_px, self.font_px = self._font_sizes(self.width(), self.height())
+        for row in self._flat:
+            self._render_row(row)
+        self._update_history()
+
+    def _visible_rows(self) -> list[SubtitleRow]:
+        return [r for r in self._flat if id(r) in self._visible_ids]
+
+    def _top_floor(self, rect: QRect) -> int:
+        """内容不许被右上角按钮压住：只有横向撞上按钮时才往下让。"""
+        top = 6
+        btns = self._toolbar()
+        if not btns:
+            return top
+        left = min(b.geometry().x() for b in btns)
+        if rect.right() >= left - 6:
+            bottom = max(b.geometry().y() + b.geometry().height() for b in btns)
+            top = max(top, bottom + 6)
+        return top
+
+    def _place_rows(self) -> int:
+        """把可见块按内容列居中排好，返回内容总高。
+
+        这是**唯一**决定块位置的地方：不走 QVBoxLayout，因此任何时刻
+        （块刚创建、窗口正在缩放、动画中）都能算出确定的 y。
+        """
+        rows = self._visible_rows()
+        rect = self._content_rect_now()
+        self._content_width = rect.width()
+        if not rows:
+            self._target_positions.clear()
+            self.view.hide()
+            self._empty.show()
+            self._empty.adjustSize()
+            w = min(rect.width(), max(80, self._empty.width()))
+            y = max(self._top_floor(rect), (rect.height() - self._empty.height()) // 2)
+            self._empty.setGeometry(rect.x(), y, w, self._empty.height())
+            return 0
+        self._empty.hide()
+        heights = [self._row_height(r, rect.width()) for r in rows]
+        gap = self._sentence_gap()
+        total = sum(heights) + (len(rows) - 1) * gap
+        if uses_local_mt(self.cfg) and len(rows) == 2 and not rows[-1].src.isHidden():
+            # Leave room for the newest source to wrap once. Consume that space
+            # before moving its translation, even at the upper edge of the window.
+            latest = rows[-1]
+            two_lines = 2 * latest.src.fontMetrics().lineSpacing()
+            floor = self._top_floor(rect)
+            reserve = min(two_lines - latest.src.height(), rect.height() - floor - total)
+            if latest in self._target_positions:
+                first_line = floor + heights[0] + gap + latest.target_offset()
+                reserve = min(reserve, self._target_positions[latest] - first_line)
+            gap += max(0, reserve)
+            total += max(0, reserve)
+        top = rect.top() + max(0, (rect.height() - total) // 2)
+        top = max(top, self._top_floor(rect))
+        if uses_local_mt(self.cfg):
+            # Keep the first line of a retained translation from sliding down
+            # when either source wraps, or a shorter HY revision frees space.
+            offsets = {}
+            offset = 0
+            for row, height in zip(rows, heights):
+                if row.caption[2] not in ("", "…"):
+                    offsets[row] = offset + row.target_offset()
+                    if row in self._target_positions:
+                        top = min(top, self._target_positions[row] - offsets[row])
+                offset += height + gap
+            top = max(top, self._top_floor(rect))
+            self._target_positions = {row: top + dy for row, dy in offsets.items()}
+        else:
+            self._target_positions.clear()
+        geo = QRect(rect.x(), top, rect.width(), max(1, total))
+        if self.view.geometry() != geo:
+            self.view.setGeometry(geo)
+        if not self.view.isVisible():
+            self.view.show()
+        y = 0
+        for r, h in zip(rows, heights):
+            if r.geometry() != QRect(0, y, rect.width(), h):
+                r.setGeometry(0, y, rect.width(), h)
+            y += h + gap
+        return total
+
+    def _sentence_gap(self) -> int:
+        return row_gap(self.font_px, self._gap_setting())
 
     def apply_ui_settings(self) -> None:
-        """设置页改完字号/宽度/句数/透明度后立即生效，不用重新开始。"""
-        old_w = self.width()
+        self._finish_wipe()
         self._read_ui()
-        self._content_width = self.overlay_w - 46  # 左右各 22 内边距 + 1px 边框
-        self.setMinimumSize(320, 56)
-        self.resize(self.overlay_w, self.overlay_h or max(64, self.height()))
-        # 字号 / 宽度 / 块数都可能变，全部重新折行；块数调小了当场少显示几块
-        for row in self._flat:
-            row.set_source_visible(self.cfg.ui.show_source)
-        self._apply_style()  # 行宽、字号、底色透明度 + 重新折行
-        self._relayout()
-        if self.overlay_w != old_w:
-            # 宽度变了就保持中心不跑，别让字幕条突然跳到屏幕一边
-            cx = self.x() + old_w // 2
-            self.move(max(0, cx - self.overlay_w // 2), self.y())
-        self.fontChanged.emit(self.font_px)
+        self._font_size_key = None
+        self.sync_controls()
+        self.resize(self.overlay_w, self._preferred_height(self.overlay_w))
+        self._apply_style()
+        self._place_btns()
+        self._sync_metrics()
+        self._reflow_all()
+        self._flush_layout()
+
+    def _save_cfg(self) -> None:
+        """写配置。凭证护栏或磁盘只读都不该把界面打崩，失败只记一行。"""
+        try:
+            self.cfg.save()
+        except Exception as exc:
+            print(f"[overlay] 配置未保存：{exc}", flush=True)
+
+    def set_overlay_rows(self, rows: int) -> None:
+        """写死显示段数（0 = 随高度自动）。"""
+        rows = max(0, min(MAX_AUTO_ROWS, int(rows)))
+        self.cfg.ui.overlay_rows = rows
+        self._rows_fixed = rows
+        self._pinned_history = False
+        self._flush_layout()
+        self._save_cfg()
+
+    def set_row_gap(self, gap: int) -> None:
+        """段与段之间的距离（像素，0 = 跟随字号）。"""
+        gap = max(0, min(160, int(gap)))
+        self.cfg.ui.overlay_row_gap = gap
+        self._flush_layout()
+        self._save_cfg()
 
     # ------------------------------------------------------------------ 外观
     def _apply_style(self) -> None:
         alpha = max(0.72, min(1.0, self.cfg.ui.overlay_opacity))
-        self.setStyleSheet(overlay_qss(self.font_px, f"rgba(14,18,26,{alpha:.2f})"))
-        for row in self._flat:
-            row.src.setFixedWidth(self._content_width)
-            row.dst.setFixedWidth(self._content_width)
-            row.apply_font(self.font_px, self._src_font_px())
-        # 字号/宽度变了，每行能放几个字也变了，必须重新折行
-        self._reflow_all()
+        self.setStyleSheet(overlay_qss(f"rgba(14,18,26,{alpha:.2f})"))
 
     def _place(self) -> None:
         screen = QGuiApplication.primaryScreen()
         if not screen:
             return
         geo = screen.availableGeometry()
-        self._fit_height()
-        x = geo.x() + (geo.width() - self.width()) // 2
+        self._place_rows()
+        x = geo.x() + min(12, max(0, geo.width() - self.width()))
         y = geo.y() + geo.height() - self.height() - self.cfg.ui.overlay_bottom_margin
         self.move(max(geo.x(), x), max(geo.y(), y))
 
-    def set_font_delta(self, delta: int) -> None:
-        self.set_font_abs(self.font_px + delta)
-
-    def set_font_abs(self, px: int) -> None:
-        px = max(14, min(72, int(px)))
-        if px == self.font_px:
-            return
-        self.font_px = px
-        self.cfg.ui.overlay_font_px = px
-        self._apply_style()
-        self.fontChanged.emit(px)
-
-    def set_src_font_delta(self, delta: int) -> None:
-        """单独调原文字号。调过一次就变成固定值，不再跟随译文。"""
-        cur = self._src_font_px()
-        self.cfg.ui.overlay_src_px = max(12, min(72, cur + delta))
-        self._apply_style()
+    def set_font_scale(self, scale: int, *, source: bool = False) -> None:
+        scale = max(50, min(200, scale))
+        if source:
+            self.cfg.ui.overlay_source_font_scale = scale
+        else:
+            self.cfg.ui.overlay_font_scale = scale
+        self._finish_wipe()
+        self._font_size_key = None
+        self._sync_metrics()
+        self._flush_layout()
+        self._save_cfg()
 
     def set_opacity_delta(self, delta: float) -> None:
         # 下限从 0.35 提到 0.72：调太透的时候文字会糊在画面里，还不如不显示
@@ -381,70 +814,276 @@ class Overlay(QWidget):
 
     # ------------------------------------------------------------------ 事件
     def clear(self) -> None:
+        # 清屏是"跳终态"：旧画面没有任何意义，动画和旧副本一并收掉
+        self._finish_wipe()
         for row in list(self._flat):
-            self.box.removeWidget(row)
+            row.setParent(None)
             row.deleteLater()
         self._blocks.clear()
         self._flat.clear()
+        self._order = RowOrderGuard()
         self._src_raw.clear()
         self._dst_raw.clear()
+        self._dst_source.clear()
+        self._azure_evidence.clear()
+        self._dst_parts.clear()
+        self._stream_preview = None
+        self._closed_stream = 0
+        self._retired_through = -1
+        self._dirty_timer.stop()
+        self._dirty.clear()
+        self._draft_handoff.clear()
+        self._pairs.clear()
+        self._local_previews.clear()
+        self._sealed.clear()
+        self._target_positions.clear()
         self._visible_ids.clear()
         self._shown = 0
         self.active_id = None
-        self._pending = False
+        self._layout_timer.stop()
+        self._short_tail_timer.stop()
+        self._short_tail = None
+        self._history_timer.stop()
+        self._history_hold = None
         self._empty.show()
-        self._sync_margins()
-        self._fit_height()
+        self._place_rows()
 
     def queue_reflow(self, seg_id: int) -> None:
         """标脏，50ms 后统一重排（逐字 partial 走这里）。"""
         self._dirty.add(seg_id)
-        if not self._dirty_timer.isActive():
+        if not self._wipe_busy and not self._dirty_timer.isActive():
             self._dirty_timer.start()
 
     def _flush_dirty(self) -> None:
+        if self._wipe_busy:
+            return
         dirty, self._dirty = self._dirty, set()
         for seg_id in dirty:
             self._reflow(seg_id)
 
     def apply_event(self, ev: Event) -> None:
+        if ev.meta.get("caption_only") and ev.meta.get("caption_previous"):
+            if (not self._order.stale_translation(ev.seg_id, ev.meta)
+                    and self._pairs.store_translation(ev, self._src_raw)):
+                self.queue_reflow(ev.seg_id)
+            return
         if ev.kind in ("partial", "final"):
             # 空文本不清屏：识别器偶尔回一包空结果，清掉会把已经显示的字抹了
-            if not ev.text:
+            if not ev.text.strip():
                 return
+            if ev.seg_id not in self._src_raw:
+                # 引擎的行号单调分配。已经移出历史窗口的行不再回到直播尾部。
+                if ev.seg_id <= self._retired_through or (
+                    self.active_id is not None and ev.seg_id < self.active_id
+                ):
+                    return
+                self.active_id = ev.seg_id
+            # **迟到旧原文不许回退显示**：与主面板同一份判据，
+            # 否则主面板拦住了、悬浮字幕条照样把旧正文挂到新译文上。
+            if self._order.stale_source(ev.seg_id, ev.meta):
+                return
+            prev_src = self._src_raw.get(ev.seg_id, ("", False))[0]
+            if uses_local_mt(self.cfg):
+                if self.cfg.asr.provider == "google" and ev.kind == "final" and not ev.meta.get("placeholder"):
+                    self._local_previews.confirmed_source[ev.seg_id] = ev.text
+                correcting = self._order.same_confirmed_segment(ev.seg_id, ev.meta)
+                if any((row.caption[3] or correcting) and row.caption[2] not in ("", "…")
+                       for row in self._blocks.get(ev.seg_id, ())):
+                    self._draft_handoff.arm(ev.seg_id)
+            paired_azure = self.cfg.asr.provider == "azure_translate" and ev.seg_id in self._dst_raw
             self._src_raw[ev.seg_id] = (
                 ev.text,
                 # 占位（云端真 final 还没回来）压暗一档：随后会被改写
                 ev.kind == "final" and bool(ev.meta.get("placeholder")),
             )
-            self.active_id = ev.seg_id
-            if ev.kind == "partial":
+            # 版本台账无条件维护：拦旧译、拦旧原文都靠它，不是测量口径。
+            # 原文升版后旧译要一并清掉，否则「新原文 + 旧译文」照样错配；
+            # 单纯变长（续写）保留旧译，等新版覆盖——两个界面同一判据。
+            if self._order.note_source(
+                ev.seg_id, ev.meta, prev_text=prev_src, new_text=ev.text
+            ):
+                covered = self._dst_source.get(ev.seg_id, "")
+                if ev.meta.get("placeholder") or not is_prefix_version(covered, ev.text):
+                    self._dst_raw.pop(ev.seg_id, None)
+                    self._dst_source.pop(ev.seg_id, None)
+            # 原文又长了 = 这一行重新打开：解除封口，让随后的草稿译文能上屏。
+            # 不解除的话，第一次静默 1.5 秒之后这行就永久只剩终译，
+            # 长句中间再也没有"边说边译"。
+            self._sealed.discard(ev.seg_id)
+            other = self._pairs.note_source(ev, self._src_raw)
+            if other is not None:
+                self.queue_reflow(other)
+            if ev.kind == "partial" or paired_azure:
                 self.queue_reflow(ev.seg_id)
             else:
                 self._dirty.discard(ev.seg_id)
                 self._reflow(ev.seg_id)
         elif ev.kind in ("draft_translation", "translation"):
+            if ev.meta.get("stream_preview") or ev.meta.get("stream_end"):
+                self._apply_stream_preview(ev)
+                return
+            if ev.meta.get("caption_only"):
+                self._apply_caption_translation(ev)
+                return
             if ev.seg_id not in self._src_raw:
                 return
-            # 定稿是终态：慢接口回来的草稿不许把已经定下来的译文改回灰字
+            # **迟到旧译不许上屏**：原文已更到新版时，旧译文再写进来，
+            # 悬浮字幕条就会把「新原文 + 旧译文」配成一行。
+            if self._order.stale_translation(ev.seg_id, ev.meta):
+                return
+            covered = ev.meta.get("cover_text")
+            current = self._src_raw[ev.seg_id][0]
+            if covered and not self._translation_fits(covered, current):
+                # 同一 ASR 定稿版本下，实际 partial 也可能已经回改（例如 50→500）。
+                # 先检查送译正文再替换，保留屏上仍有效的旧译文。
+                return
+            if covered and self.cfg.mt.provider in ("tencent_mt", "deepseek"):
+                source_units = (live_caption_units(covered, self.cfg) if uses_live_caption_units(self.cfg)
+                                else display_units(covered, self.cfg))
+                if len(source_units) > 1:
+                    # A single display block can own the whole translation. Across blocks,
+                    # still require sentence evidence before replacing readable captions.
+                    evidence = (split_sentences(covered) if caption_unit_sentences(self.cfg) > 1
+                                else source_units)
+                    if not align_sentences(evidence, ev.text, strict=True):
+                        return
+            # 终译是终态：**原文没变**时，慢接口回来的草稿不许把它改回灰字。
+            # 原文又长了（`newer_than_shown`）则放行：草稿覆盖的是更长的那句，
+            # 不放行就再也没有"边说边译"（iTour 654 也是临时译文继续更新）。
             prev = self._dst_raw.get(ev.seg_id)
             if ev.kind == "draft_translation" and (
-                (prev is not None and not prev[1]) or ev.seg_id in self._sealed
+                (
+                    prev is not None
+                    and not prev[1]
+                    and not self._order.newer_than_shown(ev.seg_id, ev.meta)
+                )
+                or ev.seg_id in self._sealed
             ):
                 return
-            self._dst_raw[ev.seg_id] = (ev.text, ev.kind == "draft_translation")
-            self._dirty.discard(ev.seg_id)
-            self._reflow(ev.seg_id)
+            # 草稿只是把上一版终译往后接（同一句继续翻）时，保留终译样式：
+            # 否则说话期间译文每秒黑→灰闪一次，比"稍旧"更难看。
+            draft_flag = ev.kind == "draft_translation"
+            if (
+                draft_flag
+                and prev is not None
+                and not prev[1]
+                and extends(prev[0], ev.text)
+            ):
+                draft_flag = False
+            self._dst_raw[ev.seg_id] = (ev.text, draft_flag)
+            self._order.note_translation(ev.seg_id, ev.meta)
+            if not covered:
+                rev = self._order.dst_src_rev.get(ev.seg_id)
+                current_rev = self._order.src_rev.get(ev.seg_id)
+                if rev is not None and current_rev is not None and rev < current_rev:
+                    covered = self._order.src_texts.get(ev.seg_id, {}).get(rev)
+                else:
+                    covered = self._src_raw[ev.seg_id][0]
+            self._dst_source[ev.seg_id] = covered or ""
+            if (self.cfg.asr.provider == "azure_translate"
+                    and {self.cfg.azure.language, self.cfg.mt.target_lang} == {"zh", "en"}):
+                evidence = self._azure_evidence.setdefault(ev.seg_id, AzureSentenceEvidence())
+                if ev.kind == "draft_translation" and covered:
+                    evidence.note(covered, ev.text, speech_pause_ms=ev.meta.get("speech_pause_ms", 0))
+            if ev.kind == "draft_translation":
+                # 与主面板同一口径：中间译文攒 50ms 再重排
+                self.queue_reflow(ev.seg_id)
+            else:
+                self._dirty.discard(ev.seg_id)
+                self._reflow(ev.seg_id)
         elif ev.kind == "sealed":
             self._sealed.add(ev.seg_id)
             if len(self._sealed) > 2000:
                 self._sealed = set(sorted(self._sealed)[-1000:])
+        elif ev.kind == "retract":
+            # 整行都不作数：真定稿证明它只是本段的错误预览。撤块 + 标退休，
+            # 与主面板同一口径；迟到事件不再把这一行画回来。
+            self._retract(ev.seg_id)
+
+    def _apply_caption_translation(self, ev: Event) -> None:
+        if ev.seg_id not in self._src_raw:
+            return
+        if store_caption(self._dst_parts, self.cfg, self._src_raw[ev.seg_id][0], ev):
+            self.queue_reflow(ev.seg_id)
+
+    def _apply_stream_preview(self, ev: Event) -> None:
+        if uses_local_mt(self.cfg):
+            source = self._src_raw.get(ev.seg_id)
+            if source and self._local_previews.apply(ev, source[0], self._order):
+                self.queue_reflow(ev.seg_id)
+            return
+        previous = self._stream_preview
+        ended = ev.meta.get("stream_end")
+        if ended:
+            self._closed_stream = max(self._closed_stream, ended)
+            if previous is not None and previous.meta["stream_preview"] == ended:
+                self._stream_preview = None
+                self.queue_reflow(ev.seg_id)
+            return
+        caption_index = ev.meta.get("caption_index")
+        stream_id = ev.meta["stream_preview"]
+        if stream_id <= self._closed_stream or ev.seg_id not in self._src_raw:
+            return
+        if ev.seg_id != self.active_id:
+            rows = self._blocks.get(ev.seg_id, ())
+            i = caption_index if caption_index is not None else 0
+            if not 0 <= i < len(rows) or id(rows[i]) not in self._visible_ids:
+                return
+        if previous is not None and stream_id < previous.meta["stream_preview"]:
+            return
+        if caption_index is None:
+            if (self._order.stale_translation(ev.seg_id, ev.meta)
+                or len(split_sentences(ev.meta.get("cover_text") or "")) != 1):
+                return
+        else:
+            units = live_caption_units(self._src_raw[ev.seg_id][0], self.cfg)
+            if not 0 <= caption_index < len(units) or not self._translation_fits(
+                ev.meta["caption_source"], units[caption_index],
+            ):
+                return
+        if previous is not None and previous.seg_id == ev.seg_id:
+            if ev.meta["seq"] <= previous.meta["seq"]:
+                return
+        self._stream_preview = ev
+        if previous is not None and previous.seg_id != ev.seg_id:
+            self.queue_reflow(previous.seg_id)
+        self.queue_reflow(ev.seg_id)
+
+    def _retract(self, seg_id: int) -> None:
+        other = self._pairs.drop(seg_id)
+        if other is not None:
+            self.queue_reflow(other)
+        self._draft_handoff.drop(seg_id)
+        self._local_previews.drop(seg_id)
+        if self._stream_preview is not None and self._stream_preview.seg_id == seg_id:
+            self._stream_preview = None
+        was_visible = any(row.seg_id == seg_id for row in self._visible_rows())
+        if was_visible or any(row.seg_id == seg_id for row in self._wipe_clones):
+            self._finish_wipe()
+        for row in self._blocks.pop(seg_id, []):
+            self._drop(row)
+        self._src_raw.pop(seg_id, None)
+        self._dst_raw.pop(seg_id, None)
+        self._dst_source.pop(seg_id, None)
+        self._azure_evidence.pop(seg_id, None)
+        self._dst_parts.pop(seg_id, None)
+        self._sealed.discard(seg_id)
+        self._dirty.discard(seg_id)
+        self._order.drop(seg_id)
+        self._retired_through = max(self._retired_through, seg_id)
+        if seg_id == self.active_id:
+            self.active_id = max(self._src_raw, default=None)
+        if was_visible:
+            self._flush_dirty()
+            self._flush_layout()
+        else:
+            self._relayout()
 
     # ------------------------------------------------------------------ 分块
     def _measure(self, px: int, bold: bool):
         # 译文字号是粗体：不按粗体量，算出来的行宽会偏窄，Qt 会多折一行
         f = QFont(self.font())
-        f.setPixelSize(max(12, int(px)))
+        f.setPixelSize(px)
         f.setBold(bold)
         return QFontMetrics(f).horizontalAdvance
 
@@ -456,105 +1095,202 @@ class Overlay(QWidget):
         """
         if not text:
             return ""
-        return "\n".join(wrap_lines(text, measure, max(80, self._content_width - 6)))
+        return "\n".join(wrap_lines(text, measure, max(80, self._content_width - 6), balance_tail=False))
 
     def _reflow(self, seg_id: int) -> None:
-        """和主面板同一套句界规则：**一句一块**，块长不出来。
+        if seg_id not in self._src_raw:
+            return
+        if self._wipe_busy:
+            self._dirty.add(seg_id)
+            return
 
-        这里原来是「一段一块」——那时候一行就是一句，一段一块刚好等于一句一块。
-        后来 `RowAssembler` 把行改成了「连续句子流」（一行可能三句），
-        这个假设就错了：字幕条把三句话塞进同一个块，主面板却是三块，
-        观众看到的是"上面一大坨、下面一段段"，两边对不上。
-
-        字幕条比主面板更怕读不完，所以切块口径必须完全一致：
-        用同一个 `align_blocks`、同样的每块句数、同样"完整句不拆"的规则，
-        只是字号和宽度不同（字幕条是投出去看的）。
-        """
-        src, src_draft = self._src_raw.get(seg_id, ("", False))
+        src, src_draft = self._src_raw[seg_id]
         dst, dst_draft = self._dst_raw.get(seg_id, ("", False))
-        # 译文还没来时先占一个省略号：字幕条是给观众看的，空着会以为卡住了
-        if not dst and src and self.cfg.mode != "asr":
-            dst, dst_draft = "…", True
+        covered = self._dst_source.get(seg_id, "")
+        captioned = uses_live_caption_units(self.cfg)
+        src_chunks = live_caption_units(src, self.cfg) if captioned else display_units(src, self.cfg)
+        dst_chunks = []
+        covered_chunks = []
+        #: 这条译文翻的原文还是现在正文的前缀吗（不是的话仍然照常上屏，
+        #: 只是不再逐块核"块内文字逐字对得上"——见下面的 `_translation_fits`）。
+        cover_ok = True
+        segment = uses_local_mt(self.cfg)
+        if self.cfg.mode != "asr" and self.cfg.asr.provider == "azure_translate" and dst:
+            src_chunks, covered_chunks, dst_chunks = azure_sentence_pairs(
+                src, covered, dst, self._azure_evidence.get(seg_id),
+                allow_new_cuts=dst_draft, cfg=self.cfg,
+            )
+        elif not segment and self.cfg.mode != "asr" and dst:
+            # `cover_ok`：这条译文翻的原文还是现在正文的前缀吗？
+            cover_ok = covered == src or is_prefix_version(covered, src)
+            if cover_ok:
+                covered_chunks = live_caption_units(covered, self.cfg) if captioned else display_units(covered, self.cfg)
+            else:
+                # 识别器把正文改了个把字（人名 "Kapetsky"→"Kepetsky"、数字补齐），
+                # 送译时的原文已经不是现在的正文前缀了。**这条译文仍是本行的**，
+                # 按当前正文重新分块摊开就行——不能让整行只剩 `…` 等下一次译文，
+                # 主面板同一个块是有的（用户报的"字幕条空了、主页有"就是这一条）。
+                covered_chunks = src_chunks
+            dst_chunks = align_sentences(
+                covered_chunks, dst, strict=self.cfg.mt.provider in ("tencent_mt", "deepseek"),
+                partial=dst_draft,
+            )
+        preview = self._stream_preview
+        if (
+            self.cfg.mode == "asr" or preview is None or preview.seg_id != seg_id
+            or ("caption_index" not in preview.meta and self._order.stale_translation(seg_id, preview.meta))
+        ):
+            preview = None
 
-        m_src = self._measure(self._src_font_px(), False)
-        m_dst = self._measure(self.font_px, True)
-        src_chunks, dst_chunks = align_blocks(
-            src,
-            dst,
-            m_src,
-            m_dst,
-            max(80, self._content_width - 6),
-            max(2, int(getattr(self.cfg.ui, "stream_block_lines", 2))),
-            max_sentences=BLOCK_SENTENCES,
+        if segment:
+            preview = self._local_previews.visible(seg_id, self._order.dst_seq.get(seg_id, 0))
+            src_chunks, dst_chunks, dst_draft = local_caption_groups(
+                src, covered, dst, dst_draft, preview,
+                self._local_previews.confirmed_source.get(seg_id, "") if self.cfg.asr.provider == "google" else None,
+                cfg=self.cfg,
+            )
+            if self._draft_handoff.waiting(seg_id, any(dst_chunks)):
+                return
+        visible_before = len(self._visible_ids)
+        captions = []
+        for i, source in enumerate(src_chunks):
+            source = source.strip()
+            target = ""
+            if segment:
+                target = dst_chunks[i].strip() if i < len(dst_chunks) else ""
+            elif i < len(dst_chunks):
+                target = dst_chunks[i].strip()
+                # 逐块核"块内文字是不是那条译文的逐字前缀"只在原文**没被改字**时做
+                # （短句译文挂到更长的原文上必须拦：火山 2 词以内的译文经常是听错
+                # 半个词）。改过字的时候这层核对一定失败——识别器把 "Kapetsky" 写成
+                # "Kepetsky"，整块就只剩 `…`，主面板同一个块却有译文（实测 0.5–1.2
+                # 秒）。"被改写就清译文"的闸门在行级 `note_source`，不靠这里重复把关。
+                if target and cover_ok and not self._translation_fits(covered_chunks[i].strip(), source):
+                    target = ""
+            if segment:
+                target_draft = dst_draft
+            else:
+                target, target_draft = caption_target(
+                    self.cfg, i, source, target, dst_draft, self._order.dst_seq.get(seg_id, 0),
+                    self._dst_parts.get(seg_id, {}).get(i), preview,
+                )
+            captions.append(RowCaption(source, src_draft, target, target_draft))
+        if caption_unit_sentences(self.cfg) == 2 and len(captions) == 1:
+            paired = self._pairs.project(seg_id, captions[0])
+            if paired:
+                seg_id, second, cell = paired
+                self._resize_blocks(second, 0)
+                captions = [cell]
+        else:
+            other = self._pairs.drop(seg_id)
+            if other is not None:
+                self.queue_reflow(other)
+        rows = self._resize_blocks(seg_id, len(captions))
+        for row, (source, src_draft, target, target_draft) in zip(rows, captions):
+            waiting = not target and self.cfg.mode != "asr"
+            caption = (source, src_draft, "…" if waiting else target, waiting or target_draft)
+            if caption != row.caption:
+                if (not target or not is_prefix_version(row.caption[0], source)
+                    or row.caption[3] and not target_draft):
+                    row.translation_shown_at = None
+                row.caption = caption
+                self._render_row(row)
+        if (segment and self.isVisible()) or len(self._visible_ids) < visible_before and (
+            not self._visible_ids or self.cfg.asr.provider == "azure_translate"
+            or (self.cfg.asr.provider == "google" and self.cfg.google.model == "short"
+                and self.cfg.mt.source_lang == "zh")
+        ):
+            # 译文回改使块消失时，替补块要在同一次绘制前补上。
+            self._flush_layout()
+        else:
+            self._relayout()
+
+    def _translation_fits(self, covered: str, source: str) -> bool:
+        return translation_fits(self.cfg, covered, source)
+
+    def _short_caption(self, text: str) -> bool:
+        return short_caption(self.cfg, text)
+
+    def _render_row(self, row: SubtitleRow) -> None:
+        src, src_draft, dst, dst_draft = row.caption
+        row.elided_height = None
+        src_px = self._source_base_px
+        row.src.setFixedWidth(self._content_width)
+        row.dst.setFixedWidth(self._content_width)
+        row.apply_font(self.font_px, src_px)
+        row.set_source(
+            self._wrap(src, self._measure(src_px, False)),
+            draft=src_draft,
+            visible=self.cfg.mode == "asr" or self.cfg.ui.show_source,
         )
-        rows = self._resize_blocks(seg_id, len(src_chunks))
-        for i, row in enumerate(rows):
-            row.set_source(
-                self._wrap(src_chunks[i] if i < len(src_chunks) else "", m_src),
-                draft=src_draft,
-                visible=self.cfg.ui.show_source,
-            )
-            row.set_target(
-                self._wrap(dst_chunks[i] if i < len(dst_chunks) else "", m_dst),
-                draft=dst_draft,
-            )
-        self._relayout()
+        row.set_target(self._wrap(dst, self._measure(self.font_px, True)), draft=dst_draft)
 
     def _resize_blocks(self, seg_id: int, n: int) -> list[SubtitleRow]:
         rows = self._blocks.setdefault(seg_id, [])
+        if len(rows) < n:
+            # 按首条原文事件排位，即使旧行变长或 partial 还在批处理。
+            insert_at = 0
+            for row_id in self._src_raw:
+                insert_at += len(self._blocks.get(row_id, ()))
+                if row_id == seg_id:
+                    break
         while len(rows) < n:
             row = SubtitleRow(self._content_width, self.font_px, seg_id)
-            row.apply_font(self.font_px, self._src_font_px())
+            row.setParent(self.view)           # 位置由 _place_rows 算，不进布局
             # 先藏着，由 _apply_visible 统一决定显示哪几块——否则新块会闪一下
             row.setVisible(False)
             rows.append(row)
-            self._flat.append(row)
-            self.box.insertWidget(self.box.count() - 1, row)  # stretch 之前
+            self._flat.insert(insert_at, row)
+            insert_at += 1
             self._empty.hide()
         while len(rows) > n:
             self._drop(rows.pop())
-        self._sync_margins()
         return rows
 
     def _drop(self, row: SubtitleRow) -> None:
+        # 正在幕帘里的块被删掉，下一帧 move() 就会撞上已销毁的控件
+        if self._wipe_busy and any(r is row for r, _start, _end in self._wipe_rows):
+            self._finish_wipe()
+        row.hide()
         if row in self._flat:
             self._flat.remove(row)
         self._visible_ids.discard(id(row))
-        self.box.removeWidget(row)
+        row.setParent(None)
         row.deleteLater()
 
     def _reflow_all(self) -> None:
-        for seg_id in dict.fromkeys([*self._src_raw, *self._dst_raw]):
+        for seg_id in list(self._src_raw):
             self._reflow(seg_id)
 
-    def _apply_visible(self) -> None:
-        """只显示最近 _shown 块；更旧的隐藏（留在布局里，段内块序才不会乱）。"""
-        n = max(1, min(self._shown, len(self._flat))) if self._flat else 0
-        tail = self._flat[-n:] if n else []
-        ids = {id(r) for r in tail}
-        self._visible_ids = ids
-        shown = [r for r in self._flat if id(r) in ids]
-        last = shown[-1] if shown else None
+    def _apply_visible(self, rows: list[SubtitleRow]) -> None:
+        self._shown = len(rows)
+        self._visible_ids = {id(row) for row in rows}
         for row in self._flat:
-            row.setVisible(id(row) in ids)
-            row.set_divider(id(row) in ids and row is not last)
-        # 更旧的段：**只保留最近 history 段的数据**，再往前才丢。
-        # 原来"这一轮不可见就整段删掉"——`_shown` 受窗口高度限制常常是 1，
-        # 于是刚说完的两句立刻没了数据，字幕条永远只剩当前一句，
-        # 和主面板的字幕流对不上。留几段并不占多少内存，重排时还能回来。
-        keep = list(self._blocks)[-max(1, self.history) :]
-        for seg_id in list(self._blocks):
-            if seg_id in keep:
+            row.setVisible(id(row) in self._visible_ids)
+            row.set_divider(False)
+
+    def _trim_history(self, shown: list[SubtitleRow]) -> None:
+        # 等迟译时正在看的句子都保留；另外多留几段，供「把窗口拉高」时变出来。
+        displayed = {row.seg_id for row in shown}
+        ordered = list(dict.fromkeys(row.seg_id for row in self._flat))
+        keep = max(self.history + 1, ROWS_KEEP)
+        for seg_id in ordered[:-keep]:
+            if seg_id in displayed:
                 continue
-            for row in self._blocks[seg_id]:
+            other = self._pairs.drop(seg_id)
+            if other is not None and not self._blocks.get(other):
+                self._retract(other)
+            for row in self._blocks.pop(seg_id):
                 self._drop(row)
-            self._blocks.pop(seg_id, None)
             self._src_raw.pop(seg_id, None)
             self._dst_raw.pop(seg_id, None)
-
-    def _sync_margins(self) -> None:
-        """有字幕时把内容往下让一行：右上角的按钮不许压住第一行字。"""
-        self.box.setContentsMargins(22, 40 if self._flat else 16, 22, 18)
+            self._dst_source.pop(seg_id, None)
+            self._azure_evidence.pop(seg_id, None)
+            self._dst_parts.pop(seg_id, None)
+            self._sealed.discard(seg_id)
+            self._local_previews.drop(seg_id)
+            self._order.drop(seg_id)
+            self._retired_through = max(self._retired_through, seg_id)
 
     def _relayout(self) -> None:
         """合并同一轮里的多次重排。
@@ -562,77 +1298,280 @@ class Overlay(QWidget):
         草稿译文每 0.4 秒长一截，每次都 adjustSize() 会让这个无边框半透明窗口
         反复重算尺寸并重绘——看起来就是"闪一下"。攒到下一拍统一做。
         """
-        if self._pending:
-            return
-        self._pending = True
-        QTimer.singleShot(16, self._flush_layout)
+        if not self._layout_timer.isActive():
+            self._layout_timer.start()
 
     def _flush_layout(self) -> None:
-        self._pending = False
+        self._layout_timer.stop()
+        if self._wipe_busy:
+            return
         self._place_btns()
-        self._shown = max(1, min(self.history, len(self._flat))) if self._flat else 0
-        self._apply_visible()
-        self._trim_rows()
-        self._fit_height()
-        if self._drag:
-            return
-        screen = QGuiApplication.primaryScreen()
-        if not screen:
-            return
-        geo = screen.availableGeometry()
-        if self.y() + self.height() > geo.y() + geo.height():
-            self.move(self.x(), max(geo.y(), geo.y() + geo.height() - self.height() - 40))
+        self._sync_metrics()
+        # 段数只跟窗口几何走：`_flush_layout` 是拖动/换句的唯一入口，
+        # 在这里重算一次，拉高 20px 就能立刻多出一段。
+        self._update_history()
+        before = self._visible_rows()
+        latest = []
+        for row in reversed(self._flat):
+            if latest and self._continued_on_new_row(row, latest[-1]):
+                continue
+            latest.append(row)
+            if len(latest) == self.history:
+                break
+        target = list(reversed(latest))
+        # A local audio segment can introduce several source sentences at once.
+        # Keep one readable translation beside the newest pending source.
+        if (uses_local_mt(self.cfg) and len(target) >= 2
+                and all(row.caption[2] in ("", "…") for row in target)):
+            # Reflow may already have replaced both visible labels with pending
+            # source text. The preceding translated sentence is still in history.
+            readable = next((row for row in reversed(self._flat) if row.caption[2] not in ("", "…")), None)
+            if readable is not None:
+                target = [readable, target[-1]]
+        self._note_displayed_translations(before)
+        if self._defer_short_tail(before, target) or self._defer_unread_translation(before, target):
+            target = before
+        target = self._fitting_rows(target)
+        animate = (
+            self.isVisible()
+            and motion_enabled(self.cfg)
+            and not (self._drag or self._resize_edge)
+            and before and target and target[-1] not in before
+            and not self._continued_on_new_row(before[-1], target[-1])
+        )
+        old_view = self.view.geometry()
+        old_positions = {row: row.y() + old_view.y() for row in before} if animate else {}
+        previous_targets = self._target_positions.copy() if animate else {}
+        clones = self._clone_rows([row for row in before if row not in target]) if animate else []
+        self._trim_history(target)
+        self._apply_visible(target)
+        self._place_rows()
+        if animate:
+            for row in target:
+                if row in old_positions and row in previous_targets:
+                    old_positions[row] = min(old_positions[row], previous_targets[row] - row.target_offset())
+            self._start_wipe(clones, old_view, old_positions)
+        else:
+            self._note_displayed_translations(self._visible_rows())
 
-    def _row_height(self, row: SubtitleRow) -> int:
+    def _note_displayed_translations(self, rows: list[SubtitleRow]) -> None:
+        if not self.isVisible():
+            return
+        for row in rows:
+            if row.translation_shown_at is None and row.caption[2] not in ("", "…"):
+                row.translation_shown_at = monotonic()
+
+    def _defer_unread_translation(self, before: list[SubtitleRow], target: list[SubtitleRow]) -> bool:
+        if (
+            self.isVisible() and self.cfg.mode == "interp" and len(before) == 2
+            and target and before[0] not in target and target[-1] not in before
+        ):
+            oldest = before[0]
+            now = monotonic()
+            if self._history_hold is None or self._history_hold[0] is not oldest:
+                self._history_hold = (oldest, now)
+            _, start = self._history_hold
+            if oldest.translation_shown_at is None:
+                release_at = start + HISTORY_WAIT_MS / 1000
+            else:
+                release_at = min(oldest.translation_shown_at + HISTORY_READ_MS / 1000,
+                                 start + (HISTORY_WAIT_MS + HISTORY_READ_MS) / 1000)
+            if release_at > now:
+                self._history_timer.start(ceil((release_at - now) * 1000))
+                return True
+        self._history_hold = None
+        self._history_timer.stop()
+        return False
+
+    def _defer_short_tail(self, before: list[SubtitleRow], target: list[SubtitleRow]) -> bool:
+        if self.cfg.asr.provider == "volc" and before and target and before[-1] is not target[-1]:
+            old, new = before[-1], target[-1]
+            source, _, translation, _ = new.caption
+            if translation in ("", "…") and self._short_caption(source):
+                unfinished = open_tail(source)
+                # 累积行尾和明显没说完的短句首，等正文、译文或一个有界的确认窗口。
+                if old.seg_id == new.seg_id or unfinished:
+                    candidate = (new, source)
+                    if self._short_tail != candidate:
+                        self._short_tail = candidate
+                        self._short_tail_timer.start(
+                            OPEN_TAIL_WAIT_MS if unfinished else SHORT_TAIL_WAIT_MS
+                        )
+                    return self._short_tail_timer.isActive()
+        self._short_tail = None
+        self._short_tail_timer.stop()
+        return False
+
+    def _continued_on_new_row(self, old: SubtitleRow, new: SubtitleRow) -> bool:
+        if self.cfg.asr.provider != "volc" or old.seg_id == new.seg_id:
+            return False
+        previous, current = old.caption[0], new.caption[0]
+        return (
+            not self._short_caption(previous)
+            and is_prefix_version(previous, current)
+            and not is_prefix_version(current, previous)
+        )
+
+    def _row_height(self, row: SubtitleRow, width: int | None = None) -> int:
         """按实际字宽算这一行要多高，顺带把标签高度钉死。
 
         不能用控件自己的 sizeHint：QLabel 开了 wordWrap 之后 sizeHint 会低估，
         实测 456 个字符的译文只报 165px（实际要 320px），窗口设小了，
         后半句就被裁掉——"说着说着字幕没了"多半是这里。
         """
-        return row.fit_height(self._content_width)
+        return row.fit_height(self._content_width if width is None else width)
 
-    def _content_height(self) -> int:
-        m = self.box.contentsMargins()
-        total = m.top() + m.bottom()
-        for row in self._flat:
-            if id(row) not in self._visible_ids:
+    def _fitting_rows(self, rows: list[SubtitleRow]) -> list[SubtitleRow]:
+        if not rows or not FIT_CLIP_FIX:
+            return rows
+        rect = self._content_rect_now()
+        avail = max(1, rect.height() - self._top_floor(rect) - PAD_MIN)
+        latest = rows[-1]
+        for row in rows:
+            if row.elided_height is not None and row.elided_height != avail:
+                self._render_row(row)
+        if latest.elided_height == avail:
+            return [latest]
+        remaining = avail - self._row_height(latest)
+        if remaining < 0:
+            self._elide_latest(latest, avail)
+            latest.elided_height = avail
+            return [latest]
+        first = len(rows) - 1
+        gap = self._sentence_gap()
+        while first > 0 and rows[first - 1].elided_height is None:
+            remaining -= gap + self._row_height(rows[first - 1])
+            if remaining < 0:
+                break
+            first -= 1
+        return rows[first:]
+
+    def _elide_latest(self, row: SubtitleRow, avail: int) -> None:
+        """单段也放不下时保留原译文的最新完整行，全文仍保存在 row.caption。"""
+        labels = [lab for lab in (row.src, row.dst) if not lab.isHidden()]
+        lines = {lab: lab.text().splitlines() for lab in labels}
+        while self._row_height(row) > avail and lines:
+            lab = max(lines, key=lambda label: len(lines[label]))
+            wrapped = lines[lab]
+            if len(wrapped) <= 1:
+                # 极矮窗口优先留实际译文；等待翻译时保留原文。
+                if len(labels) == 2:
+                    (row.dst if row.caption[2] == "…" else row.src).hide()
+                break
+            # 超长句先跳过明显放不下的行，再用 Qt 的真实行高微调。
+            keep = max(1, min(len(wrapped) - 1, avail // max(1, lab.fontMetrics().lineSpacing())))
+            del wrapped[:-keep]
+            head = lab.fontMetrics().elidedText(
+                "…" + wrapped[0], Qt.TextElideMode.ElideLeft, lab.width() - 6
+            )
+            lab.setText("\n".join([head, *wrapped[1:]]))
+
+    # ------------------------------------------------------------------ 幕帘
+    # 固定窗格。旧句上行并裁出视口，新句在边界下方上行就位。
+    def _motion_ms(self) -> int:
+        try:
+            v = int(getattr(self.cfg.ui, "motion_ms", MOTION_MS) or MOTION_MS)
+        except (TypeError, ValueError):
+            v = MOTION_MS
+        return max(60, min(1200, v))
+
+    def _clone_rows(self, rows: list[SubtitleRow]) -> list[SubtitleRow]:
+        """只复制要离场的句子，保留的句子继续用原控件滚动。"""
+        out: list[SubtitleRow] = []
+        for row in rows:
+            geo = row.geometry()
+            if geo.width() <= 0 or geo.height() <= 0:
                 continue
-            total += self._row_height(row) + self.box.spacing()
-        return total
+            c = SubtitleRow(geo.width(), self.font_px, row.seg_id)
+            c.setParent(self.view)
+            c.caption = row.caption
+            # 副本沿用旧句离场前的排版。
+            c.src.setFont(row.src.font())
+            c.dst.setFont(row.dst.font())
+            c.layout().setSpacing(row.layout().spacing())
+            c.src.setFixedWidth(row.src.width())
+            c.dst.setFixedWidth(row.dst.width())
+            c.src.setFixedHeight(row.src.height())
+            c.dst.setFixedHeight(row.dst.height())
+            c.set_source(
+                row.src.text(),
+                draft=row.src.objectName() == "srcDraft",
+                visible=not row.src.isHidden(),
+            )
+            c.set_target(row.dst.text(), draft=row.dst.objectName() == "dstDraft")
+            c.dst.setVisible(not row.dst.isHidden())
+            c.set_divider(row.line.isVisible())
+            c.setGeometry(geo)
+            out.append(c)
+        return out
 
-    def _fit_height(self) -> None:
-        # 只剩一句时放宽上限：这时没有"更旧的行"可淘汰，硬压下去
-        # 就等于把当前正在说的这句从中间截断——正是要避免的事。
-        limit = self.max_h if len(self._visible_ids) > 1 else int(self.max_h * 1.4)
-        if self._manual_h and not FIT_CLIP_FIX:
-            # 旧行为：用户设过高度就硬钉住，多出来的行直接裁掉。
+    def _start_wipe(self, clones: list[SubtitleRow], old_view: QRect,
+                    old_positions: dict[SubtitleRow, int]) -> None:
+        """在同一个裁剪视口中，旧句退出，保留句上移，新句从下沿进入。"""
+        live = self._visible_rows()
+        if not live:
+            self._drop_clones(clones)
             return
-        # **必须先算 need**：`_content_height()` 顺带把每行标签钉到当前文本的高度。
-        # 手动模式 + 只剩一行时，`_trim_rows()` 的 while 条件短路，别处不会调它，
-        # 标签就停在上一版的矮高度（实测 152px，实际要 312px），末行直接没了。
-        need = self._content_height()
-        if self._manual_h:
-            # 用户高度当**下限**：内容变长时窗口跟着长高，让这一块的末行显示完整；
-            # 内容变短（迟到译文被替换）再回到用户定的高度。
-            #
-            # **仍受高度预算 `limit` 约束**：窄窗 + 超长译文时 `need > limit`，
-            # 窗口停在 limit，末行依旧会被裁——这一层不承诺"内容永远完整可见"，
-            # 只保证"标签内部不切半行"。要彻底解决得动展示策略（见 w720 延期项）。
-            target = max(self.overlay_h, min(need, limit))
-            if self.height() != target:
-                self.resize(self.width(), target)
-            return
-        h = max(64, min(need, limit))
-        if self.height() != h:
-            self.resize(self.width(), h)
+        settled = self.view.geometry()
+        clip = old_view.united(settled)
+        top = clip.top()
+        self._wipe_rows = []
+        next_start = clip.bottom() + 1
+        for row in live:
+            start = old_positions.get(row, next_start)
+            self._wipe_rows.append((row, start - top, settled.y() + row.y() - top))
+            next_start = max(next_start, start + row.height() + self._sentence_gap())
+        if clones:
+            distance = old_view.y() + clones[-1].geometry().bottom() + 1 - top
+            for clone in clones:
+                start = old_view.y() + clone.y() - top
+                self._wipe_rows.append((clone, start, start - distance))
+                clone.show()
+        self._wipe_clones = clones
+        self._wipe_busy = True
+        self.view.setGeometry(clip)
+        anim = QVariantAnimation(self)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setDuration(self._motion_ms())
+        anim.setEasingCurve(QEasingCurve.Type.InOutSine)
+        anim.valueChanged.connect(self._apply_wipe_frame)
+        anim.finished.connect(self._complete_wipe)
+        self._wipe_anim = anim
+        self._apply_wipe_frame(0.0)
+        anim.start()
 
-    def _trim_rows(self) -> None:
-        """高度超预算就少显示一块：宁可少一块历史，也不切半块。"""
-        budget = self.height() if self._manual_h else self.max_h
-        while self._shown > 1 and self._content_height() > budget:
-            self._shown -= 1
-            self._apply_visible()
+    def _apply_wipe_frame(self, value) -> None:
+        t = float(value)
+        for row, start, end in self._wipe_rows:
+            row.move(0, round(start + (end - start) * t))
+
+    def _drop_clones(self, clones: list[SubtitleRow]) -> None:
+        for c in clones:
+            c.hide()
+            c.setParent(None)
+            c.deleteLater()
+
+    def _complete_wipe(self) -> None:
+        self._finish_wipe()
+        self._flush_dirty()
+        self._flush_layout()
+
+    def _finish_wipe(self) -> None:
+        if not self._wipe_busy:
+            return
+        anim, self._wipe_anim = self._wipe_anim, None
+        if anim is not None:
+            anim.stop()
+            anim.deleteLater()
+        clones, self._wipe_clones = self._wipe_clones, []
+        self._wipe_rows = []
+        self._wipe_busy = False
+        self._drop_clones(clones)
+        self._place_rows()
+        self._note_displayed_translations(self._visible_rows())
+        if self._dirty and not self._dirty_timer.isActive():
+            self._dirty_timer.start()
 
     # ------------------------------------------------------------------ 交互
     EDGE = 10  # 边缘抓取范围（像素）
@@ -700,12 +1639,16 @@ class Overlay(QWidget):
                 y += dy
                 h -= dy
             w = max(320, w)
-            h = max(56, h)
+            h = max(MIN_HEIGHT, h)
+            if "l" in self._resize_edge:
+                x = geo.x() + geo.width() - w
+            if "t" in self._resize_edge:
+                y = geo.y() + geo.height() - h
+            if not self._manual_h and self._resize_edge in ("l", "r"):
+                h = self._preferred_height(w)
             self.setGeometry(x, y, w, h)
-            self._content_width = w - 46
-            for row in self._flat:
-                row.src.setFixedWidth(self._content_width)
-                row.dst.setFixedWidth(self._content_width)
+            # 尺寸/字号/折行都由 resizeEvent → `_sync_metrics()` 统一重算，
+            # 这里只标一次重排（16ms 攒批，拖动时不会每像素都重排）
             self._relayout()
             e.accept()
             return
@@ -717,9 +1660,15 @@ class Overlay(QWidget):
 
     def mouseReleaseEvent(self, e) -> None:
         if self._resize_edge:
+            origin = self._resize_origin
+            height_changed = (
+                self._resize_edge not in ("l", "r")
+                and origin is not None
+                and self.height() != origin[1].height()
+            )
             self._resize_edge = None
             self._resize_origin = None
-            self._save_geometry()
+            self._save_geometry(height_changed=height_changed)
             e.accept()
             return
         if self._drag is not None:
@@ -730,22 +1679,26 @@ class Overlay(QWidget):
             )
             e.accept()
 
-    def _save_geometry(self) -> None:
+    def _save_geometry(self, *, height_changed: bool) -> None:
         """把用户拖出来的尺寸记进配置，下次启动还是这个大小。"""
         self.cfg.ui.overlay_width = max(320, int(self.width()))
-        self.cfg.ui.overlay_height = max(56, int(self.height()))
+        if height_changed:
+            self.cfg.ui.overlay_height = self.height()
+        elif not self._manual_h:
+            self.resize(self.width(), self._preferred_height(self.width()))
         self.overlay_w = self.cfg.ui.overlay_width
         self.overlay_h = self.cfg.ui.overlay_height
-        self._manual_h = True
-        self._content_width = self.overlay_w - 46  # 22 内边距 ×2 + 1px 边框 ×2
-        self._apply_style()
+        self._manual_h = self.overlay_h > 0
+        self._sync_metrics()
+        self._place_rows()
 
     def set_auto_height(self) -> None:
-        """恢复「高度跟着内容走」。"""
+        """恢复高度随宽度等比调整。"""
         self.cfg.ui.overlay_height = 0
         self.overlay_h = 0
         self._manual_h = False
-        self._fit_height()
+        self.resize(self.width(), self._preferred_height(self.width()))
+        self._flush_layout()
 
     def contextMenuEvent(self, e) -> None:
         m = QMenu(self)
@@ -754,38 +1707,69 @@ class Overlay(QWidget):
             "QMenu::item{padding:6px 22px;border-radius:6px;}"
             "QMenu::item:selected{background:#2b3546;}"
         )
-        act_big = QAction("译文字号 +", self)
-        act_small = QAction("译文字号 −", self)
-        act_src_big = QAction("原文字号 +", self)
-        act_src_small = QAction("原文字号 −", self)
         act_op_up = QAction("更不透明", self)
         act_op_dn = QAction("更透明", self)
-        act_auto_h = QAction("高度自动（跟着内容）", self)
+        act_auto_h = QAction("高度随宽度调整", self)
         act_click = QAction(("取消点击穿透" if self._click_through else "点击穿透"), self)
-        act_run = QAction("暂停同传" if self._running else "开始同传", self)
-        act_clear = QAction("清空", self)
+        act_run = QAction(self.btn_run.icon(), "暂停同传" if self._running else "开始同传", m)
+        act_run.setEnabled(self.btn_run.isEnabled())
+        act_mode = QAction(
+            "切到语音识别（只出原文）" if self.cfg.mode != "asr" else "切到同声传译（原文 + 译文）", m)
+        act_mode.setEnabled(self.btn_mode.isEnabled())
+        lang_action = "切换识别语言" if self.cfg.mode == "asr" else "互换语向"
+        act_lang = QAction(f"{lang_action}（{self._lang_caption()}）", m)
+        act_lang.setEnabled(self.btn_lang.isEnabled())
+        act_lang.setToolTip(self.btn_lang.toolTip())
+        act_settings = QAction(ui_icon("app-settings", "#ffffff"), "字幕条设置…", m)
+        act_clear = QAction(ui_icon("captions-clear", "#ffffff"), "清空", m)
         act_hide = QAction("隐藏字幕", self)
         act_run.triggered.connect(self.runToggled.emit)
-        act_big.triggered.connect(lambda: self.set_font_delta(2))
-        act_small.triggered.connect(lambda: self.set_font_delta(-2))
-        act_src_big.triggered.connect(lambda: self.set_src_font_delta(2))
-        act_src_small.triggered.connect(lambda: self.set_src_font_delta(-2))
+        act_mode.triggered.connect(lambda: self.modeToggled.emit())
+        act_lang.triggered.connect(lambda: self.langSwapRequested.emit())
+        act_settings.triggered.connect(self.settingsRequested.emit)
         act_op_up.triggered.connect(lambda: self.set_opacity_delta(0.06))
         act_op_dn.triggered.connect(lambda: self.set_opacity_delta(-0.06))
         act_click.triggered.connect(lambda: self.set_click_through(not self._click_through))
         act_auto_h.triggered.connect(self.set_auto_height)
         act_clear.triggered.connect(self.clear)
         act_hide.triggered.connect(self.hide)
-        for a in (act_big, act_small, act_src_big, act_src_small):
-            m.addAction(a)
-        m.addSeparator()
         m.addAction(act_run)
+        m.addAction(act_mode)
+        m.addAction(act_lang)
         m.addSeparator()
+        for title, scale, source in (
+            ("原文字号", self.cfg.ui.overlay_source_font_scale, True),
+            ("译文字号", self.cfg.ui.overlay_font_scale, False),
+        ):
+            fonts = QMenu(f"{title}（{scale}%）", m)
+            fonts.setIcon(ui_icon("captions-font", "#ffffff"))
+            m.addMenu(fonts)
+            for label, value in (("放大", scale + 10), ("缩小", scale - 10), ("恢复 100%", 100)):
+                action = fonts.addAction(label)
+                action.setEnabled(max(50, min(200, value)) != scale)
+                action.triggered.connect(lambda checked=False, v=value, src=source: self.set_font_scale(v, source=src))
+        # 段数与段距：用户要的是"拉高就多几段、段与段之间松一点"，
+        # 菜单里给快捷项，精确值在设置页。
+        rows_menu = QMenu(f"显示段数（{'随高度' if not self._rows_fixed else self._rows_fixed}）", m)
+        m.addMenu(rows_menu)
+        for label, value in (("随高度自动", 0), ("1 段", 1), ("2 段", 2), ("3 段", 3), ("4 段", 4)):
+            action = rows_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._rows_fixed == value)
+            action.triggered.connect(lambda checked=False, v=value: self.set_overlay_rows(v))
+        gap_menu = QMenu(f"段间距（{self._gap_setting() or '随字号'}）", m)
+        m.addMenu(gap_menu)
+        for label, value in (("随字号自动", 0), ("紧凑", 6), ("标准", 16), ("宽松", 28)):
+            action = gap_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._gap_setting() == value)
+            action.triggered.connect(lambda checked=False, v=value: self.set_row_gap(v))
         m.addAction(act_auto_h)
         m.addSeparator()
         for a in (act_op_up, act_op_dn, act_click):
             m.addAction(a)
         m.addSeparator()
+        m.addAction(act_settings)
         m.addAction(act_clear)
         m.addAction(act_hide)
         m.exec(e.globalPos())

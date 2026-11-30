@@ -39,7 +39,6 @@ DEFAULT_ENGINES = [
     "baidu",
     "azure_speech",
     "azure_translate",
-    "sherpa_online",
 ]
 
 

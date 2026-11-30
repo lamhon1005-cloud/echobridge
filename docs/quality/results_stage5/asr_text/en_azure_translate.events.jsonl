@@ -1,0 +1,262 @@
+{"t": 1.47, "kind": "partial", "seg_id": 1, "text": "North", "meta": {"seg": 1}}
+{"t": 1.47, "kind": "draft_translation", "seg_id": 1, "text": "北", "meta": {}}
+{"t": 1.891, "kind": "partial", "seg_id": 1, "text": "Northwind capital", "meta": {"seg": 1}}
+{"t": 1.891, "kind": "draft_translation", "seg_id": 1, "text": "北风首都", "meta": {}}
+{"t": 2.37, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised", "meta": {"seg": 1}}
+{"t": 2.37, "kind": "draft_translation", "seg_id": 1, "text": "北风公司筹集资金", "meta": {}}
+{"t": 2.89, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series", "meta": {"seg": 1}}
+{"t": 2.89, "kind": "draft_translation", "seg_id": 1, "text": "Northwind Capital 提升了其系列赛", "meta": {}}
+{"t": 3.39, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a", "meta": {"seg": 1}}
+{"t": 3.39, "kind": "draft_translation", "seg_id": 1, "text": "北风资本提升了其系列赛，无论如何", "meta": {}}
+{"t": 4.25, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it A1", "meta": {"seg": 1}}
+{"t": 4.25, "kind": "draft_translation", "seg_id": 1, "text": "北风资本提升了其系列赛，无论是A1", "meta": {}}
+{"t": 4.39, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a 1.2 billion", "meta": {"seg": 1}}
+{"t": 4.39, "kind": "draft_translation", "seg_id": 1, "text": "北风资本将系列融资提升至12亿美元", "meta": {}}
+{"t": 4.89, "kind": "partial", "seg_id": 1, "text": "Northwind capital raised its series be it a $1.2 billion", "meta": {"seg": 1}}
+{"t": 4.89, "kind": "draft_translation", "seg_id": 1, "text": "Northwind Capital 的系列融资达到了12亿美元", "meta": {}}
+{"t": 4.89, "kind": "final", "seg_id": 1, "text": "Northwind capital raised its series be it a $1.2 billion.", "meta": {"rev": 1, "closed": true, "dur_s": 4.68, "finalize_ms": 0.0, "seg": 1}}
+{"t": 5.75, "kind": "partial", "seg_id": 2, "text": "valuation", "meta": {"seg": 2}}
+{"t": 5.75, "kind": "draft_translation", "seg_id": 2, "text": "Northwind Capital 提升了其系列估值，达到12亿美元", "meta": {}}
+{"t": 6.89, "kind": "partial", "seg_id": 2, "text": "valuation a 18", "meta": {"seg": 2}}
+{"t": 6.89, "kind": "draft_translation", "seg_id": 2, "text": "北风资本提升了其系列，估值达到12亿美元，18", "meta": {}}
+{"t": 7.25, "kind": "final", "seg_id": 2, "text": "valuation a 18.", "meta": {"rev": 1, "closed": false, "dur_s": 2.06, "finalize_ms": 280.5, "seg": 2}}
+{"t": 8.21, "kind": "sealed", "seg_id": 1, "text": "Northwind capital raised its series be it a $1.2 billion.", "meta": {"rev": 1}}
+{"t": 10.503, "kind": "partial", "seg_id": 2, "text": "valuation a 18. If the gross margin.", "meta": {"seg": 3}}
+{"t": 10.503, "kind": "draft_translation", "seg_id": 3, "text": "如果", "meta": {}}
+{"t": 10.503, "kind": "final", "seg_id": 2, "text": "valuation a 18 If the gross margin.", "meta": {"rev": 2, "closed": true, "dur_s": 1.04, "finalize_ms": 273.8, "seg": 3}}
+{"t": 10.503, "kind": "sealed", "seg_id": 2, "text": "valuation a 18 If the gross margin.", "meta": {"rev": 2}}
+{"t": 11.551, "kind": "partial", "seg_id": 4, "text": "Falls below.", "meta": {"seg": 4}}
+{"t": 11.552, "kind": "final", "seg_id": 4, "text": "Falls below.", "meta": {"rev": 1, "closed": true, "dur_s": 0.58, "finalize_ms": 742.0, "seg": 4}}
+{"t": 12.142, "kind": "partial", "seg_id": 5, "text": "Low 30.", "meta": {"seg": 5}}
+{"t": 12.769, "kind": "partial", "seg_id": 5, "text": "Low 30. Percent.", "meta": {"seg": 5}}
+{"t": 12.769, "kind": "final", "seg_id": 5, "text": "Low 30. Percent.", "meta": {"rev": 1, "closed": true, "dur_s": 1.66, "finalize_ms": 299.7, "seg": 5}}
+{"t": 13.524, "kind": "final", "seg_id": 5, "text": "Low 30. Percent. The company will deliver.", "meta": {"rev": 2, "closed": true, "dur_s": 1.66, "finalize_ms": 1054.4, "seg": 5}}
+{"t": 14.157, "kind": "partial", "seg_id": 6, "text": "Blades, Frankfurt.", "meta": {"seg": 6}}
+{"t": 14.157, "kind": "final", "seg_id": 6, "text": "Blades, Frankfurt.", "meta": {"rev": 1, "closed": true, "dur_s": 1.38, "finalize_ms": 307.8, "seg": 6}}
+{"t": 14.771, "kind": "final", "seg_id": 6, "text": "Blades, Frankfurt. Listing.", "meta": {"rev": 2, "closed": true, "dur_s": 1.38, "finalize_ms": 921.6, "seg": 6}}
+{"t": 14.832, "kind": "sealed", "seg_id": 4, "text": "Falls below.", "meta": {"rev": 1}}
+{"t": 16.85, "kind": "sealed", "seg_id": 5, "text": "Low 30. Percent. The company will deliver.", "meta": {"rev": 2}}
+{"t": 16.851, "kind": "sealed", "seg_id": 6, "text": "Blades, Frankfurt. Listing.", "meta": {"rev": 2}}
+{"t": 16.852, "kind": "sealed", "seg_id": 7, "text": "", "meta": {"rev": 0}}
+{"t": 17.59, "kind": "partial", "seg_id": 8, "text": "The", "meta": {"seg": 8}}
+{"t": 17.59, "kind": "draft_translation", "seg_id": 8, "text": "该", "meta": {}}
+{"t": 17.97, "kind": "partial", "seg_id": 8, "text": "The fund did not", "meta": {"seg": 8}}
+{"t": 17.97, "kind": "draft_translation", "seg_id": 8, "text": "基金没有", "meta": {}}
+{"t": 18.49, "kind": "partial", "seg_id": 8, "text": "The fund did not increase its", "meta": {"seg": 8}}
+{"t": 18.49, "kind": "draft_translation", "seg_id": 8, "text": "该基金未增加其", "meta": {}}
+{"t": 19.47, "kind": "partial", "seg_id": 8, "text": "The fund did not increase its real estate expos", "meta": {"seg": 8}}
+{"t": 19.47, "kind": "draft_translation", "seg_id": 8, "text": "基金未增加房地产博览会", "meta": {}}
+{"t": 19.99, "kind": "partial", "seg_id": 8, "text": "The fund did not increase its real estate exposure", "meta": {"seg": 8}}
+{"t": 19.99, "kind": "draft_translation", "seg_id": 8, "text": "该基金并未增加其房地产敞口", "meta": {}}
+{"t": 21.15, "kind": "partial", "seg_id": 8, "text": "The fund did not increase its real estate exposure it moved", "meta": {"seg": 8}}
+{"t": 21.15, "kind": "draft_translation", "seg_id": 8, "text": "基金并未增加其房地产敞口", "meta": {}}
+{"t": 21.15, "kind": "final", "seg_id": 8, "text": "The fund did not increase its real estate exposure it moved.", "meta": {"rev": 1, "closed": true, "dur_s": 4.78, "finalize_ms": 0.0, "seg": 8}}
+{"t": 21.49, "kind": "partial", "seg_id": 9, "text": "240", "meta": {"seg": 9}}
+{"t": 21.49, "kind": "draft_translation", "seg_id": 9, "text": "基金并未增加房地产敞口，仅移动了240", "meta": {}}
+{"t": 22.331, "kind": "partial", "seg_id": 9, "text": "240 million", "meta": {"seg": 9}}
+{"t": 22.331, "kind": "draft_translation", "seg_id": 9, "text": "该基金并未增加房地产敞口，而是转移了2.4亿美元", "meta": {}}
+{"t": 22.51, "kind": "partial", "seg_id": 9, "text": "CN¥240 million into", "meta": {"seg": 9}}
+{"t": 22.51, "kind": "draft_translation", "seg_id": 9, "text": "基金未增加房地产曝险，投入2.4亿元人民币", "meta": {}}
+{"t": 22.53, "kind": "final", "seg_id": 9, "text": "CN¥240 million into.", "meta": {"rev": 1, "closed": false, "dur_s": 1.08, "finalize_ms": 280.8, "seg": 9}}
+{"t": 22.91, "kind": "sealed", "seg_id": 8, "text": "The fund did not increase its real estate exposure it moved.", "meta": {"rev": 1}}
+{"t": 24.95, "kind": "sealed", "seg_id": 9, "text": "CN¥240 million into.", "meta": {"rev": 1}}
+{"t": 25.754, "kind": "partial", "seg_id": 9, "text": "CN¥240 million into. Third-carter revenue.", "meta": {"seg": 10}}
+{"t": 25.754, "kind": "final", "seg_id": 9, "text": "CN¥240 million into Third-carter revenue.", "meta": {"rev": 2, "closed": true, "dur_s": 0.88, "finalize_ms": 364.3, "seg": 10}}
+{"t": 26.417, "kind": "partial", "seg_id": 11, "text": "They reach.", "meta": {"seg": 11}}
+{"t": 26.417, "kind": "draft_translation", "seg_id": 11, "text": "他们伸出", "meta": {}}
+{"t": 26.417, "kind": "final", "seg_id": 11, "text": "They reach.", "meta": {"rev": 1, "closed": true, "dur_s": 0.62, "finalize_ms": 407.2, "seg": 11}}
+{"t": 27.077, "kind": "final", "seg_id": 11, "text": "They reach. 860.", "meta": {"rev": 2, "closed": false, "dur_s": 0.62, "finalize_ms": 1067.2, "seg": 11}}
+{"t": 27.707, "kind": "partial", "seg_id": 11, "text": "They reach. 860. 60 Million U.", "meta": {"seg": 12}}
+{"t": 27.707, "kind": "draft_translation", "seg_id": 12, "text": "860", "meta": {}}
+{"t": 27.707, "kind": "final", "seg_id": 11, "text": "They reach. 860 60 Million U.", "meta": {"rev": 3, "closed": true, "dur_s": 1.4, "finalize_ms": 297.5, "seg": 12}}
+{"t": 28.306, "kind": "partial", "seg_id": 13, "text": "1.", "meta": {"seg": 13}}
+{"t": 28.924, "kind": "partial", "seg_id": 13, "text": "1. Down 4.", "meta": {"seg": 13}}
+{"t": 28.924, "kind": "draft_translation", "seg_id": 13, "text": "下降4", "meta": {}}
+{"t": 29.448, "kind": "partial", "seg_id": 13, "text": "1. Down 4. 32.", "meta": {"seg": 13}}
+{"t": 29.448, "kind": "sealed", "seg_id": 9, "text": "CN¥240 million into Third-carter revenue.", "meta": {"rev": 2}}
+{"t": 29.449, "kind": "sealed", "seg_id": 11, "text": "They reach. 860 60 Million U.", "meta": {"rev": 3}}
+{"t": 30.797, "kind": "partial", "seg_id": 13, "text": "1. Down 4. 32. Over quarter.", "meta": {"seg": 13}}
+{"t": 30.797, "kind": "draft_translation", "seg_id": 13, "text": "超过四分之一", "meta": {}}
+{"t": 30.797, "kind": "final", "seg_id": 13, "text": "1. Down 4. 32. Over quarter.", "meta": {"rev": 1, "closed": true, "dur_s": 3.02, "finalize_ms": 368.0, "seg": 13}}
+{"t": 32.45, "kind": "partial", "seg_id": 14, "text": "Net income was", "meta": {"seg": 14}}
+{"t": 32.45, "kind": "draft_translation", "seg_id": 14, "text": "净收入为", "meta": {}}
+{"t": 32.45, "kind": "final", "seg_id": 14, "text": "Net income was.", "meta": {"rev": 1, "closed": false, "dur_s": 1.74, "finalize_ms": 280.4, "seg": 14}}
+{"t": 32.948, "kind": "final", "seg_id": 14, "text": "Net income was flat.", "meta": {"rev": 2, "closed": true, "dur_s": 1.74, "finalize_ms": 778.7, "seg": 14}}
+{"t": 33.83, "kind": "sealed", "seg_id": 13, "text": "1. Down 4. 32. Over quarter.", "meta": {"rev": 1}}
+{"t": 35.89, "kind": "partial", "seg_id": 15, "text": "Management", "meta": {"seg": 15}}
+{"t": 35.89, "kind": "draft_translation", "seg_id": 15, "text": "管理", "meta": {}}
+{"t": 36.13, "kind": "sealed", "seg_id": 14, "text": "Net income was flat.", "meta": {"rev": 2}}
+{"t": 36.31, "kind": "partial", "seg_id": 15, "text": "Management expects", "meta": {"seg": 15}}
+{"t": 36.31, "kind": "draft_translation", "seg_id": 15, "text": "管理层期望", "meta": {}}
+{"t": 36.81, "kind": "partial", "seg_id": 15, "text": "Management expects capital", "meta": {"seg": 15}}
+{"t": 36.81, "kind": "draft_translation", "seg_id": 15, "text": "管理层期望资本", "meta": {}}
+{"t": 37.31, "kind": "partial", "seg_id": 15, "text": "Management expects capital expenditure", "meta": {"seg": 15}}
+{"t": 37.31, "kind": "draft_translation", "seg_id": 15, "text": "管理层预期资本支出", "meta": {}}
+{"t": 37.79, "kind": "partial", "seg_id": 15, "text": "Management expects capital expenditure of", "meta": {"seg": 15}}
+{"t": 37.79, "kind": "draft_translation", "seg_id": 15, "text": "管理层预期资本支出为", "meta": {}}
+{"t": 38.63, "kind": "partial", "seg_id": 15, "text": "Management expects capital expenditure of about 1", "meta": {"seg": 15}}
+{"t": 38.63, "kind": "draft_translation", "seg_id": 15, "text": "管理层预计资本支出约为1", "meta": {}}
+{"t": 38.81, "kind": "partial", "seg_id": 15, "text": "Management expects capital expenditure of about one point", "meta": {"seg": 15}}
+{"t": 38.81, "kind": "draft_translation", "seg_id": 15, "text": "管理层预计资本支出约为1个百分点", "meta": {}}
+{"t": 39.21, "kind": "final", "seg_id": 15, "text": "Management expects capital expenditure of about one point.", "meta": {"rev": 1, "closed": true, "dur_s": 4.8, "finalize_ms": 0.0, "seg": 15}}
+{"t": 39.311, "kind": "partial", "seg_id": 16, "text": "Management expects capital expenditure of about 1.5 billion", "meta": {"seg": 16}}
+{"t": 39.311, "kind": "draft_translation", "seg_id": 16, "text": "管理层预计资本支出约为15亿美元", "meta": {}}
+{"t": 39.831, "kind": "partial", "seg_id": 16, "text": "Management expects capital expenditure of about CN¥1.5 billion", "meta": {"seg": 16}}
+{"t": 39.831, "kind": "draft_translation", "seg_id": 16, "text": "管理层预计资本支出约为15亿元人民币", "meta": {}}
+{"t": 40.31, "kind": "partial", "seg_id": 16, "text": "Management expects capital expenditure of about CN¥1.5 billion next year", "meta": {"seg": 16}}
+{"t": 40.31, "kind": "draft_translation", "seg_id": 16, "text": "管理层预计明年资本支出约为15亿元人民币", "meta": {}}
+{"t": 41.37, "kind": "partial", "seg_id": 16, "text": "Management expects capital expenditure of about CN¥1.5 billion next year 1/3 of it", "meta": {"seg": 16}}
+{"t": 41.37, "kind": "draft_translation", "seg_id": 16, "text": "管理层预计明年资本支出约为15亿元人民元，占三分之一", "meta": {}}
+{"t": 41.89, "kind": "final", "seg_id": 16, "text": "Management expects capital expenditure of about CN¥1.5 billion next year 1/3 of it.", "meta": {"rev": 1, "closed": true, "dur_s": 2.38, "finalize_ms": 280.8, "seg": 16}}
+{"t": 42.19, "kind": "sealed", "seg_id": 15, "text": "Management expects capital expenditure of about one point.", "meta": {"rev": 1}}
+{"t": 44.211, "kind": "sealed", "seg_id": 16, "text": "Management expects capital expenditure of about CN¥1.5 billion next year 1/3 of it.", "meta": {"rev": 1}}
+{"t": 44.69, "kind": "partial", "seg_id": 17, "text": "The", "meta": {"seg": 17}}
+{"t": 44.69, "kind": "draft_translation", "seg_id": 17, "text": "该", "meta": {}}
+{"t": 45.118, "kind": "partial", "seg_id": 17, "text": "The deal still.", "meta": {"seg": 17}}
+{"t": 45.118, "kind": "draft_translation", "seg_id": 17, "text": "交易还在", "meta": {}}
+{"t": 45.118, "kind": "final", "seg_id": 17, "text": "The deal still.", "meta": {"rev": 1, "closed": true, "dur_s": 0.92, "finalize_ms": 368.8, "seg": 17}}
+{"t": 45.629, "kind": "partial", "seg_id": 18, "text": "Requires.", "meta": {"seg": 18}}
+{"t": 45.629, "kind": "final", "seg_id": 18, "text": "Requires.", "meta": {"rev": 1, "closed": true, "dur_s": 0.6, "finalize_ms": 279.3, "seg": 18}}
+{"t": 46.729, "kind": "sealed", "seg_id": 17, "text": "The deal still.", "meta": {"rev": 1}}
+{"t": 47.75, "kind": "partial", "seg_id": 19, "text": "View and must", "meta": {"seg": 19}}
+{"t": 47.75, "kind": "draft_translation", "seg_id": 19, "text": "查看并必须", "meta": {}}
+{"t": 48.13, "kind": "partial", "seg_id": 19, "text": "View and must close by", "meta": {"seg": 19}}
+{"t": 48.13, "kind": "draft_translation", "seg_id": 19, "text": "查看并必须关闭", "meta": {}}
+{"t": 48.63, "kind": "partial", "seg_id": 19, "text": "View and must close by march 20", "meta": {"seg": 19}}
+{"t": 48.63, "kind": "draft_translation", "seg_id": 19, "text": "查看并必须于3月20日前关闭", "meta": {}}
+{"t": 48.73, "kind": "sealed", "seg_id": 18, "text": "Requires.", "meta": {"rev": 1}}
+{"t": 49.15, "kind": "partial", "seg_id": 19, "text": "View and must close by march 2020", "meta": {"seg": 19}}
+{"t": 49.15, "kind": "draft_translation", "seg_id": 19, "text": "查看并必须于2020年3月前关闭", "meta": {}}
+{"t": 49.65, "kind": "final", "seg_id": 19, "text": "View and must close by march 2020.", "meta": {"rev": 1, "closed": false, "dur_s": 4.02, "finalize_ms": 280.6, "seg": 19}}
+{"t": 50.153, "kind": "final", "seg_id": 19, "text": "Review and must close by March 2027 at the latest.", "meta": {"rev": 2, "closed": true, "dur_s": 4.02, "finalize_ms": 783.2, "seg": 19}}
+{"t": 52.79, "kind": "sealed", "seg_id": 19, "text": "Review and must close by March 2027 at the latest.", "meta": {"rev": 2}}
+{"t": 53.051, "kind": "partial", "seg_id": 20, "text": "Patients", "meta": {"seg": 20}}
+{"t": 53.051, "kind": "draft_translation", "seg_id": 20, "text": "患者", "meta": {}}
+{"t": 54.05, "kind": "partial", "seg_id": 20, "text": "Patients took 20 milligrams", "meta": {"seg": 20}}
+{"t": 54.05, "kind": "draft_translation", "seg_id": 20, "text": "患者服用20毫克", "meta": {}}
+{"t": 54.45, "kind": "partial", "seg_id": 20, "text": "Patients took 20 milligrams daily", "meta": {"seg": 20}}
+{"t": 54.45, "kind": "draft_translation", "seg_id": 20, "text": "患者每天服用20毫克", "meta": {}}
+{"t": 54.95, "kind": "partial", "seg_id": 20, "text": "Patients took 20 milligrams daily and", "meta": {"seg": 20}}
+{"t": 55.49, "kind": "partial", "seg_id": 20, "text": "Patients took 20 milligrams daily and LD", "meta": {"seg": 20}}
+{"t": 55.49, "kind": "draft_translation", "seg_id": 20, "text": "患者每天服用20毫克，且", "meta": {}}
+{"t": 55.99, "kind": "partial", "seg_id": 20, "text": "Patients took 20 milligrams daily and LDL was recheck", "meta": {"seg": 20}}
+{"t": 55.99, "kind": "draft_translation", "seg_id": 20, "text": "患者每天服用20毫克，并重新检测LDL", "meta": {}}
+{"t": 56.43, "kind": "final", "seg_id": 20, "text": "Patients took 20 milligrams daily and LDL was recheck.", "meta": {"rev": 1, "closed": true, "dur_s": 4.8, "finalize_ms": 0.0, "seg": 20}}
+{"t": 56.47, "kind": "partial", "seg_id": 21, "text": "ed after", "meta": {"seg": 21}}
+{"t": 56.47, "kind": "draft_translation", "seg_id": 21, "text": "患者每日服用20毫克，之后重新检测LDL", "meta": {}}
+{"t": 56.85, "kind": "final", "seg_id": 21, "text": "ed after.", "meta": {"rev": 1, "closed": false, "dur_s": 0.12, "finalize_ms": 280.6, "seg": 21}}
+{"t": 58.87, "kind": "sealed", "seg_id": 20, "text": "Patients took 20 milligrams daily and LDL was recheck.", "meta": {"rev": 1}}
+{"t": 58.871, "kind": "sealed", "seg_id": 21, "text": "ed after.", "meta": {"rev": 1}}
+{"t": 60.32, "kind": "partial", "seg_id": 21, "text": "ed after. The therapy did.", "meta": {"seg": 22}}
+{"t": 60.32, "kind": "draft_translation", "seg_id": 22, "text": "治疗确实有效", "meta": {}}
+{"t": 61.05, "kind": "partial", "seg_id": 21, "text": "ed after The therapy did. not", "meta": {"seg": 22}}
+{"t": 61.05, "kind": "draft_translation", "seg_id": 22, "text": "不是", "meta": {}}
+{"t": 61.45, "kind": "partial", "seg_id": 21, "text": "ed after The therapy did. not significantly", "meta": {"seg": 22}}
+{"t": 61.45, "kind": "draft_translation", "seg_id": 22, "text": "不显著", "meta": {}}
+{"t": 61.95, "kind": "partial", "seg_id": 21, "text": "ed after The therapy did. not significantly reduce mort", "meta": {"seg": 22}}
+{"t": 61.95, "kind": "draft_translation", "seg_id": 22, "text": "死亡时间不会显著降低", "meta": {}}
+{"t": 62.45, "kind": "partial", "seg_id": 21, "text": "ed after The therapy did. not significantly reduce mortality", "meta": {"seg": 22}}
+{"t": 62.45, "kind": "draft_translation", "seg_id": 22, "text": "并未显著降低死亡率", "meta": {}}
+{"t": 62.99, "kind": "partial", "seg_id": 21, "text": "ed after The therapy did. not significantly reduce mortality but", "meta": {"seg": 22}}
+{"t": 62.99, "kind": "draft_translation", "seg_id": 22, "text": "虽然不能显著降低死亡率，但", "meta": {}}
+{"t": 63.55, "kind": "final", "seg_id": 21, "text": "ed after The therapy did.", "meta": {"rev": 2, "closed": true, "dur_s": 4.8, "finalize_ms": 0.0, "seg": 22}}
+{"t": 63.79, "kind": "partial", "seg_id": 23, "text": "Not significantly reduce mortality but it shortened", "meta": {"seg": 23}}
+{"t": 63.79, "kind": "draft_translation", "seg_id": 23, "text": "虽然没有显著降低死亡率，但确实缩短了", "meta": {}}
+{"t": 63.97, "kind": "partial", "seg_id": 23, "text": "Not significantly reduce mortality but it shortened hospital stays", "meta": {"seg": 23}}
+{"t": 63.97, "kind": "draft_translation", "seg_id": 23, "text": "虽然没有显著降低死亡率，但缩短了住院时间", "meta": {}}
+{"t": 64.47, "kind": "partial", "seg_id": 23, "text": "Not significantly reduce mortality but it shortened hospital stays by", "meta": {"seg": 23}}
+{"t": 64.97, "kind": "partial", "seg_id": 23, "text": "Not significantly reduce mortality but it shortened hospital stays by one point", "meta": {"seg": 23}}
+{"t": 64.97, "kind": "draft_translation", "seg_id": 23, "text": "虽然没有显著降低死亡率，但能缩短住院时间一分", "meta": {}}
+{"t": 65.21, "kind": "final", "seg_id": 23, "text": "Not significantly reduce mortality but it shortened hospital stays by one point.", "meta": {"rev": 1, "closed": true, "dur_s": 1.36, "finalize_ms": 280.3, "seg": 23}}
+{"t": 65.39, "kind": "sealed", "seg_id": 21, "text": "ed after The therapy did.", "meta": {"rev": 2}}
+{"t": 67.56, "kind": "sealed", "seg_id": 23, "text": "Not significantly reduce mortality but it shortened hospital stays by one point.", "meta": {"rev": 1}}
+{"t": 68.35, "kind": "partial", "seg_id": 24, "text": "The", "meta": {"seg": 24}}
+{"t": 68.35, "kind": "draft_translation", "seg_id": 24, "text": "该", "meta": {}}
+{"t": 69.25, "kind": "partial", "seg_id": 24, "text": "The dose is recommended", "meta": {"seg": 24}}
+{"t": 69.25, "kind": "draft_translation", "seg_id": 24, "text": "推荐剂量", "meta": {}}
+{"t": 69.77, "kind": "partial", "seg_id": 24, "text": "The dose is recommended only for", "meta": {"seg": 24}}
+{"t": 69.77, "kind": "draft_translation", "seg_id": 24, "text": "该剂量仅推荐用于", "meta": {}}
+{"t": 70.59, "kind": "partial", "seg_id": 24, "text": "The dose is recommended only for patients", "meta": {"seg": 24}}
+{"t": 70.59, "kind": "draft_translation", "seg_id": 24, "text": "该剂量仅建议患者服用", "meta": {}}
+{"t": 71.09, "kind": "partial", "seg_id": 24, "text": "The dose is recommended only for patients with normal", "meta": {"seg": 24}}
+{"t": 71.09, "kind": "draft_translation", "seg_id": 24, "text": "该剂量仅推荐给正常患者", "meta": {}}
+{"t": 71.27, "kind": "partial", "seg_id": 24, "text": "The dose is recommended only for patients with normal kidney", "meta": {"seg": 24}}
+{"t": 71.27, "kind": "draft_translation", "seg_id": 24, "text": "该剂量仅建议肾脏正常的患者使用", "meta": {}}
+{"t": 71.77, "kind": "partial", "seg_id": 24, "text": "The dose is recommended only for patients with normal kidney function who are", "meta": {"seg": 24}}
+{"t": 71.77, "kind": "draft_translation", "seg_id": 24, "text": "该剂量仅推荐给肾功能正常且", "meta": {}}
+{"t": 71.77, "kind": "final", "seg_id": 24, "text": "The dose is recommended only for patients with normal kidney function who are.", "meta": {"rev": 1, "closed": true, "dur_s": 4.62, "finalize_ms": 0.0, "seg": 24}}
+{"t": 73.63, "kind": "sealed", "seg_id": 24, "text": "The dose is recommended only for patients with normal kidney function who are.", "meta": {"rev": 1}}
+{"t": 75.65, "kind": "sealed", "seg_id": 25, "text": "", "meta": {"rev": 0}}
+{"t": 75.95, "kind": "partial", "seg_id": 26, "text": "Imaging", "meta": {"seg": 26}}
+{"t": 75.95, "kind": "draft_translation", "seg_id": 26, "text": "成像", "meta": {}}
+{"t": 76.652, "kind": "partial", "seg_id": 26, "text": "Imaging showed the lesion.", "meta": {"seg": 26}}
+{"t": 76.652, "kind": "draft_translation", "seg_id": 26, "text": "影像显示病灶", "meta": {}}
+{"t": 76.652, "kind": "final", "seg_id": 26, "text": "Imaging showed the lesion.", "meta": {"rev": 1, "closed": true, "dur_s": 1.62, "finalize_ms": 402.8, "seg": 26}}
+{"t": 77.189, "kind": "partial", "seg_id": 27, "text": "From three.", "meta": {"seg": 27}}
+{"t": 77.189, "kind": "draft_translation", "seg_id": 27, "text": "从三号开始", "meta": {}}
+{"t": 77.189, "kind": "final", "seg_id": 27, "text": "From three.", "meta": {"rev": 1, "closed": true, "dur_s": 0.64, "finalize_ms": 299.5, "seg": 27}}
+{"t": 77.756, "kind": "partial", "seg_id": 28, "text": "2 Cent.", "meta": {"seg": 28}}
+{"t": 79.19, "kind": "partial", "seg_id": 28, "text": "2 Cent. 1", "meta": {"seg": 28}}
+{"t": 79.19, "kind": "draft_translation", "seg_id": 28, "text": "1", "meta": {}}
+{"t": 79.57, "kind": "partial", "seg_id": 28, "text": "2 Cent. 1.9", "meta": {"seg": 28}}
+{"t": 79.57, "kind": "draft_translation", "seg_id": 28, "text": "1.9", "meta": {}}
+{"t": 79.79, "kind": "sealed", "seg_id": 26, "text": "Imaging showed the lesion.", "meta": {"rev": 1}}
+{"t": 79.791, "kind": "sealed", "seg_id": 27, "text": "From three.", "meta": {"rev": 1}}
+{"t": 80.131, "kind": "partial", "seg_id": 28, "text": "2 Cent. 1.9 centim", "meta": {"seg": 28}}
+{"t": 80.131, "kind": "draft_translation", "seg_id": 28, "text": "1.9厘米", "meta": {}}
+{"t": 80.61, "kind": "partial", "seg_id": 28, "text": "2 Cent. 1.9 centimeters", "meta": {"seg": 28}}
+{"t": 81.11, "kind": "partial", "seg_id": 28, "text": "2 Cent. 1.9 centimeters with no", "meta": {"seg": 28}}
+{"t": 81.11, "kind": "draft_translation", "seg_id": 28, "text": "1.9厘米，且", "meta": {}}
+{"t": 81.67, "kind": "final", "seg_id": 28, "text": "2 Cent.", "meta": {"rev": 1, "closed": true, "dur_s": 4.5, "finalize_ms": 280.8, "seg": 28}}
+{"t": 82.104, "kind": "final", "seg_id": 28, "text": "2 cent. 1.9 centimeters with no new metastases.", "meta": {"rev": 2, "closed": true, "dur_s": 4.5, "finalize_ms": 714.9, "seg": 28}}
+{"t": 84.989, "kind": "sealed", "seg_id": 28, "text": "2 cent. 1.9 centimeters with no new metastases.", "meta": {"rev": 2}}
+{"t": 85.77, "kind": "partial", "seg_id": 29, "text": "The new", "meta": {"seg": 29}}
+{"t": 85.77, "kind": "draft_translation", "seg_id": 29, "text": "新的", "meta": {}}
+{"t": 86.19, "kind": "partial", "seg_id": 29, "text": "The new inference chip", "meta": {"seg": 29}}
+{"t": 86.19, "kind": "draft_translation", "seg_id": 29, "text": "新的推理芯片", "meta": {}}
+{"t": 86.69, "kind": "partial", "seg_id": 29, "text": "The new inference chip cuts power by", "meta": {"seg": 29}}
+{"t": 86.69, "kind": "draft_translation", "seg_id": 29, "text": "新的推理芯片将功率降低", "meta": {}}
+{"t": 87.21, "kind": "partial", "seg_id": 29, "text": "The new inference chip cuts power by 35", "meta": {"seg": 29}}
+{"t": 87.21, "kind": "draft_translation", "seg_id": 29, "text": "新的推理芯片将功耗降低了35", "meta": {}}
+{"t": 88.05, "kind": "partial", "seg_id": 29, "text": "The new inference chip cuts power by 35% and", "meta": {"seg": 29}}
+{"t": 88.05, "kind": "draft_translation", "seg_id": 29, "text": "新的推理芯片将功耗降低35", "meta": {}}
+{"t": 88.23, "kind": "partial", "seg_id": 29, "text": "The new inference chip cuts power by 35% and raises through", "meta": {"seg": 29}}
+{"t": 88.23, "kind": "draft_translation", "seg_id": 29, "text": "新的推理芯片将功率削减35%，并通过", "meta": {}}
+{"t": 88.23, "kind": "final", "seg_id": 29, "text": "The new inference chip cuts power by 35% and raises through.", "meta": {"rev": 1, "closed": true, "dur_s": 4.64, "finalize_ms": 0.0, "seg": 29}}
+{"t": 88.69, "kind": "partial", "seg_id": 30, "text": "put", "meta": {"seg": 30}}
+{"t": 88.69, "kind": "draft_translation", "seg_id": 30, "text": "新的推理芯片将功耗降低35%，并提高了吞吐量", "meta": {}}
+{"t": 89.21, "kind": "partial", "seg_id": 30, "text": "put to 1", "meta": {"seg": 30}}
+{"t": 89.21, "kind": "draft_translation", "seg_id": 30, "text": "新的推理芯片将功耗降低35%，吞吐量提升至1", "meta": {}}
+{"t": 89.711, "kind": "partial", "seg_id": 30, "text": "put to 1002", "meta": {"seg": 30}}
+{"t": 89.711, "kind": "draft_translation", "seg_id": 30, "text": "新的推理芯片将功耗降低35%，吞吐量提升至1002", "meta": {}}
+{"t": 90.211, "kind": "partial", "seg_id": 30, "text": "put to 1200", "meta": {"seg": 30}}
+{"t": 90.211, "kind": "draft_translation", "seg_id": 30, "text": "新的推理芯片将功耗降低35%，吞吐量提升至1200", "meta": {}}
+{"t": 90.75, "kind": "partial", "seg_id": 30, "text": "put to 1200 tokens per second", "meta": {"seg": 30}}
+{"t": 90.75, "kind": "draft_translation", "seg_id": 30, "text": "新的推理芯片将功耗降低35%，并将吞吐量提升至每秒1200个令牌", "meta": {}}
+{"t": 90.91, "kind": "final", "seg_id": 30, "text": "put to 1200 tokens per second.", "meta": {"rev": 1, "closed": true, "dur_s": 2.38, "finalize_ms": 280.7, "seg": 30}}
+{"t": 91.07, "kind": "sealed", "seg_id": 29, "text": "The new inference chip cuts power by 35% and raises through.", "meta": {"rev": 1}}
+{"t": 93.11, "kind": "sealed", "seg_id": 30, "text": "put to 1200 tokens per second.", "meta": {"rev": 1}}
+{"t": 94.13, "kind": "partial", "seg_id": 31, "text": "If", "meta": {"seg": 31}}
+{"t": 94.13, "kind": "draft_translation", "seg_id": 31, "text": "如果", "meta": {}}
+{"t": 94.627, "kind": "partial", "seg_id": 31, "text": "If latency exceeds.", "meta": {"seg": 31}}
+{"t": 94.627, "kind": "draft_translation", "seg_id": 31, "text": "如果延迟超过了", "meta": {}}
+{"t": 94.627, "kind": "final", "seg_id": 31, "text": "If latency exceeds.", "meta": {"rev": 1, "closed": true, "dur_s": 1.32, "finalize_ms": 417.5, "seg": 31}}
+{"t": 95.303, "kind": "partial", "seg_id": 32, "text": "200 Mil.", "meta": {"seg": 32}}
+{"t": 95.303, "kind": "final", "seg_id": 32, "text": "200 Mil.", "meta": {"rev": 1, "closed": true, "dur_s": 0.66, "finalize_ms": 433.7, "seg": 32}}
+{"t": 95.921, "kind": "partial", "seg_id": 33, "text": "Seconds.", "meta": {"seg": 33}}
+{"t": 95.921, "kind": "draft_translation", "seg_id": 33, "text": "秒", "meta": {}}
+{"t": 95.921, "kind": "final", "seg_id": 33, "text": "Seconds.", "meta": {"rev": 1, "closed": true, "dur_s": 0.68, "finalize_ms": 371.5, "seg": 33}}
+{"t": 96.554, "kind": "partial", "seg_id": 34, "text": "The system.", "meta": {"seg": 34}}
+{"t": 96.554, "kind": "draft_translation", "seg_id": 34, "text": "系统介绍", "meta": {}}
+{"t": 96.554, "kind": "final", "seg_id": 34, "text": "The system.", "meta": {"rev": 1, "closed": true, "dur_s": 0.7, "finalize_ms": 304.6, "seg": 34}}
+{"t": 97.6, "kind": "final", "seg_id": 34, "text": "The system. Automatically.", "meta": {"rev": 2, "closed": true, "dur_s": 0.7, "finalize_ms": 1350.1, "seg": 34}}
+{"t": 97.6, "kind": "sealed", "seg_id": 31, "text": "If latency exceeds.", "meta": {"rev": 1}}
+{"t": 97.602, "kind": "sealed", "seg_id": 32, "text": "200 Mil.", "meta": {"rev": 1}}
+{"t": 97.602, "kind": "sealed", "seg_id": 33, "text": "Seconds.", "meta": {"rev": 1}}
+{"t": 98.297, "kind": "partial", "seg_id": 35, "text": "Falls back.", "meta": {"seg": 35}}
+{"t": 98.297, "kind": "draft_translation", "seg_id": 35, "text": "撤退", "meta": {}}
+{"t": 98.298, "kind": "final", "seg_id": 35, "text": "Falls back.", "meta": {"rev": 1, "closed": true, "dur_s": 1.68, "finalize_ms": 368.1, "seg": 35}}
+{"t": 98.97, "kind": "final", "seg_id": 35, "text": "Falls back. To the previous model.", "meta": {"rev": 2, "closed": true, "dur_s": 1.68, "finalize_ms": 1041.0, "seg": 35}}
+{"t": 99.61, "kind": "sealed", "seg_id": 34, "text": "The system. Automatically.", "meta": {"rev": 2}}
+{"t": 100.796, "kind": "sealed", "seg_id": 35, "text": "Falls back. To the previous model.", "meta": {"rev": 2}}
+{"t": 100.797, "kind": "sealed", "seg_id": 36, "text": "", "meta": {"rev": 0}}

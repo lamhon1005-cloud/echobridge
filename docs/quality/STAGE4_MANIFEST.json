@@ -1,0 +1,68 @@
+{
+  "eval_version": "p4-eval-v1.2",
+  "frozen_at": "2026-11-09T10:40:00+08:00",
+  "counts": {
+    "total": 120,
+    "ambiguous": 3,
+    "probes": 14,
+    "by_domain": {
+      "finance": 40,
+      "medicine": 40,
+      "technology": 40
+    },
+    "by_dir": {
+      "en>zh": 60,
+      "zh>en": 60
+    }
+  },
+  "gold": [
+    {
+      "path": "src/echobridge/eval/data/fin.jsonl",
+      "role": "gold_corpus",
+      "scored": true,
+      "sha256": "dc029b657b4373bc37dbdd410090762346393a4e3e6ac82b0d9a8af151eb0f62",
+      "bytes": 31264
+    },
+    {
+      "path": "src/echobridge/eval/data/med.jsonl",
+      "role": "gold_corpus",
+      "scored": true,
+      "sha256": "7f3e67c630bda87bd6be62907eb3bd0e4c1730cffd80f455faf73ab27aec6f60",
+      "bytes": 30648
+    },
+    {
+      "path": "src/echobridge/eval/data/tech.jsonl",
+      "role": "gold_corpus",
+      "scored": true,
+      "sha256": "d61e50a8f40e4f5da1f432fb460b52cd5d9ca1627fa0ff64561917a13e187cf8",
+      "bytes": 29929
+    },
+    {
+      "path": "src/echobridge/eval/data/probes.jsonl",
+      "role": "probe",
+      "scored": false,
+      "sha256": "c94b4321c85b8a58a7bd559d7c7d4917f28b9ff82f4c44bf64ee2fc203f32f0b",
+      "bytes": 6792
+    },
+    {
+      "path": "src/echobridge/eval/dataset.py",
+      "role": "validation_rules",
+      "scored": null,
+      "sha256": "6aaa571e8721dd02b1440ac8675fd5d934f5747ab98f0b1bf7e4f549e480f2ff",
+      "bytes": 13254
+    },
+    {
+      "path": "docs/quality/STAGE4_P4-02_SPEC.md",
+      "role": "scoring_spec",
+      "scored": null,
+      "sha256": "b661e207fda9097bc95536e3e0f2d009cbd6bd43c06eb7e48aaf271751264f30",
+      "bytes": 14886
+    }
+  ],
+  "runtime": {
+    "harness_version": "p4-harness-v1.2",
+    "note": "运行器版本不参与金标哈希；运行产物里另记，避免与语料版本混淆"
+  },
+  "errata": [],
+  "policy": "金标勘误必须升 eval_version 并写入 errata，不静默覆盖"
+}

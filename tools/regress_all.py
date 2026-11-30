@@ -107,18 +107,18 @@ def t_providers(_ctx):
     providers.discover()
     asr, mt = providers.list_asr(), providers.list_mt()
     truth(len(asr) >= 9, f"识别供应商只有 {len(asr)} 个")
-    eq(sorted(mt), ["baidu", "llm", "passthrough", "tencent_mt"], "翻译供应商")
+    eq(sorted(mt), ["baidu", "deepseek", "llamacpp", "llm", "passthrough", "tencent_mt"], "翻译供应商")
     truth(not hasattr(providers, "list_tts"), "list_tts 应已删除")
     return f"识别 {len(asr)} 个 / 翻译 {len(mt)} 个"
 
 
-@case("供应商", "8 个流式识别引擎：能建的建，缺凭证要报清楚")
+@case("供应商", "7 个流式识别引擎：能建的建，缺凭证要报清楚")
 def t_build_asr(_ctx):
     from echobridge.asr.factory import build_asr
     from echobridge.config import AppConfig
 
     # 全部为流式引擎（分段三条已从工程移除）
-    names = ["sherpa_online", "baidu", "aliyun", "volc",
+    names = ["baidu", "aliyun", "volc",
              "google", "azure_speech", "azure_mai", "azure_translate"]
     ok, need_cfg = [], []
     for n in names:
@@ -134,7 +134,7 @@ def t_build_asr(_ctx):
             # 缺凭证时"构造即失败 + 说明缺什么"是对的，只要不是莫名其妙的崩溃
             msg = str(e)
             truth(len(msg) > 8, f"{n} 抛了空异常")
-            truth(any(k in msg for k in ("凭证", "需要", "未配置", "请填", "缺少")),
+            truth(any(k in msg for k in ("凭证", "需要", "未配置", "请填", "缺少", "缺")),
                   f"{n} 的报错没说明缺什么：{msg[:70]}")
             need_cfg.append(n)
             continue
@@ -143,14 +143,14 @@ def t_build_asr(_ctx):
     return f"可构造 {len(ok)} 个；缺凭证但报错清晰 {len(need_cfg)} 个（{','.join(need_cfg)}）"
 
 
-@case("供应商", "4 个翻译引擎：能建的建，缺 key 要报清楚")
+@case("供应商", "翻译引擎：能建的建，缺 key 要报清楚")
 def t_build_mt(_ctx):
     from echobridge.config import AppConfig
     from echobridge.providers import get_mt
 
     cfg = AppConfig.load()
     state = []
-    for n in ("passthrough", "llm", "tencent_mt", "baidu"):
+    for n in ("passthrough", "llm", "tencent_mt", "baidu", "deepseek", "llamacpp"):
         try:
             obj = get_mt(n)(cfg, on_error=lambda m: None)
             truth(obj is not None, f"{n} 构造返回空")
@@ -170,7 +170,7 @@ def t_engine_lifecycle(_ctx):
     from echobridge.engine import Engine
 
     cfg = AppConfig.load()
-    cfg.asr.provider = "sherpa_online"       # 本机模型，不联网
+    cfg.asr.provider = "null"       # 本机模型，不联网
     e = Engine(cfg, lambda ev: None)
     truth(not hasattr(e, "_tts"), "Engine 不该再有 _tts")
     truth(not e.prepared, "初始应为未就绪")
@@ -191,11 +191,14 @@ def t_engine_switch_after_stop(_ctx):
     from echobridge.engine import Engine
 
     cfg = AppConfig.load()
-    cfg.asr.provider = "sherpa_online"
+    cfg.asr.provider = "null"
     e = Engine(cfg, lambda ev: None)
     e.prepare()
     e.start(capture=False)
     e.stop()
+    # 这条验的是「换引擎会不会重建」，不是「这台机器有没有百度账号」：
+    # 给一份假凭证，换台没填账号的机器也能跑（构造不建连）。
+    cfg.baidu.app_id, cfg.baidu.api_key = "1024", "test-key-for-regression"
     cfg.asr.provider = "baidu"               # 模拟主面板改引擎
     e.invalidate()
     e.prepare()
@@ -215,7 +218,7 @@ def t_engine_asr_mode(_ctx):
 
     cfg = AppConfig.load()
     cfg.mode = "asr"
-    cfg.asr.provider = "sherpa_online"
+    cfg.asr.provider = "null"
     e = Engine(cfg, lambda ev: None)
     e.prepare()
     eq(type(e._mt).__name__, "PassthroughTranslator", "识别模式应直通")
@@ -287,15 +290,72 @@ def t_ui_panel(ctx):
     a = ctx["app"]
     a.panel.show()
     a.app.processEvents()
-    eq((a.panel.width(), a.panel.height()), (1180, 780), "主窗口尺寸")
+    eq((a.panel.width(), a.panel.height()), (1060, 690), "主窗口尺寸")
     labels = {b.text() for b in a.panel.findChildren(type(a.panel.btn_start))}
     for need in ("开始", "日志", "设置", "字幕条", "额度"):
         truth(any(need in t for t in labels), f"缺少按钮「{need}」")
     truth(not hasattr(a.panel, "chk_tts"), "不该再有语音播报复选框")
+    try:
+        a.panel.resize(a.panel.minimumSize())
+        a.app.processEvents()
+        rail = a.panel.cmb_engine.parentWidget().parentWidget()
+        truth(rail.width() <= rail.parentWidget().width(), "紧凑窗口中设置栏不能横向裁切")
+        truth(a.panel.scroll.width() > rail.width(), "紧凑窗口中字幕区仍占主要宽度")
+    finally:
+        a.panel.resize(1060, 690)
     return f"{a.panel.width()}x{a.panel.height()}，按钮齐全"
 
 
-@case("界面", "字幕流每块一句（iTour 口径），字幕条能开始暂停")
+@case("界面", "设备检测和凭证验证不阻塞界面")
+def t_ui_async_checks(ctx):
+    from threading import Event as ThreadEvent
+    from unittest.mock import patch
+
+    from echobridge.audio.devices import DeviceInfo
+    from echobridge.config import AppConfig
+    from echobridge.ui.panel import ControlPanel
+    from echobridge.ui.settings import SettingsDialog
+
+    a = ctx["app"]
+    cfg = AppConfig()
+    cfg.audio.source = "mic"
+    cfg.audio.device = "mic-1"
+    panel = ControlPanel(cfg)
+    settings = SettingsDialog(cfg)
+    release = ThreadEvent()
+    try:
+        def slow_devices():
+            release.wait(2)
+            return [DeviceInfo("mic-1", "测试麦克风", "mic", 1)]
+
+        def slow_check():
+            release.wait(2)
+            return "凭证有效"
+
+        with patch("echobridge.audio.devices.list_devices_threaded", slow_devices):
+            panel.show()
+            panel.refresh_devices()
+            a.app.processEvents()
+            truth(panel.isVisible() and panel._enumerating, "设备探测时主界面已可见")
+            settings._run_service_check(settings.btn_baidu_test, settings.lab_baidu, slow_check)
+            truth("测试" in settings.lab_baidu.text(), "等待网络时显示进度")
+            release.set()
+            deadline = time.perf_counter() + 2
+            while (panel._enumerating or settings._checking) and time.perf_counter() < deadline:
+                a.app.processEvents()
+                time.sleep(0.01)
+        eq(panel.cmb_dev.currentData(), "mic-1", "设备探测结束后恢复已保存的选择")
+        panel.cmb_dev.setCurrentIndex(0)
+        eq(cfg.audio.device, None, "可以切回系统默认设备")
+        eq(settings.lab_baidu.text(), "凭证有效", "网络结果回到界面")
+    finally:
+        release.set()
+        panel.close()
+        settings.close()
+    return "后台探测、默认设备回切和凭证反馈正常"
+
+
+@case("界面", "字幕流中文一句一块、英文两句一块，字幕条能开始暂停")
 def t_ui_stream(ctx):
     from echobridge.events import Event
 
@@ -330,11 +390,19 @@ def t_ui_stream(ctx):
     eq(joined, long_text, "拆块不能丢字或重复")
     truth("24px" in blocks[0].dst.styleSheet(), f"字号没落到控件：{blocks[0].dst.styleSheet()}")
 
-    # 英文原文：同样每块 1 句
-    prev_lang = p.cfg.asr.language
-    p.cfg.asr.language = "en"
-    eq(p._block_sentences(), 1, "英文原文同样每块 1 句")
-    p.cfg.asr.language = prev_lang
+    # 英文本**两句一块**（`subtitle.caption_unit_sentences`）：英文讲者语速快、
+    # 停顿不规律，一句一块会让上一句刚上屏就被下一句顶走，块与块接不上上下文。
+    prev_lang, prev_src = p.cfg.asr.language, p.cfg.mt.source_lang
+    p.cfg.asr.language, p.cfg.mt.source_lang = "en", "en"
+    eq(p._block_sentences(), 2, "英文原文每块 2 句")
+    en_text = "Let me set the record straight. Nobody has that right. It's a privilege."
+    p.apply_event(Event("final", 9003, en_text))
+    a.app.processEvents()
+    en_blocks = list(p._blocks[9003])
+    eq(len(en_blocks), 2, f"3 句英文应分 2 块，实际 {len(en_blocks)} 块")
+    eq("".join("".join(b.src.text().split()) for b in en_blocks),
+       "".join(en_text.split()), "英文拆块不能丢字")
+    p.cfg.asr.language, p.cfg.mt.source_lang = prev_lang, prev_src
 
     # 没有标点的一长句（本地小模型常见）：仍按「单句 N 行」拆，不能变成一整屏
     unpunctuated = "各位同事今天上午我们讨论三件事第" * 8
@@ -414,12 +482,14 @@ def t_ui_stream_no_dup(ctx):
         prev = len(flat)
 
     texts = [it.src.text().replace("\n", " ").strip() for it in p._flat]
-    eq(len(texts), 5, f"应该是 5 句 5 块，实际 {len(texts)} 块")
+    per = p._block_sentences()                      # 英文本 2 句一块
+    expect = -(-5 // per)                           # 5 句 → ceil(5/per) 块
+    eq(len(texts), expect, f"{per} 句一块时 5 句应 {expect} 块，实际 {len(texts)} 块")
     eq(len(texts), len(set(texts)), f"有重复块：{texts}")
     lower = [t for t in texts if t[:1].islower()]
     truth(not lower, f"有块以小写单词开头：{lower}")
     truth(
-        sum(t.endswith(".") for t in texts) == 5,
+        all(t.endswith(".") for t in texts),
         f"每块都该落在句号上：{texts}",
     )
     p.clear_stream()
@@ -440,6 +510,8 @@ def t_ui_overlay_matches_stream(ctx):
     a = ctx["app"]
     p = a.panel
     p.clear_stream()
+    # 这条用例的素材是英文，语种当场钉死，别吃前面用例留下的状态。
+    p.cfg.asr.language = p.cfg.mt.source_lang = "en"
 
     ov = Overlay(p.cfg)
     ov.resize(int(p.cfg.ui.overlay_width), 320)
@@ -450,8 +522,21 @@ def t_ui_overlay_matches_stream(ctx):
         "It's a privilege to be the White House press secretary.",
     ]
     whole = " ".join(sents)
-    zh = "让我澄清一下。我很荣幸能报道白宫。我很荣幸能担任白宫新闻秘书。"
-    for ev in (Event("final", 7001, whole), Event("translation", 7001, zh)):
+    zh = ["让我澄清一下。", "我很荣幸能报道白宫。", "我很荣幸能担任白宫新闻秘书。"]
+    events = [
+        Event("partial", 7001, sents[0]),
+        Event("draft_translation", 7001, zh[0], meta={"cover_text": sents[0]}),
+        Event("partial", 7001, " ".join(sents[:2])),
+        Event("draft_translation", 7001, "".join(zh[:2]), meta={"cover_text": " ".join(sents[:2])}),
+        Event("partial", 7001, whole),
+        Event("draft_translation", 7001, "".join(zh), meta={"cover_text": whole}),
+        Event("final", 7001, whole),
+        Event("translation", 7001, "".join(zh), meta={"cover_text": whole}),
+    ]
+    for ev in events:
+        if ev.kind == "final":
+            p._flush_dirty()
+            ov._flush_dirty()
         p.apply_event(ev)
         ov.apply_event(ev)
     a.app.processEvents()
@@ -464,8 +549,11 @@ def t_ui_overlay_matches_stream(ctx):
     pd = [norm(b.dst.text()) for b in p._flat]
     od = [norm(r.dst.text()) for r in ov._flat]
 
-    eq(len(ps), 3, f"主面板应 3 块，实际 {len(ps)}：{ps}")
-    eq(len(os_), 3, f"字幕条应 3 块，实际 {len(os_)}：{os_}")
+    # 英文本两句一块：3 句 → 2 块（首块两句）。块数不是重点，
+    # **两个视图必须一样**才是这条用例的意义。
+    expect = -(-3 // p._block_sentences())
+    eq(len(ps), expect, f"主面板应 {expect} 块，实际 {len(ps)}：{ps}")
+    eq(len(os_), expect, f"字幕条应 {expect} 块，实际 {len(os_)}：{os_}")
     eq(ps, os_, f"两边原文块不一致\n面板 {ps}\n字幕 {os_}")
     eq(pd, od, f"两边译文块不一致\n面板 {pd}\n字幕 {od}")
 
@@ -492,6 +580,12 @@ def t_ui_stream_follow(ctx):
 
     bar = p.scroll.verticalScrollBar()
     truth(bar.maximum() > 0, "内容应撑出滚动条")
+    # 贴底现在是 MOTION_MS 的平滑滚动：等它走完再断言（数据早就落好了）。
+    # 这里只等"可见终态"，不是等数据——数据在 apply_event 里已经生效。
+    deadline = time.time() + 1.5
+    while time.time() < deadline and bar.value() < bar.maximum() - 2:
+        a.app.processEvents()
+        time.sleep(0.01)
     truth(bar.value() >= bar.maximum() - 2, f"应贴着底：{bar.value()}/{bar.maximum()}")
 
     # 往上翻看历史：新内容不许把视口拽回去
@@ -502,12 +596,14 @@ def t_ui_stream_follow(ctx):
         a.app.processEvents()
     eq(bar.value(), 0, "翻看历史时不该被拽回底部")
 
-    # 翻回底部：恢复跟随
+    # 翻回底部：恢复跟随（平滑滚动同样要等终态）
     bar.setValue(bar.maximum())
     a.app.processEvents()
     p.apply_event(Event("final", 2001, "又一段新内容，" * 30))
-    for _ in range(3):
+    deadline = time.time() + 1.5
+    while time.time() < deadline and bar.value() < bar.maximum() - 2:
         a.app.processEvents()
+        time.sleep(0.01)
     truth(bar.value() >= bar.maximum() - 2, f"回到底部后应恢复跟随：{bar.value()}/{bar.maximum()}")
     p.clear_stream()
     return f"跟随 {bar.value()}/{bar.maximum()}，回看停住"
@@ -531,7 +627,7 @@ def t_ui_engine_hint(ctx):
     a.app.processEvents()
     eq(p.cmb_src.findData("ja"), -1, "阿里不该列出日文")
     eq(a.cfg.mt.source_lang, "zh", "应自动回退到中文")
-    truth("本引擎可听" in p.lab_lang.text(), f"应说明能力范围：{p.lab_lang.text()}")
+    eq(p.lab_engine.isHidden(), bool(a.cfg.aliyun.resolved_app_key()), "仅在缺少 AppKey 时显示错误")
     return "Google 日文 → 阿里自动回退中文，下拉里没有日文"
 
 
@@ -593,6 +689,192 @@ def t_ui_notice_reset(ctx):
     eq(p.empty.text(), p.EMPTY_TIP, "应恢复空态文案")
     eq(p._last_error, "", "_last_error 应清空")
     return "红字与文案均复位"
+
+
+@case("界面", "旧场 stopped 不覆盖新场状态")
+def t_ui_old_stopped(ctx):
+    from echobridge.events import Event
+
+    a = ctx["app"]
+    p = a.panel
+    eng = a.engine
+    keep_running, keep_run = eng.running, eng._run_no
+    a._start_pending = a._restart_pending = False
+    try:
+        # 模型：第 2 场正在跑，第 1 场的 stopped 迟到
+        eng.running = True
+        eng._run_no = 2
+        p.set_running(True)
+        p.btn_start.setEnabled(False)
+        p.btn_start.setText("停止中…")
+        a._on_event(
+            Event("status", text="stopped", meta={"run": 1, "summary": {}, "drained": True})
+        )
+        a.app.processEvents()
+        eq(p.btn_start.isEnabled(), False, "旧场 stopped 不能放开新场按钮")
+        eq(p.btn_start.text(), "停止中…", "旧场 stopped 不能改新场按钮文案")
+
+        # 旧场设备错误：同样不能打断新场
+        keep_err = p._last_error
+        a._on_event(
+            Event("error", text="旧设备已拔出", meta={"scope": "capture", "run": 1})
+        )
+        a.app.processEvents()
+        eq(p._last_error, keep_err, "旧场设备错误不能进新场事件流")
+
+        # 本场 stopped：正常收尾
+        a._on_event(
+            Event("status", text="stopped", meta={"run": 2, "summary": {}, "drained": True})
+        )
+        a.app.processEvents()
+        truth(p.btn_start.isEnabled(), "本场 stopped 应恢复按钮")
+        eq(p.btn_start.text(), "开始识别", "本场 stopped 应复位按钮文案")
+    finally:
+        eng.running, eng._run_no = keep_running, keep_run
+        p.set_running(keep_running)
+    return "run=1 被忽略，run=2 生效"
+
+
+@case("界面", "关窗：重复点关闭 / 继续等待 / 确认强退")
+def t_ui_close_defer(ctx):
+    from PySide6.QtGui import QCloseEvent
+
+    import echobridge.ui.app as appmod
+
+    a = ctx["app"]
+    eng = a.engine
+    keep = (eng.running, eng._run_no, eng._stop_complete)
+    keep_state, keep_result = a._close_state, a._quit_result
+    keep_thread = a._drain_then_quit
+    keep_question = appmod.QMessageBox.question
+    keep_panel_close, keep_app_quit = a.panel.close, a.app.quit
+    calls: list = []
+    a._drain_then_quit = lambda: calls.append("drain")
+    # 保留真实的 _finish_quit（它负责置 authorized），只把真正的关窗/退出替换掉
+    a.panel.close = lambda: calls.append("close")
+    a.app.quit = lambda: calls.append("quit")
+    try:
+        # 运行中第一次点关闭：拦下并转后台排空
+        eng.running = True
+        eng._stop_complete = True
+        a._close_state, a._quit_result = "idle", None
+        ev = QCloseEvent()
+        a.panel.closeEvent(ev)
+        truth(not ev.isAccepted(), "运行中关窗应先排空")
+        eq(a._close_state, "draining", "应进入排空状态")
+        truth(calls == ["drain"], "应启动后台排空")
+
+        # 排空中重复点关闭：仍然不能关，也不能重复启动排空
+        ev2 = QCloseEvent()
+        a.panel.closeEvent(ev2)
+        truth(not ev2.isAccepted(), "排空中重复点关闭不能直接关窗")
+        truth(calls == ["drain"], "不应重复启动排空")
+
+        # 关窗期间旧场 stopped 到达：不能启动第 2 场（否则退出时它还在跑）
+        eng.running = True
+        eng._stop_complete = True
+        a._close_state, a._quit_result = "idle", None
+        a._start_pending, a._restart_pending = True, False
+        start_calls: list = []
+        keep_start = a.start
+        a.start = lambda: start_calls.append(1)
+        run_before = eng.run_no
+        ev5 = QCloseEvent()
+        a.panel.closeEvent(ev5)
+        a._on_stopped()
+        truth(not start_calls, "关窗期间旧场 stopped 不能启动第 2 场")
+        eq(eng.run_no, run_before, "从关窗到退出之间场次号不能增长")
+        eq(a._start_pending, False, "待重开请求应被清掉")
+        a.start = keep_start
+
+
+        # 超时后选「继续等待」：回到 idle，窗口不关
+        appmod.QMessageBox.question = staticmethod(
+            lambda *arg, **kw: appmod.QMessageBox.StandardButton.No
+        )
+        a._close_state = "draining"
+        a._on_drain_timeout(3)
+        eq(a._close_state, "idle", "选择继续等待后应回到 idle")
+        truth("quit" not in calls, "继续等待不能退出")
+
+        # 超时后选「仍要退出」：进入授权态并走 _finish_quit
+        appmod.QMessageBox.question = staticmethod(
+            lambda *arg, **kw: appmod.QMessageBox.StandardButton.Yes
+        )
+        a._close_state = "draining"
+        a._on_drain_timeout(3)
+        eq(a._close_state, "authorized", "确认强退应进入授权状态")
+        truth(calls[-1] == "quit" and "close" in calls, "确认强退应先放行关窗再退出")
+
+        # 授权后真实关闭事件必须放行（否则会再次触发排空）
+        ev3 = QCloseEvent()
+        a.panel.closeEvent(ev3)
+        truth(ev3.isAccepted(), "授权后关窗应直接放行")
+
+        # 空闲：直接放行
+        a._close_state, a._quit_result = "idle", None
+        eng.running = False
+        eng._stop_complete = True
+        ev4 = QCloseEvent()
+        a.panel.closeEvent(ev4)
+        truth(ev4.isAccepted(), "空闲关窗应直接放行")
+    finally:
+        appmod.QMessageBox.question = keep_question
+        a._drain_then_quit = keep_thread
+        a.panel.close, a.app.quit = keep_panel_close, keep_app_quit
+        a._close_state, a._quit_result = keep_state, keep_result
+        eng.running, eng._run_no, eng._stop_complete = keep
+        a.panel.set_running(keep[0])
+        a.panel.btn_start.setEnabled(True)
+        a.overlay.set_busy(False)
+    return "重复关闭被拦；继续等待回到 idle；强退放行"
+
+
+@case("界面", "退出兜底只复用同场结果")
+def t_ui_quit_same_run(ctx):
+    import echobridge.ui.app as appmod
+
+    a = ctx["app"]
+    eng = a.engine
+    keep = (a._close_state, a._quit_result, eng.running, eng._run_no, eng._stop_complete)
+    keep_saw = appmod.stop_and_wait
+    calls: list[int] = []
+
+    def fake_saw(engine, budget):
+        calls.append(engine.run_no)
+        return {
+            "run": engine.run_no,
+            "drain_ok": True,
+            "drain_ms": 1.0,
+            "budget_ms": budget * 1000,
+            "queued": 0,
+            "queued_finals": 0,
+            "inflight": 0,
+        }
+
+    appmod.stop_and_wait = fake_saw
+    try:
+        # 第 1 场关窗超时 -> 继续等待（结果被清）后重开第 2 场
+        eng._run_no = 2
+        eng.running = True
+        eng._stop_complete = True
+        a._close_state = "idle"
+        a._quit_result = {"run": 1, "drain_ok": False, "queued_finals": 1}
+        a._on_quit()
+        eq(calls, [2], "第 2 场退出必须单独结案，不能复用第 1 场结果")
+
+        # 同场已授权强退：复用已有结果，只等一次
+        a._close_state = "authorized"
+        a._quit_result = {"run": 2, "drain_ok": True}
+        a._on_quit()
+        eq(calls, [2], "同场已授权应复用结果，不能重复等待")
+    finally:
+        appmod.stop_and_wait = keep_saw
+        a._close_state, a._quit_result, eng.running, eng._run_no, eng._stop_complete = keep
+        a.panel.set_running(keep[2])
+        a.panel.btn_start.setEnabled(True)
+        a.overlay.set_busy(False)
+    return "跨场重新结案；同场复用一次"
 
 
 @case("界面", "模式/方向切换后提示也复位")
@@ -671,8 +953,6 @@ def t_ui_overlay(ctx):
 
     a = ctx["app"]
     ov, cfg = a.overlay, a.cfg
-    cfg.ui.overlay_font_px = 40
-    cfg.ui.overlay_src_px = 0
     cfg.ui.overlay_height = 0
     # 用户可能把字幕条拖到很靠下（bottom_margin 787），那样留给内容的
     # 屏幕高度就不够了。这条用例测的是"字号/高度"逻辑，不是用户布局，先归位
@@ -688,8 +968,22 @@ def t_ui_overlay(ctx):
     for _ in range(4):
         a.app.processEvents()
     row = ov._blocks[1][0]
-    eq(row.dst.font().pixelSize(), 40, "译文字号")
-    eq(row.src.font().pixelSize(), int(40 * 0.70), "同传原文字号应为 70%")
+    from echobridge.ui.overlay import overlay_font_px
+
+    want = overlay_font_px(ov.width(), ov.height(), cfg.ui.overlay_font_scale)
+    source = overlay_font_px(ov.width(), ov.height(), cfg.ui.overlay_source_font_scale)
+    eq(row.dst.font().pixelSize(), want, "译文字号（按窗口宽度等比缩放）")
+    eq(row.src.font().pixelSize(), int(source * 0.70), "同传原文字号应按原文缩放比例计算")
+    # 窗口缩一半，字号必须跟着缩——这是"字幕始终待在缩放区域内"的前提
+    cfg.ui.overlay_width = 800
+    ov.apply_ui_settings()
+    a.app.processEvents()
+    small = ov._blocks[1][0].dst.font().pixelSize()
+    truth(small < want, f"窗口缩到 800 后字号应变小：{want} → {small}")
+    cfg.ui.overlay_width = 1536
+    ov.apply_ui_settings()
+    a.app.processEvents()
+    row = ov._blocks[1][0]
     # 只剩一句时 _fit_height 会放宽到 1.4×max_h（不截断正在说的那句），
     # 这里按真实规则断言，否则量到的是旧规则的边界。
     truth(40 < ov.height() <= int(ov.max_h * 1.4), f"窗口高度异常：{ov.height()}")
@@ -700,7 +994,7 @@ def t_ui_overlay(ctx):
     ov.set_auto_height()
     a.app.processEvents()
     truth(ov.height() != 200, "恢复自动后应随内容变化")
-    return "译文 40 / 原文 28 / 手动 200 / 自动恢复"
+    return f"译文 {want}(1080→{ov.font_px}) / 800 宽 {small} / 手动 200 / 自动恢复"
 
 
 @case("界面", "字幕条一段一块：原文完整、不切两半")
@@ -709,9 +1003,6 @@ def t_ui_overlay_blocks(ctx):
 
     a = ctx["app"]
     ov, cfg = a.overlay, a.cfg
-    old = (cfg.ui.history_lines, cfg.ui.overlay_font_px)
-    cfg.ui.history_lines = 6
-    cfg.ui.overlay_font_px = 30
     cfg.mode = "interp"
     ov.apply_ui_settings()
     a.app.processEvents()
@@ -729,41 +1020,62 @@ def t_ui_overlay_blocks(ctx):
     eq("".join(rows[0].dst.text().split()), "".join(en.split()), "译文不能丢字")
     truth(rows[0].height() > 0, "行高要算出来")
     ov.clear()
-    cfg.ui.history_lines, cfg.ui.overlay_font_px = old
     ov.apply_ui_settings()
     a.app.processEvents()
     return f"1 段 = 1 块，原文 {len(zh)} 字完整"
 
 
-@case("界面", "设置页 5 张卡片且能保存")
+@case("界面", "设置页合并百度识别凭证并保留草稿配置")
 def t_ui_settings(ctx):
-    from PySide6.QtWidgets import QLabel
+    from PySide6.QtWidgets import QLabel, QLineEdit
 
+    from echobridge.config import AppConfig, BaiduConfig, InterimConfig
     from echobridge.ui.settings import SettingsDialog
 
     a = ctx["app"]
-    d = SettingsDialog(a.cfg)
+    cfg = AppConfig()
+    cfg.asr.provider = "baidu"
+    # 这一项验的是「识别凭证卡片只显示当前那一家」。出厂默认翻译是本地 HY-MT3，
+    # 它自己也有一个卡片；钉成 passthrough 才不会把两张卡片混进同一条断言。
+    cfg.mt.provider = "passthrough"
+    cfg.baidu = BaiduConfig(app_id="test-app", api_key="test-key", secret_key="test-secret")
+    cfg.interim = InterimConfig(enabled=False, after_s=0.67, interval_s=0.325)
+    d = SettingsDialog(cfg)
     d.show()
     a.app.processEvents()
-    titles = [l.text() for l in d.findChildren(QLabel) if l.objectName() == "cardTitle"]
-    eq(len(titles), 5, f"卡片数不对：{titles}")
-    truth(not any("播报" in t for t in titles), "不该再有播报卡片")
-    tmp = copy.deepcopy(a.cfg)
-    d._collect(tmp)
-    eq(tmp.ui.overlay_font_px, d.sld_ov_font.value(), "字号应写入配置")
-    truth(not hasattr(tmp, "tts"), "collect 不该写 tts")
-    d.close()
+    try:
+        titles = [label.text() for label in d.findChildren(QLabel, "cardTitle") if label.isVisible()]
+        eq(titles, ["百度实时"], "仅显示当前模型")
+        truth(d.ed_apikey.isVisibleTo(d), "选择百度识别时显示百度密钥")
+        eq(d.ed_apikey.text(), "test-key", "回显已保存的百度密钥")
+        eq(d.ed_apikey.echoMode(), QLineEdit.EchoMode.Password, "识别密钥默认遮蔽")
+        d.chk_show_baidu.click()
+        eq(d.ed_secret.echoMode(), QLineEdit.EchoMode.Normal, "点击后显示百度密钥")
+        truth(("mt", "llm") not in d._nav_items, "云端翻译已移除通用大模型")
+        truth(a.panel.cmb_mt.findData("llm") < 0, "面板已移除通用大模型")
+        eq(d.ed_tc_key.echoMode(), QLineEdit.EchoMode.Password, "翻译密钥仍遮蔽")
+        d.ed_apikey.setText("edited-key")
+        d.navigation.setCurrentItem(d._nav_items["asr", "azure_translate"])
+        truth(not d.ed_apikey.isVisibleTo(d), "选择 Azure 时隐藏百度密钥")
+        d.navigation.setCurrentItem(d._nav_items["asr", "baidu"])
+        tmp = copy.deepcopy(cfg)
+        d._collect(tmp)
+        eq(tmp.baidu.api_key, "edited-key", "切换模型后仍可保存编辑的密钥")
+        eq(tmp.interim, cfg.interim, "保存设置应保留后台草稿参数")
+        eq(tmp.ui.overlay_width, d.sld_ov_width.value(), "窗格宽度应写入配置")
+        truth(not hasattr(tmp, "tts"), "collect 不该写 tts")
+    finally:
+        d.close()
     return " / ".join(titles)
 
 
-@case("界面", "设置页 6 个滑块可用")
+@case("界面", "字幕条尺寸、字号和不透明度可调")
 def t_ui_sliders(ctx):
     from echobridge.ui.settings import SettingsDialog
 
     a = ctx["app"]
     d = SettingsDialog(a.cfg)
-    names = ("sld_ov_font", "sld_ov_src", "sld_ov_width",
-             "sld_ov_height", "sld_ov_lines", "sld_ov_opacity")
+    names = ("sld_ov_width", "sld_ov_height", "sld_ov_font", "sld_ov_opacity")
     for n in names:
         w = getattr(d, n)
         truth(w.maximum() > w.minimum(), f"{n} 范围异常")
@@ -809,7 +1121,7 @@ def t_ui_wheel(ctx):
     i0 = cmb.currentIndex()
     QApplication.sendEvent(cmb, ev)
     eq(cmb.currentIndex(), i0, "滚轮不该改下拉值")
-    sld = a.panel.sld_font
+    sld = a.panel.sld_stream_font
     v0 = sld.value()
     QApplication.sendEvent(sld, ev)
     eq(sld.value(), v0, "滚轮不该改滑块值")
@@ -826,7 +1138,7 @@ def t_e2e_local(_ctx):
     from echobridge.engine import Engine
 
     cfg = AppConfig.load()
-    cfg.asr.provider = "sherpa_online"
+    cfg.asr.provider = "rumble2_flash"
     cfg.mode = "asr"
     q = queue.Queue()
     e = Engine(cfg, q.put)
