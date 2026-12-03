@@ -396,8 +396,15 @@ class UiConfig:
     last_target_lang: str = ""
     # ---- 主界面右侧的「字幕流」，和上面的悬浮字幕条是两套独立设置 ----
     # 字幕流是坐着回看的：字号小、条目多；字幕条是投出去看的：字号大、条目少。
-    stream_font_px: int = 15  # 译文，沿用旧配置键
-    stream_source_font_px: int = 13
+    retain_meetings: bool = False
+    appearance_mode: str = "day"
+    accent_source: str = "custom"
+    accent_color: str = "#424642"
+    day_start: str = "07:00"
+    night_start: str = "19:00"
+    stream_row_gap: int = 10
+    stream_font_px: int = 17  # 译文，沿用旧配置键
+    stream_source_font_px: int = 14
     # 每个字幕块最多显示几行（1–6）。超出的部分自动接到下一个块。
     # 只在界面层切，识别和翻译仍然按整段走——切完回看不会一屏全是字。
     stream_block_lines: int = 2
@@ -613,7 +620,18 @@ class AppConfig:
                         return default
 
                 translated = font_px(sub.get("stream_font_px"), cfg.ui.stream_font_px)
-                source_default = max(11, round(translated * 0.88))
+                source_default = (max(11, round(translated * 0.88)) if "stream_font_px" in sub
+                                  else cfg.ui.stream_source_font_px)
+                try:
+                    gap = max(0, min(32, int(sub.get("stream_row_gap", cfg.ui.stream_row_gap))))
+                except (ValueError, TypeError, OverflowError):
+                    gap = cfg.ui.stream_row_gap
+                # Only an explicit boolean opt-in may start audio retention.
+                sub = {**sub, "retain_meetings": sub.get("retain_meetings") is True,
+                       "stream_row_gap": gap}
+                for name in ("appearance_mode", "accent_source", "accent_color", "day_start", "night_start"):
+                    if not isinstance(sub.get(name), str):
+                        sub[name] = getattr(cfg.ui, name)
                 sub = {**sub, "overlay_source_font_scale": sub.get(
                     "overlay_source_font_scale", sub.get("overlay_font_scale", 100)),
                        "stream_font_px": translated,

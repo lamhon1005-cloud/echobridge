@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from copy import deepcopy
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from .. import __version__
-from ..config import AppConfig
+from ..config import AppConfig, HOME
+from ..meeting import MeetingRecording
+from . import appearance
 from ..drain import stop_and_wait, timeout_note
 from ..events import Event
 from ..usage import UsageTracker
@@ -29,6 +32,7 @@ from .theme import install_wheel_guard
 
 class Bridge(QObject):
     event = Signal(object)
+    meetingFinished = Signal(str)
     startOk = Signal()
     startFail = Signal(str)
     stopped = Signal()
@@ -47,7 +51,7 @@ class Application:
         # 全局装上：滚轮别把下拉/数字框的值滚歪了
         install_wheel_guard(self.app)
         self.app.setApplicationName("EchoBridge")
-        self.app.setWindowIcon(QIcon(str(Path(__file__).with_name("echobridge.png"))))
+        self.app.setWindowIcon(QIcon(str(Path(__file__).with_name("echobridge-mono.png"))))
         self.app.setApplicationVersion(__version__)
         from .. import providers
 
@@ -57,6 +61,14 @@ class Application:
         self.panel = ControlPanel(cfg)
         self.overlay = Overlay(cfg)
         self.bridge = Bridge()
+        self.meeting = None
+        self.paused = False
+        self.history = None
+        self.history_root = HOME / "meetings"
+        self._theme = None
+        self.panel.historyRequested.connect(self.open_history)
+        self.panel.retentionChanged.connect(self.set_retention)
+        self.bridge.meetingFinished.connect(self._meeting_finished, Qt.QueuedConnection)
         self._engine = None
         self._idle_usage = UsageTracker()
         self._capture_failed = False
@@ -82,7 +94,8 @@ class Application:
 
         self.panel.close_hook = self._on_close
         self.panel.startRequested.connect(self.start)
-        self.panel.stopRequested.connect(self.stop)
+        self.panel.stopRequested.connect(self.end_session)
+        self.panel.pauseRequested.connect(self.pause)
         self.panel.modeChanged.connect(self._on_mode)
         self.panel.settingsRequested.connect(self.open_settings)
         self.panel.logRequested.connect(self._open_log)
@@ -111,6 +124,9 @@ class Application:
         self._local_mt_timer.setSingleShot(True)
         self._local_mt_timer.timeout.connect(self._check_local_mt)
 
+        self._update_theme()
+        self.app.styleHints().colorSchemeChanged.connect(self._update_theme)
+        self._usage_timer.timeout.connect(self._update_theme)
         self.app.aboutToQuit.connect(self._on_quit)
 
     # ------------------------------------------------------------------ 生命周期
@@ -133,6 +149,48 @@ class Application:
         except Exception:
             pass
 
+    def _update_theme(self):
+        mode = appearance.colors(self.cfg.ui)
+        if mode != self._theme:
+            self._theme = mode
+            appearance.apply(self.panel,mode)
+            for dialog in (self.history, getattr(self,"settings_dialog",None), getattr(self,"quota_dialog",None)):
+                if dialog is not None:
+                    appearance.apply(dialog,mode)
+
+    def open_history(self):
+        from .history import MeetingHistory
+        if self.history is None:
+            self.history = MeetingHistory(self.history_root,self.panel)
+        else:
+            self.history.refresh()
+        appearance.apply(self.history,self._theme)
+        self.history.show()
+        self.history.raise_()
+        self.history.activateWindow()
+
+    def set_retention(self, enabled):
+        self.cfg.ui.retain_meetings = enabled
+        if not enabled:
+            self._end_meeting(discard=True)
+        try:
+            self.cfg.save()
+        except OSError as exc:
+            QMessageBox.warning(self.panel,"保存开关失败",str(exc))
+
+    def _end_meeting(self, discard=False):
+        if self.meeting is not None:
+            if self._engine is not None:
+                self._engine.audio_observer = None
+            self.meeting.finish(discard)
+            self.meeting = None
+
+    def _meeting_finished(self, error):
+        if error:
+            QMessageBox.warning(self.panel,"会议记录未保存",error)
+        if self.history is not None:
+            self.history.refresh()
+
     def _open_quota(self) -> None:
         from .engines import console_hint, console_url
         from .quota import QuotaDialog
@@ -145,7 +203,11 @@ class Application:
                 "本机模型跑在自己电脑上，没有额度概念，也不产生费用。",
             )
             return
-        QuotaDialog(self.cfg, self._usage, self.panel).exec()
+        self.quota_dialog = QuotaDialog(self.cfg, self._usage, self.panel)
+        appearance.apply(self.quota_dialog,self._theme)
+        self.quota_dialog.exec()
+        self.quota_dialog.deleteLater()
+        self.quota_dialog = None
         self._refresh_usage()
 
     def run(self) -> int:
@@ -221,13 +283,30 @@ class Application:
             # 应用却凭旧场的排空结果退出，退出时第 2 场还在跑。
             self._start_pending = self._restart_pending = False
             return
-        if self._starting or (self._engine is not None and self._engine.running):
+        if self._starting:
             return
-        if self._engine is not None and self._engine.draining:
+        if self._stopping or (self._engine is not None and self._engine.draining):
             self._start_pending = True
             self.panel.set_busy("排空中…")
             self.overlay.set_busy(True, "排空中…")
             return
+        if self._engine is not None and self._engine.running:
+            return
+        continuing = self.paused
+        self.paused = False
+        if continuing and self.meeting is not None:
+            self.meeting.resume()
+        if self.cfg.ui.retain_meetings and not continuing:
+            from ..capabilities import label
+            direction = label(self.cfg.mt.source_lang)
+            if self.cfg.mode != "asr":
+                direction += " → " + label(self.cfg.mt.target_lang)
+            self.meeting = MeetingRecording(self.history_root,self.cfg.audio.samplerate,direction,
+                                            self.bridge.meetingFinished.emit)
+        recording = self.meeting
+        self.panel.clear_stream()
+        self.overlay.clear()
+        self.panel.started_at = time.perf_counter()
         self._starting = True
         self.panel.set_busy("正在启动…")
         self.overlay.set_busy(True, "正在启动…")
@@ -237,6 +316,7 @@ class Application:
                 engine = self.engine
                 if not engine.prepared:
                     engine.prepare()
+                engine.audio_observer = recording.feed if recording and not recording.finished.is_set() else None
                 engine.start(capture=True)
                 self.bridge.startOk.emit()
             except Exception as e:
@@ -247,7 +327,7 @@ class Application:
     def _toggle_run(self) -> None:
         """字幕条上的「开始 / 暂停」：和主界面按钮走同一条路径。"""
         if self._engine is not None and self._engine.running:
-            self.stop()
+            self.pause()
         else:
             self.start()
 
@@ -261,6 +341,20 @@ class Application:
         """字幕条上的「中 → 英」：互换语向，面板下拉跟着变。"""
         if self.panel.swap_languages():
             self.overlay.sync_controls()
+
+    def pause(self):
+        if not self._stopping and self._engine is not None and self._engine.running:
+            self.paused = True
+            self.stop()
+
+    def end_session(self):
+        self.paused = False
+        if self._engine is not None and self._engine.running:
+            self.stop()
+        elif not self._stopping:
+            self._end_meeting()
+            self.panel.set_running(False)
+            self.overlay.set_running(False)
 
     def stop(self) -> None:
         if self._stopping or self._engine is None or not self._engine.running:
@@ -281,12 +375,12 @@ class Application:
         self.panel.set_running(True)
         self.overlay.set_running(True)
         self.overlay.set_busy(False)
-        self.panel.clear_stream()
-        self.overlay.clear()
         if self._restart_pending:
             self.stop()
 
     def _on_failed(self, msg: str) -> None:
+        # A failed resume must still publish the audio from before the pause.
+        self._end_meeting(discard=self.meeting is None or self.meeting.part == 0)
         self._starting = False
         self._restart_pending = False
         if self._close_state == "draining":
@@ -305,6 +399,10 @@ class Application:
             self._to_panel()
 
     def _on_stopped(self) -> None:
+        if self._restart_pending or self._close_state != "idle":
+            self.paused = False
+        if not self.paused:
+            self._end_meeting()
         self._stopping = False
         self.panel.btn_start.setEnabled(True)
         self.panel.set_running(False)
@@ -314,6 +412,10 @@ class Application:
             # 正在关窗：旧场的 stopped 只用来恢复界面，不能再启动第 2 场
             self._start_pending = self._restart_pending = False
             return
+        if self.paused:
+            self.panel.btn_start.setText("继续" + self.panel._verb())
+            self.panel.btn_end.show()
+            self.panel._set_pill("已暂停", "#eef2ed", "#536053", "session-pause")
         # 排空期间用户点过开始 / 改过配置：现在才允许重开。
         restart, start = self._restart_pending, self._start_pending
         self._restart_pending = self._start_pending = False
@@ -332,6 +434,8 @@ class Application:
         """
         if self._close_state != "idle":
             return
+        if self.paused:
+            self.end_session()
         self._sync_local_mt_light()
         if self._starting:
             self._restart_pending = True
@@ -352,8 +456,19 @@ class Application:
         # 窗口管理器压到别的程序后面，用户以为"设置按钮没反应"。
         parent = self.panel if self.panel.isVisible() else self.overlay
         dlg = SettingsDialog(self.cfg, parent)
-        dlg.saved.connect(self._on_settings_saved)
+        self.settings_dialog = dlg
+        before = deepcopy(self.cfg)
+        def saved():
+            self._update_theme()
+            before.ui = self.cfg.ui
+            if before == self.cfg:
+                self.overlay.apply_ui_settings()
+            else:
+                self._on_settings_saved()
+        dlg.saved.connect(saved)
         dlg.exec()
+        self.settings_dialog = None
+        dlg.deleteLater()
 
     def _open_log(self) -> None:
         from PySide6.QtCore import QUrl
@@ -387,6 +502,8 @@ class Application:
             if run is not None and int(run) != self.engine.run_no:
                 return
         self.panel.apply_event(ev)
+        if self.meeting and ev.kind in ("partial","final","translation","draft_translation","sealed","retract"):
+            self.meeting.caption(ev,*self.panel.transcript_row(ev.seg_id))
         # 隐藏时也照常更新：切到字幕条的那一刻要能看到刚才说的内容，不能是空的
         self.overlay.apply_event(ev)
         if ev.kind == "error" and ev.meta.get("scope") == "capture":
@@ -505,6 +622,7 @@ class Application:
 
     def _finish_quit(self) -> None:
         """授权退出：先放行关窗，再退事件循环。"""
+        self._end_meeting()
         self._close_state = "authorized"
         self.panel.close()      # closeEvent 看到 authorized 会 accept
         self.app.quit()
@@ -553,6 +671,12 @@ class Application:
                 print(f"[quit] {timeout_note(res)}", flush=True)
         except Exception:
             pass
+        if self.meeting is not None:
+            # During an externally triggered quit the GUI may have been waiting
+            # synchronously for the engine. Consume its queued final captions first.
+            self._close_state = "authorized"
+            QCoreApplication.sendPostedEvents(self.bridge, QEvent.Type.MetaCall)
+            self._end_meeting()
         try:
             self.cfg.save()
         except Exception:

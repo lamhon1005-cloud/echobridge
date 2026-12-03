@@ -9,6 +9,7 @@ from PySide6.QtSvg import QSvgRenderer
 
 from .theme import ACCENT, TEXT, TEXT_SUB
 
+_NAMES = {}
 _DIRECTORY = Path(__file__).with_name("icons")
 
 
@@ -31,4 +32,15 @@ def ui_icon(name: str, color: str = TEXT, *, checked: bool = False,
             renderer.render(painter)
             painter.end()
             icon.addPixmap(pixmap, mode, state)
+    _NAMES[icon.cacheKey()] = name
     return icon
+
+
+def themed_button_icons(window, foreground, on_accent):
+    from PySide6.QtWidgets import QPushButton
+
+    for button in window.findChildren(QPushButton):
+        name = _NAMES.get(button.icon().cacheKey())
+        if name:
+            color = on_accent if button.objectName() in ("danger","primary") else foreground
+            button.setIcon(ui_icon(name,color))

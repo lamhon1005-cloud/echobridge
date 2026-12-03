@@ -183,6 +183,7 @@ class Engine:
     def __init__(self, cfg: AppConfig, on_event, *, clock=None) -> None:
         self.cfg = cfg
         self._on_event = on_event
+        self.audio_observer = None
         # 计时可注入：单测用可控时钟核对分段归属，生产默认 perf_counter。
         self._clock = clock or time.perf_counter
         self._q: queue.Queue[Frame] = queue.Queue(maxsize=600)
@@ -1216,6 +1217,9 @@ class Engine:
             if run != self._run_no or not self._accept_frames:
                 self._stale_frames += 1
                 return
+            observer = self.audio_observer
+            if observer is not None:
+                observer(frame)
             self._put_frame(frame)
 
     def _put_frame(self, frame: Frame) -> None:
@@ -2463,6 +2467,7 @@ class Engine:
             if not placeholder:
                 timing.t_final_exact = now
         meta = {
+            "t_onset": seg.t_onset,
             "dur_s": round(max(0.0, (end_t or now) - seg.t_onset), 2),
             "finalize_ms": round(max(0.0, now - (end_t or now)) * 1000, 1),
             "rev": rev,

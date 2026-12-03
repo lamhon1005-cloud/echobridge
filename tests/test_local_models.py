@@ -41,9 +41,9 @@ def test_homepage_routes_and_local_settings(monkeypatch, tmp_path):
     app = QApplication.instance() or QApplication([])
     cfg = AppConfig.from_dict({"asr": {"provider": "google"}, "mt": {"provider": "baidu"}})
     panel = ControlPanel(cfg)
-    assert panel.cmb_engine.parentWidget() is not panel.cmb_local_asr.parentWidget()
+    assert not panel.cmb_engine.model().item(panel.cmb_engine.findText("本地")).isEnabled()
     assert panel.cmb_mt.findData("llamacpp") < 0
-    assert panel.cmb_engine.findData("qwen3_asr") < 0
+    assert panel.cmb_engine.findData("qwen3_asr") >= 0
 
     def choose(combo, value):
         assert combo.isEnabled()
@@ -52,20 +52,20 @@ def test_homepage_routes_and_local_settings(monkeypatch, tmp_path):
         combo.setCurrentIndex(pos)
 
     assert not panel.lab_engine.isHidden() and "百度翻译" in panel.lab_engine.text()
-    choose(panel.cmb_local_mt, "hy-mt3:1.8b")
+    choose(panel.cmb_mt, "local/hy-mt3:1.8b")
     assert panel.lab_engine.isHidden() and not panel.lab_engine.text()
     assert (cfg.asr.provider, cfg.mt.provider, cfg.local_mt.model) == ("google", "llamacpp", "hy-mt3:1.8b")
-    assert panel.cmb_mt.currentIndex() == -1
-    choose(panel.cmb_local_asr, "rumble2_flash")
-    choose(panel.cmb_local_mt, "hy-mt3:7b")
+    assert panel.cmb_mt.currentData() == "local/hy-mt3:1.8b"
+    choose(panel.cmb_engine, "rumble2_flash")
+    choose(panel.cmb_mt, "local/hy-mt3:7b")
     assert (cfg.asr.provider, cfg.mt.provider, cfg.local_mt.model) == ("rumble2_flash", "llamacpp", "hy-mt3:7b")
-    choose(panel.cmb_local_asr, "qwen3_asr")
+    choose(panel.cmb_engine, "qwen3_asr")
     choose(panel.cmb_mt, "deepseek")
     assert (cfg.asr.provider, cfg.mt.provider) == ("qwen3_asr", "deepseek")
-    assert panel.cmb_local_mt.currentIndex() == -1
-    assert panel.cmb_engine.currentIndex() == -1
+    assert panel.cmb_mt.currentData() == "deepseek"
+    assert panel.cmb_engine.currentData() == "qwen3_asr"
     choose(panel.cmb_engine, "qwen_translate")
-    assert not panel.cmb_local_mt.isEnabled()
+    assert not panel.cmb_mt.isEnabled()
     choose(panel.cmb_engine, "google")
 
     dlg = SettingsDialog(cfg)

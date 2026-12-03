@@ -23,6 +23,7 @@ class Frame:
     seq: int
     t: float
     pcm: np.ndarray
+    drain_padding: bool = False
 
     @property
     def ms(self) -> float:

@@ -72,6 +72,7 @@ class AudioCapture(threading.Thread):
                         self._seq,
                         time.perf_counter(),
                         np.zeros(self.cfg.samplerate // 2, dtype=np.float32),
+                        drain_padding=True,
                     )
                 )
         except Exception as e:  # 设备被拔出 / 被独占 / COM 失败

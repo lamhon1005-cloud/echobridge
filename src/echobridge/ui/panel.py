@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import (
     QAbstractAnimation,
     QEasingCurve,
@@ -20,7 +22,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
-    QButtonGroup,
+    QButtonGroup, QCheckBox, QMenu, QWidgetAction,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -48,7 +50,7 @@ from .engines import ENGINE_CHOICES, engine_label
 from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_caption_units
 from .motion import MOTION_MS, enabled
 from .textflow import BLOCK_SENTENCES, AzureSentenceEvidence, align_blocks, align_sentences, azure_sentence_pairs, split_sentences, wrap_lines
-from .theme import CARD, LINE, PANEL_QSS, TEXT_SUB, style_all_combos
+from .theme import PANEL_QSS, TEXT_SUB, style_all_combos
 
 MODES = [("语音识别", "asr"), ("同声传译", "interp")]
 PANEL_TITLE = f"EchoBridge 同传台 v{__version__}"
@@ -146,8 +148,11 @@ class SegmentItem(QWidget):
         self._src_color = ""
         self._dst_color = self._DST_FINAL_COLOR
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 8, 0, 10)
-        lay.setSpacing(6)      # 原文与译文之间留一口气，贴太紧读起来像一段
+        self.timestamp = QLabel(self)
+        self.timestamp.setObjectName("sub")
+        self.timestamp.setGeometry(0, 2, 48, 20)
+        lay.setContentsMargins(55, 2, 0, 3)
+        lay.setSpacing(2)      # 原文与译文之间留一口气，贴太紧读起来像一段
         self.src = QLabel("")
         self.src.setObjectName("itemSrc")
         self.src.setWordWrap(True)
@@ -162,7 +167,7 @@ class SegmentItem(QWidget):
         lay.addWidget(self.dst)
         line = QFrame()
         line.setFixedHeight(1)
-        line.setStyleSheet("background:#f1f3f7;")
+        line.setObjectName("captionSeparator")
         lay.addWidget(line)
         self.apply_font(self.font_px, source_font_px)
         #: 基准探针：只在显式打开时安装（关掉连过滤器都不装，零开销）。
@@ -242,7 +247,10 @@ class SegmentItem(QWidget):
         self.src.setFont(f)
 
     def _style_dst(self) -> None:
-        self.dst.setStyleSheet(f"color:{self._dst_color};font-size:{self.font_px}px;")
+        color = self._dst_color
+        if self.window().property("nightMode"):
+            color = "#f2f3f1" if color == self._DST_FINAL_COLOR else "#b2bcb7"
+        self.dst.setStyleSheet(f"color:{color};font-size:{self.font_px}px;")
         f = QFont(self.dst.font())
         f.setPixelSize(self.font_px)
         self.dst.setFont(f)
@@ -267,7 +275,7 @@ class SegmentItem(QWidget):
             lab.setFixedHeight(max(1, lab.heightForWidth(inner)))
             h += lab.height()
         m = self.layout().contentsMargins()
-        total = h + self.layout().spacing() + 1 + m.top() + m.bottom()
+        total = h + 2 * self.layout().spacing() + 1 + m.top() + m.bottom()
         if self.height() != total:
             self.setFixedHeight(total)
         return total
@@ -320,6 +328,7 @@ class MetricTile(QFrame):
 class ControlPanel(QWidget):
     startRequested = Signal()
     stopRequested = Signal()
+    pauseRequested = Signal()
     sourceChanged = Signal(str)
     deviceChanged = Signal(object)
     modeChanged = Signal()
@@ -328,6 +337,8 @@ class ControlPanel(QWidget):
     quotaRequested = Signal()
     settingsRequested = Signal()
     logRequested = Signal()
+    historyRequested = Signal()
+    retentionChanged = Signal(bool)
 
     EMPTY_TIP = "开始后，实时字幕会显示在这里。"
 
@@ -383,6 +394,8 @@ class ControlPanel(QWidget):
         self.stream_font_px = cfg.ui.stream_font_px
         self.stream_source_font_px = cfg.ui.stream_source_font_px
         self.block_lines = max(1, min(6, int(getattr(cfg.ui, "stream_block_lines", 2))))
+        self._row_clock = {}
+        self.started_at = time.perf_counter()
         self.stream_keep = 400
         # 是否"贴着底看"：用户往上翻就停住，翻回底部才恢复跟随
         self._stick = True
@@ -425,35 +438,59 @@ class ControlPanel(QWidget):
         self.setMinimumSize(740, 480)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 14)
-        root.setSpacing(12)
-
-        root.addLayout(self._build_header())
-
+        root.setContentsMargins(0, 0, 0, 0)
         body = QHBoxLayout()
-        body.setSpacing(12)
+        body.setSpacing(0)
+        root.addLayout(body)
         rail = QScrollArea()
         rail.setWidgetResizable(True)
         rail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        rail.setFixedWidth(310)
+        rail.setFixedWidth(278)
         left = QWidget()
-        left.setObjectName("scrollBody")
+        left.setObjectName("rail")
         lv = QVBoxLayout(left)
-        lv.setContentsMargins(0, 0, 6, 0)
-        lv.setSpacing(8)
+        lv.setContentsMargins(12, 14, 12, 12)
+        lv.setSpacing(5)
+        brand = QHBoxLayout()
+        mark = QLabel()
+        mark.setPixmap(self.windowIcon().pixmap(30, 30))
+        brand.addWidget(mark)
+        title = QLabel("EchoBridge")
+        title.setObjectName("title")
+        brand.addWidget(title)
+        brand.addStretch()
+        lv.addLayout(brand)
+        current_page = QLabel("同传面板")
+        current_page.setObjectName("currentPage")
+        lv.addWidget(current_page)
+        history = QPushButton(ui_icon("view-history"), "会议记录")
+        history.clicked.connect(self.historyRequested)
+        lv.addWidget(history)
+        self.retain = QCheckBox("保存会议记录")
+        self.retain.setChecked(cfg.ui.retain_meetings)
+        self.retain.setToolTip("开启后从下一场开始留存，关闭会取消本场留存。")
+        self.retain.toggled.connect(self.retentionChanged)
+        lv.addWidget(self.retain)
+        lv.addWidget(self._build_audio_card())
         lv.addWidget(self._build_mode_card())
         lv.addWidget(self._build_engine_card())
-        lv.addWidget(self._build_local_card())
-        lv.addWidget(self._build_audio_card())
         lv.addStretch(1)
+        links = QHBoxLayout()
+        for icon, text, signal in (("view-log", "运行日志", self.logRequested),
+                                   ("app-settings", "设置", self.settingsRequested)):
+            button = QPushButton(ui_icon(icon), text)
+            button.clicked.connect(signal)
+            links.addWidget(button)
+        lv.addLayout(links)
         rail.setWidget(left)
         body.addWidget(rail)
         workspace = QVBoxLayout()
-        workspace.setSpacing(8)
+        workspace.setContentsMargins(16, 10, 16, 8)
+        workspace.setSpacing(6)
+        workspace.addLayout(self._build_header())
         workspace.addWidget(self._build_stream(), 1)
         workspace.addWidget(self._build_metrics())
         body.addLayout(workspace, 1)
-        root.addLayout(body, 1)
 
         self._sync_from_config()
         style_all_combos(self)
@@ -462,14 +499,6 @@ class ControlPanel(QWidget):
     def _build_header(self) -> QHBoxLayout:
         h = QHBoxLayout()
         h.setSpacing(10)
-        logo = self.windowIcon()
-        if not logo.isNull():
-            mark = QLabel()
-            mark.setPixmap(logo.pixmap(QSize(32, 32), self.devicePixelRatioF()))
-            h.addWidget(mark)
-        title = QLabel("EchoBridge")
-        title.setObjectName("title")
-        h.addWidget(title)
         self.status_icon = QLabel()
         h.addWidget(self.status_icon)
         self.pill = QLabel("就绪")
@@ -477,15 +506,28 @@ class ControlPanel(QWidget):
         self._dropped_shown = False
         self._set_pill("就绪", "#eef2f8", "#6b7684", "status-ready")
         h.addWidget(self.pill)
+        self.elapsed = QLabel()
+        self.elapsed.setObjectName("sub")
+        h.addWidget(self.elapsed)
         h.addStretch(1)
-        btn_log = QPushButton(ui_icon("view-log", TEXT_SUB), "日志")
-        btn_log.setObjectName("ghost")
-        btn_log.clicked.connect(self.logRequested.emit)
-        h.addWidget(btn_log)
-        btn_set = QPushButton(ui_icon("app-settings"), "设置")
-        btn_set.clicked.connect(self.settingsRequested.emit)
-        h.addWidget(btn_set)
+        reading = QPushButton("阅读设置")
+        menu = QMenu(reading)
+        controls = QWidget()
+        controls.setLayout(self._build_reading_controls())
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(controls)
+        menu.addAction(action)
+        reading.setMenu(menu)
+        h.addWidget(reading)
+        self.btn_end = QPushButton("结束会议")
+        self.btn_end.setObjectName("ghost")
+        self.btn_end.clicked.connect(self.stopRequested)
+        self.btn_end.hide()
+        h.addWidget(self.btn_end)
         h.addWidget(self._build_action())
+        theater = QPushButton(ui_icon("view-floating-captions"), "悬浮字幕条")
+        theater.clicked.connect(self.theaterRequested)
+        h.addWidget(theater)
         return h
 
     def _card(
@@ -495,12 +537,9 @@ class ControlPanel(QWidget):
         f.setObjectName("card")
         # 卡片样式直接挂在自身上：放进 QScrollArea 后，祖先级 QSS 的
         # QFrame#card 规则在部分平台不生效，实测会出现"卡片透明"
-        f.setStyleSheet(
-            f"QFrame#card {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 12px; }}"
-        )
         lay = QVBoxLayout(f)
-        lay.setContentsMargins(12, 10, 12, 11)
-        lay.setSpacing(8)
+        lay.setContentsMargins(6, 5, 6, 5)
+        lay.setSpacing(4)
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(8)
@@ -577,15 +616,24 @@ class ControlPanel(QWidget):
         self.cmb_src.setAccessibleName("源语言")
         self.cmb_src.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_src.currentIndexChanged.connect(self._on_src)
-        self.lab_arrow = QLabel("→")
+        self.lab_arrow = QPushButton(ui_icon("swap-horizontal"), "")
+        self.lab_arrow.setToolTip("互换原文和译文语言")
+        self.lab_arrow.clicked.connect(self.swap_languages)
         self.lab_arrow.setObjectName("sub")
         self.cmb_dst = QComboBox()
         self.cmb_dst.setAccessibleName("目标语言")
         self.cmb_dst.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_dst.currentIndexChanged.connect(self._on_dst)
-        lang_row.addWidget(self.cmb_src, 1)
-        lang_row.addWidget(self.lab_arrow)
-        lang_row.addWidget(self.cmb_dst, 1)
+        src_column = QVBoxLayout()
+        src_column.addWidget(QLabel("原文语言"))
+        src_column.addWidget(self.cmb_src)
+        lang_row.addLayout(src_column, 1)
+        lang_row.addWidget(self.lab_arrow, 0, Qt.AlignBottom)
+        dst_column = QVBoxLayout()
+        self.target_label = QLabel("译文语言")
+        dst_column.addWidget(self.target_label)
+        dst_column.addWidget(self.cmb_dst)
+        lang_row.addLayout(dst_column, 1)
         lay.addLayout(lang_row)
 
         self.lab_engine = QLabel("")
@@ -594,38 +642,34 @@ class ControlPanel(QWidget):
         lay.addWidget(self.lab_engine)
         return card
 
-    def _model_choice(self, layout, title, choices, handler):
-        row = QHBoxLayout()
-        row.addWidget(QLabel(title))
+    def _model_choice(self, layout, title, groups, handler):
+        layout.addWidget(QLabel(title))
         combo = QComboBox()
-        combo.setAccessibleName(title + "引擎")
-        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setAccessibleName(title)
         combo.setObjectName("modelChoice")
-        combo.setPlaceholderText("未选用")
-        for label, key in choices:
-            combo.addItem(label, key)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        for name, choices in groups:
+            combo.addItem(name)
+            combo.model().item(combo.count() - 1).setEnabled(False)
+            for label, key in choices:
+                combo.addItem(label, key)
         combo.currentIndexChanged.connect(lambda _: handler(combo.currentData()))
-        row.addWidget(combo, 1)
-        layout.addLayout(row)
+        layout.addWidget(combo)
         return combo
 
-    def _build_local_card(self) -> QFrame:
+    def _build_engine_card(self) -> QFrame:
         self.local_mt_light = QLabel()
         self.local_mt_light.hide()
-        card, lay = self._card("本地模型", action=self.local_mt_light, icon="engine-local")
-        self.cmb_local_asr = self._model_choice(
-            lay, "识别", [(caps.label_of(key), key) for key in caps.LOCAL_ASR], self._on_engine)
-        self.cmb_local_mt = self._model_choice(
-            lay, "翻译", LOCAL_MT_CHOICES, self._on_local_mt)
-        return card
-
-    def _build_engine_card(self) -> QFrame:
-        card, lay = self._card("云端 API", icon="engine-cloud")
-        self.cmb_engine = self._model_choice(lay, "识别",
-            [(label, key) for label, key in ENGINE_CHOICES if key not in caps.LOCAL_ASR], self._on_engine)
-        self.cmb_mt = self._model_choice(lay, "翻译",
-            [(label, key) for label, key in caps.mt_choices() if key not in ("llamacpp", "passthrough")], self._on_mt)
-
+        card, lay = self._card("引擎", action=self.local_mt_light)
+        local_asr = [(caps.label_of(key), key) for key in caps.LOCAL_ASR]
+        cloud_asr = [(caps.ASR_CAPS[key].short, key) for _, key in ENGINE_CHOICES if key not in caps.LOCAL_ASR]
+        self.cmb_engine = self._model_choice(lay, "识别引擎",
+            [("本地", local_asr), ("云端", cloud_asr)], self._on_engine)
+        local_mt = [(label, "local/" + tag) for label, tag in LOCAL_MT_CHOICES]
+        cloud_mt = [(caps.MT_CAPS[key].short, key) for _, key in caps.mt_choices()
+                    if key not in ("llamacpp", "passthrough")]
+        self.cmb_mt = self._model_choice(lay, "翻译引擎",
+            [("本地", local_mt), ("云端", cloud_mt), ("其他", [("不翻译", "passthrough")])], self._choose_mt)
         # 用量：官方没有额度查询接口，这里显示的是本地累计的送检音频时长
         self.cloud_usage = QWidget()
         usage_row = QHBoxLayout(self.cloud_usage)
@@ -661,6 +705,9 @@ class ControlPanel(QWidget):
 
     def update_usage(self, text: str) -> None:
         self.lab_usage.setText(text)
+        if self.running:
+            seconds = max(0,int(time.perf_counter() - self.started_at))
+            self.elapsed.setText(f"{seconds//60:02}:{seconds%60:02}")
 
     def _build_action(self) -> QWidget:
         self.btn_start = QPushButton(ui_icon("session-start", "#ffffff"), "开始同传")
@@ -689,11 +736,9 @@ class ControlPanel(QWidget):
         return card
 
     def _build_stream(self) -> QFrame:
-        btn = QPushButton(ui_icon("view-floating-captions"), "悬浮字幕条")
-        btn.setToolTip("将字幕置顶在其他窗口上")
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.clicked.connect(self.theaterRequested.emit)
-        card, lay = self._card("实时字幕", action=btn)
+        card = QFrame()
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(2, 0, 2, 0)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.viewport().setAutoFillBackground(False)
@@ -716,7 +761,7 @@ class ControlPanel(QWidget):
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setWordWrap(True)
         self.stream.insertWidget(0, self.empty)
-        lay.addLayout(self._build_reading_controls())
+        self.stream.setSpacing(self.cfg.ui.stream_row_gap)
         return card
 
     def _build_reading_controls(self) -> QHBoxLayout:
@@ -767,10 +812,23 @@ class ControlPanel(QWidget):
         self.lab_lines.setMinimumWidth(26)
         h.addWidget(self.lab_lines)
 
+        h.addWidget(QLabel("段距"))
+        gap = QSlider(Qt.Horizontal)
+        gap.setAccessibleName("字幕段间距")
+        gap.setRange(0, 32)
+        gap.setFixedWidth(68)
+        gap.setValue(self.cfg.ui.stream_row_gap)
+        gap.valueChanged.connect(self._change_gap)
+        h.addWidget(gap)
         h.addStretch(1)
         return h
 
     # ------------------------------------------------------------------ 状态
+    def _change_gap(self, gap: int) -> None:
+        self.cfg.ui.stream_row_gap = gap
+        self.stream.setSpacing(gap)
+        self._save_ui()
+
     def _save_ui(self) -> None:
         """显示类设置延后落盘：拖滑块时不至于每一像素写一次 config.json。"""
         self._save_timer.start()
@@ -809,7 +867,7 @@ class ControlPanel(QWidget):
         if w < 80:
             w = 640
         # 减掉滚动条和右边距：宁可早切一行，也不要让 Qt 再折出第三行
-        return max(80, int(w) - 18)
+        return max(80, int(w) - 18 - 55)
 
     def _measure(self, px: int):
         font = QFont(self.font())
@@ -989,6 +1047,11 @@ class ControlPanel(QWidget):
         w = self._text_width()
         # 历史裁的是最早的块，剩余控件仍然承接这一行的末尾（包括独立译文）。
         for i, item in enumerate(items, start=len(src_chunks) - len(items)):
+            if i == 0:
+                seconds = max(0,int(self._row_clock.get(seg_id,self.started_at) - self.started_at))
+                item.timestamp.setText(f"{seconds//60:02}:{seconds%60:02}")
+            else:
+                item.timestamp.clear()
             item.set_source(
                 src_chunks[i] if i < len(src_chunks) else "",
                 placeholder=src_ph,
@@ -1079,6 +1142,19 @@ class ControlPanel(QWidget):
         for seg_id in dict.fromkeys([*self._src_raw, *self._dst_raw]):
             self._reflow(seg_id)
 
+    def transcript_row(self, row):
+        source = self._src_raw.get(row, ("",False))[0]
+        target = self._dst_raw.get(row, ("",False))[0]
+        if not target and source:
+            parts = self._dst_parts.get(row, {})
+            if parts:
+                units = live_caption_units(source,self.cfg)
+                target = " ".join(part.text for i,part in sorted(parts.items())
+                                  if i < len(units) and translation_fits(self.cfg,part.source,units[i]))
+        if not target and (paired := self._pairs.translations.get(row)):
+            target = paired.text
+        return source,target
+
     def _resize_blocks(self, seg_id: int, n: int) -> list[SegmentItem]:
         items = self._blocks.setdefault(seg_id, [])
         if len(items) < n:
@@ -1120,6 +1196,7 @@ class ControlPanel(QWidget):
                     if other is not None and not self._blocks.get(other):
                         self._retract(other)
                     self._blocks.pop(item.seg_id, None)
+                    self._row_clock.pop(item.seg_id,None)
                     self._src_raw.pop(item.seg_id, None)
                     self._dst_raw.pop(item.seg_id, None)
                     self._dst_parts.pop(item.seg_id, None)
@@ -1156,6 +1233,7 @@ class ControlPanel(QWidget):
         self._local_previews.drop(seg_id)
         for item in self._blocks.pop(seg_id, []):
             self._drop(item)
+        self._row_clock.pop(seg_id,None)
         self._src_raw.pop(seg_id, None)
         self._dst_raw.pop(seg_id, None)
         self._dst_cover.pop(seg_id, None)
@@ -1319,14 +1397,14 @@ class ControlPanel(QWidget):
         self.lab_lines.setText(f"{self.block_lines} 行")
 
     def _sync_engine_choices(self) -> None:
-        model = self.cfg.local_mt.model if self.cfg.mt.provider == "llamacpp" else None
-        if model and self.cmb_local_mt.findData(model) < 0:
-            self.cmb_local_mt.blockSignals(True)
-            self.cmb_local_mt.addItem(model, model)
-            self.cmb_local_mt.blockSignals(False)
-        for combo, provider in ((self.cmb_engine, self.cfg.asr.provider),
-                                (self.cmb_local_asr, self.cfg.asr.provider),
-                                (self.cmb_mt, self.cfg.mt.provider), (self.cmb_local_mt, model)):
+        self.cmb_mt.blockSignals(True)
+        for tag in dict.fromkeys((*self.cfg.local_mt.profiles, self.cfg.local_mt.model)):
+            key = "local/" + tag
+            if tag and self.cmb_mt.findData(key) < 0:
+                self.cmb_mt.insertItem(self.cmb_mt.findText("云端"),tag,key)
+        mt = ("local/" + self.cfg.local_mt.model
+              if self.cfg.mt.provider == "llamacpp" else self.cfg.mt.provider)
+        for combo, provider in ((self.cmb_engine,self.cfg.asr.provider), (self.cmb_mt,mt)):
             combo.blockSignals(True)
             combo.setCurrentIndex(combo.findData(provider))
             combo.blockSignals(False)
@@ -1431,6 +1509,7 @@ class ControlPanel(QWidget):
         is_asr = self.cfg.mode == "asr"
         self.lab_arrow.setVisible(not is_asr)
         self.cmb_dst.setVisible(not is_asr)
+        self.target_label.setVisible(not is_asr)
         if is_asr:
             self.cfg.mt.target_lang = src
 
@@ -1440,14 +1519,12 @@ class ControlPanel(QWidget):
         builtin = caps.has_builtin_translation(provider)
         can_pick = not builtin
         self.cmb_mt.setEnabled(can_pick)
-        self.cmb_local_mt.setEnabled(can_pick)
         self.cloud_usage.setVisible(provider not in caps.LOCAL_ASR)
         self.cmb_mt.setToolTip(
             "当前识别引擎自带译文，翻译引擎不生效"
             if builtin
             else ("翻译模型将在同传模式下使用" if self.cfg.mode == "asr" else "")
         )
-        self.cmb_local_mt.setToolTip(self.cmb_mt.toolTip())
         # 设置页把翻译层改成"不翻译"时，上面可能已经把模式掰回识别，
         # 按钮文案要跟着变，否则会显示"开始同传"却只做识别。
         if not self.running:
@@ -1488,6 +1565,7 @@ class ControlPanel(QWidget):
                 self.cfg.ui.last_target_lang = self.cfg.mt.target_lang
         self.cmb_dst.blockSignals(False)
         self.cmb_dst.setEnabled(bool(targets))
+        self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider, src, self.cfg.mt.target_lang))
 
     def _on_engine(self, val: str) -> None:
         if not val or val == self.cfg.asr.provider:
@@ -1499,11 +1577,16 @@ class ControlPanel(QWidget):
         self._fill_langs()
         self.engineChanged.emit()
 
-    def _on_local_mt(self, model: str) -> None:
-        if model:
+    def _choose_mt(self, choice: str) -> None:
+        if not choice:
+            return
+        if choice.startswith("local/"):
+            model = choice.removeprefix("local/")
             changed = self.cfg.local_mt.model != model
             self.cfg.local_mt.model = model
             self._on_mt("llamacpp", model_changed=changed)
+        else:
+            self._on_mt(choice)
 
     def _on_mt(self, val: str, *, model_changed: bool = False) -> None:
         if not val or (val == self.cfg.mt.provider and not model_changed):
@@ -1525,7 +1608,7 @@ class ControlPanel(QWidget):
         # 选中态不会自己变——不补这一下，面板上显示的还是上一个模式。
         (self.btn_mode_asr if mode == "asr" else self.btn_mode_interp).setChecked(True)
         self._fill_langs()
-        self.btn_start.setText(("停止" if self.running else "开始") + self._verb())
+        self.btn_start.setText(("暂停" if self.running else "开始") + self._verb())
         self.modeChanged.emit()
 
     def toggle_mode(self) -> bool:
@@ -1561,7 +1644,7 @@ class ControlPanel(QWidget):
             self.cfg.mt.source_lang, self.cfg.mt.target_lang = dst, src
             self.cfg.ui.last_target_lang = self.cfg.mt.target_lang
         self._fill_langs()
-        self.btn_start.setText(("停止" if self.running else "开始") + self._verb())
+        self.btn_start.setText(("暂停" if self.running else "开始") + self._verb())
         self.modeChanged.emit()
         return True
 
@@ -1579,6 +1662,8 @@ class ControlPanel(QWidget):
         code = self.cmb_dst.currentData()
         if code:
             self.cfg.mt.target_lang = code
+        self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider,
+                                                             self.cfg.mt.source_lang, self.cfg.mt.target_lang))
         self._apply_mode()
 
     def _apply_mode(self, silent: bool = False) -> None:
@@ -1637,19 +1722,25 @@ class ControlPanel(QWidget):
 
     def _on_action(self) -> None:
         if self.running:
-            self.stopRequested.emit()
+            self.pauseRequested.emit()
         else:
             self.startRequested.emit()
 
     def set_busy(self, text: str) -> None:
+        self.btn_end.setEnabled(False)
         self.btn_start.setEnabled(False)
         self.btn_start.setIcon(ui_icon("status-working", disabled="#2155c3"))
         self.btn_start.setText(text)
 
     def set_running(self, running: bool, note: str = "") -> None:
-        self.btn_start.setIcon(ui_icon("session-stop" if running else "session-start", "#ffffff"))
+        foreground = self.property("onAccent") or "#ffffff"
+        self.btn_start.setIcon(ui_icon("session-pause" if running else "session-start", foreground))
         self.running = running
-        self.btn_start.setText(("停止" if running else "开始") + self._verb())
+        if not running:
+            self.elapsed.clear()
+        self.btn_end.setVisible(running)
+        self.btn_end.setEnabled(True)
+        self.btn_start.setText(("暂停" if running else "开始") + self._verb())
         self.btn_start.setObjectName("danger" if running else "primary")
         self.btn_start.style().unpolish(self.btn_start)
         self.btn_start.style().polish(self.btn_start)
@@ -1684,6 +1775,8 @@ class ControlPanel(QWidget):
             if self._order.stale_source(ev.seg_id, ev.meta):
                 return
             # final 可能是"占位"（云端真 final 还没回来），压暗一档区分
+            onset = ev.meta.get("t_onset",ev.t)
+            self._row_clock[ev.seg_id] = min(onset,self._row_clock.get(ev.seg_id,onset))
             prev_src = self._src_raw.get(ev.seg_id, ("", False))[0]
             if uses_local_mt(self.cfg):
                 if self.cfg.asr.provider == "google" and ev.kind == "final" and not ev.meta.get("placeholder"):
@@ -1913,6 +2006,7 @@ class ControlPanel(QWidget):
             w.deleteLater()
         self._flat.clear()
         self._blocks.clear()
+        self._row_clock.clear()
         self._src_raw.clear()
         self._dst_raw.clear()
         self._mt_preview = None

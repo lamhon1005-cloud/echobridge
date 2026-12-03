@@ -39,6 +39,8 @@ from PySide6.QtWidgets import (
 
 from .. import capabilities as caps
 from ..config import TencentMtConfig, AppConfig, LOCAL_MT_FILES, LOCAL_MT_MODELS, LocalMtConfig
+from .appearance import AppearanceControls, Choices, apply, colors
+from .icon_library import ui_icon
 from .background import run_background
 from .engines import ENGINE_CHOICES
 from .google_options import (
@@ -92,12 +94,6 @@ class SettingsDialog(QDialog):
         self.navigation.setIndentation(14)
         self.navigation.setFixedWidth(196)
         self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.navigation.setStyleSheet("""
-            QTreeWidget { background: white; color: #53637a; border: 1px solid #dce4ef;
-                          border-radius: 10px; padding: 6px; }
-            QTreeWidget::item { min-height: 30px; padding-left: 3px; }
-            QTreeWidget::item:selected { background: #e6efff; color: #174ba8; border-radius: 5px; }
-        """)
         columns.addWidget(self.navigation)
         self.pages = QStackedWidget()
         columns.addWidget(self.pages, 1)
@@ -112,6 +108,10 @@ class SettingsDialog(QDialog):
         self._add_page("rumble2_flash", self._card_local_rumble())
         self._add_page("local_mt", self._card_local_mt())
         self._add_page("overlay", self._card_overlay())
+        card, layout = self._card("外观")
+        self.appearance = AppearanceControls(cfg.ui)
+        layout.addWidget(self.appearance)
+        self._add_page("appearance", card)
         self._build_navigation()
 
         footer = QHBoxLayout()
@@ -140,8 +140,17 @@ class SettingsDialog(QDialog):
         # 下拉弹层是独立窗口，全局 QSS 里的 QComboBox QAbstractItemView 匹配不到，
         # 必须逐个把样式挂到 view 上，否则还是系统的半透明浮层
         style_all_combos(self)
+        apply(self,colors(cfg.ui))
+        self.appearance.edited.connect(self.preview_appearance)
+        self._baseline = deepcopy(cfg)
+        self._collect(self._baseline)
 
     # ------------------------------------------------------------------ 卡片
+    def preview_appearance(self):
+        draft = replace(self.cfg.ui)
+        self.appearance.collect(draft)
+        apply(self,colors(draft))
+
     def _add_page(self, key, card):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -186,6 +195,10 @@ class SettingsDialog(QDialog):
                 self._nav_item(cloud_mt, caps.MT_CAPS[key].short, "mt", key)
         self._nav_item(self.navigation, "本地运行设置", "shared")
         self._nav_item(self.navigation, "字幕条", "overlay")
+        self._nav_item(self.navigation, "外观", "appearance")
+        for item, name in ((recognition,"local-recognition"), (self._translation_group,"local-translation"),
+                           (cloud_asr,"cloud-recognition"), (cloud_mt,"cloud-translation")):
+            item.setIcon(0,ui_icon(name, "#78827c"))
 
     def _add_translation_tag(self, tag):
         self._nav_item(self._translation_group, tag, "local_mt", tag)
@@ -217,9 +230,6 @@ class SettingsDialog(QDialog):
         f.setObjectName("card")
         # 卡片样式直接挂在自身上：放进 QScrollArea 后，祖先级 QSS 的
         # QFrame#card 规则在部分平台不生效，实测会出现"卡片透明"
-        f.setStyleSheet(
-            "QFrame#card { background: #ffffff; border: 1px solid #e6e9ef; border-radius: 12px; }"
-        )
         lay = QVBoxLayout(f)
         lay.setContentsMargins(14, 12, 14, 14)
         lay.setSpacing(8)
@@ -582,9 +592,7 @@ class SettingsDialog(QDialog):
         card, form = self._local_form("本地运行设置")
         self.ed_local_root = QLineEdit()
         form.addRow("识别部署目录", self._path_field(self.ed_local_root, directory=True))
-        self.local_parallel = QComboBox()
-        self.local_parallel.addItem("1 · 识别与翻译依次运行", False)
-        self.local_parallel.addItem("2 · 允许识别与翻译同时运行", True)
+        self.local_parallel = Choices([("依次运行",False),("同时运行",True)],False)
         form.addRow("本地推理并发", self.local_parallel)
         self.ed_llama_bin = QLineEdit()
         self.ed_llama_bin.setPlaceholderText("<识别部署目录>/llamacpp-ab/llama-bin/llama-server.exe")
@@ -767,7 +775,7 @@ class SettingsDialog(QDialog):
 
         # 实时样品：改上面任一滑块立刻反映出来，不用跑去屏幕上试
         self.preview = SubtitlePreview()
-        lay.addWidget(self.preview)
+        lay.insertWidget(1,self.preview)
         for w in (
             self.sld_ov_width, self.sld_ov_height, self.sld_ov_src_font, self.sld_ov_font,
             self.sld_ov_opacity, self.sld_ov_rows, self.sld_ov_gap,
@@ -1177,6 +1185,7 @@ class SettingsDialog(QDialog):
 
     # ------------------------------------------------------------------ 保存
     def _collect(self, cfg: AppConfig) -> None:
+        self.appearance.collect(cfg.ui)
         cfg.baidu.app_id = self.ed_appid.text().strip()
         cfg.baidu.api_key = self.ed_apikey.text().strip()
         cfg.baidu.secret_key = self.ed_secret.text().strip()
@@ -1255,6 +1264,20 @@ class SettingsDialog(QDialog):
     def _save(self) -> None:
         cfg = deepcopy(self.cfg)
         self._collect(cfg)
+        if cfg.ui.appearance_mode == "time" and cfg.ui.day_start == cfg.ui.night_start:
+            QMessageBox.warning(self,"无法保存","白天和夜晚的开始时间需要不同。")
+            return
+        if replace(cfg,ui=self._baseline.ui) == self._baseline and cfg.ui != self._baseline.ui:
+            updated = replace(self.cfg,ui=cfg.ui)
+            try:
+                updated.save()
+            except OSError as exc:
+                QMessageBox.warning(self,"保存失败",str(exc))
+                return
+            self.cfg.ui = cfg.ui
+            self.saved.emit()
+            self.accept()
+            return
         external_mt = cfg.mode != "asr" and not caps.has_builtin_translation(cfg.asr.provider)
         # 简单自检：选了需要账号的路径却没填账号，直接拦下
         if cfg.asr.provider == "aliyun" and not cfg.aliyun.ready():
