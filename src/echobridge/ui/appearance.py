@@ -76,6 +76,11 @@ def colors(ui):
     return dark, accent.name()
 
 
+def _mix(base, tint, fraction):
+    channels = zip(QColor(base).getRgb()[:3], QColor(tint).getRgb()[:3])
+    return QColor(*(round(a + (b - a) * fraction) for a, b in channels)).name()
+
+
 def apply(window, mode):
     dark, accent = mode
     bg, rail, text, sub, border, selected = (
@@ -85,6 +90,12 @@ def apply(window, mode):
     light = sum(w * (v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4)
                 for v,w in zip(rgb,(.2126,.7152,.0722))) > .179
     on_accent = "#000000" if light else "#ffffff"
+    canvas = _mix(bg, rail, .62)
+    edge = _mix(bg, border, .68)
+    hover = _mix(bg, sub, .09)
+    halo = _mix(bg, sub, .16)
+    focus = _mix(border, text, .48)
+    primary_hover = _mix(accent, "#ffffff" if light else "#000000", .12)
     window.setProperty("onAccent", on_accent)
     pal = window.palette()
     for role, value in ((QPalette.Window,bg),(QPalette.Base,bg),(QPalette.Button,rail),
@@ -94,8 +105,12 @@ def apply(window, mode):
     window.setPalette(pal)
     window.setStyleSheet(f"""
     QWidget#root,QFrame#card,QMenu,QMenu QWidget {{background:{bg};color:{text};}}
+    QWidget#root[captionWorkspace="true"] {{background:{canvas};}}
     QWidget#rail,QWidget#rail QFrame#card {{background:{rail};}}
-    QWidget#rail {{border-right:1px solid {border};}}
+    QFrame#captionSurface {{background:{bg};border:1px solid {edge};border-radius:12px;}}
+    QFrame#metrics {{background:transparent;}}
+    QMenu#readingMenu {{background:{bg};border:1px solid {border};border-radius:9px;padding:3px;}}
+    QPushButton#readingOptions::menu-indicator {{image:none;width:0;height:0;}}
     QLabel,QCheckBox,QGroupBox {{color:{text};}}
     QLabel#title {{font-size:21px;font-weight:650;}}
     QLabel#sub,QLabel#metricUnit,QLabel#itemSrc,QLabel#emptyState {{color:{sub};}}
@@ -106,9 +121,13 @@ def apply(window, mode):
     QLabel#modeError {{color:{'#f7b5a5' if dark else '#963c24'};}}
     QPushButton,QComboBox,QLineEdit,QSpinBox,QDoubleSpinBox,QTimeEdit {{
       color:{text};background:{bg};border:1px solid {border};border-radius:6px;padding:5px 8px;}}
-    QPushButton:hover,QComboBox:focus,QLineEdit:focus {{border-color:{sub};}}
-    QPushButton:checked {{background:{selected};border-color:{accent};font-weight:600;}}
+    QPushButton:enabled:hover,QComboBox:enabled:hover {{border-color:{border};
+      background:qradialgradient(cx:0.5,cy:0.5,radius:0.78,fx:0.5,fy:0.5,
+                                 stop:0 {hover},stop:0.72 {hover},stop:1 {halo});}}
+    QPushButton:checked,QPushButton:checked:hover {{background:{selected};border-color:{border};font-weight:600;}}
+    QPushButton:focus,QComboBox:focus,QLineEdit:focus {{border-color:{focus};}}
     QPushButton#primary,QPushButton#danger {{background:{accent};color:{on_accent};font-weight:600;}}
+    QPushButton#primary:enabled:hover,QPushButton#danger:enabled:hover {{background:{primary_hover};}}
     QPushButton:disabled,QComboBox:disabled {{color:{sub};background:{rail};}}
     QComboBox::drop-down {{border:none;width:19px;}}
     QComboBox {{padding-right:20px;}}
@@ -125,11 +144,29 @@ def apply(window, mode):
     QSlider::sub-page:horizontal {{background:{accent};}}
     QSlider::handle:horizontal {{background:{bg};border:2px solid {accent};width:12px;margin:-5px 0;border-radius:7px;}}
     """)
-    from .icon_library import themed_button_icons
+    from .icon_library import themed_button_icons, ui_icon
     themed_button_icons(window, sub, on_accent)
     from PySide6.QtWidgets import QComboBox
     for combo in window.findChildren(QComboBox):
-        combo.view().setStyleSheet(f"QAbstractItemView {{background:{bg};color:{text};border:1px solid {border};selection-background-color:{selected};selection-color:{text};}} QAbstractItemView::item {{min-height:28px;}}")
+        popup_style = f"""
+            QAbstractItemView {{background:{bg};color:{text};border:1px solid {border};
+                selection-background-color:{selected};selection-color:{text};}}
+            QAbstractItemView::item {{min-height:28px;}}
+        """
+        if combo.objectName() == "modelChoice":
+            popup_style += f"""
+                QAbstractItemView {{padding:4px;}}
+                QAbstractItemView::item {{padding:2px 12px;border-radius:4px;}}
+                QAbstractItemView::item:disabled {{padding-left:5px;background:{rail};color:{sub};}}
+            """
+            for row in range(combo.count()):
+                item = combo.model().item(row)
+                if not item.isEnabled():
+                    item.setBackground(QColor(rail))
+                    item.setForeground(QColor(sub))
+                    if icon := item.data(Qt.UserRole + 1):
+                        item.setIcon(ui_icon(icon, sub, disabled=sub))
+        combo.view().setStyleSheet(popup_style)
         popup = combo.view().window()
         if popup is not window:
             popup.setPalette(pal)

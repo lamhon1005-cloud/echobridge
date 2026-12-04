@@ -91,6 +91,8 @@ class SettingsDialog(QDialog):
         self.navigation = QTreeWidget()
         self.navigation.setAccessibleName("设置栏目")
         self.navigation.setHeaderHidden(True)
+        self.navigation.setExpandsOnDoubleClick(False)
+        self.navigation.itemClicked.connect(self._toggle_group)
         self.navigation.setIndentation(14)
         self.navigation.setFixedWidth(196)
         self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -170,6 +172,10 @@ class SettingsDialog(QDialog):
         item.setToolTip(0, label)
         self._nav_items[page, model] = item
         return item
+
+    def _toggle_group(self, item, column):
+        if item.childCount():
+            item.setExpanded(not item.isExpanded())
 
     def _build_navigation(self):
         def group(label, expanded=False):

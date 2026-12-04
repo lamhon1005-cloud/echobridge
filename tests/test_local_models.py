@@ -42,6 +42,9 @@ def test_homepage_routes_and_local_settings(monkeypatch, tmp_path):
     cfg = AppConfig.from_dict({"asr": {"provider": "google"}, "mt": {"provider": "baidu"}})
     panel = ControlPanel(cfg)
     assert not panel.cmb_engine.model().item(panel.cmb_engine.findText("本地")).isEnabled()
+    for combo in (panel.cmb_engine, panel.cmb_mt):
+        for label in ("本地", "云端"):
+            assert not combo.itemIcon(combo.findText(label)).isNull()
     assert panel.cmb_mt.findData("llamacpp") < 0
     assert panel.cmb_engine.findData("qwen3_asr") >= 0
 
@@ -70,14 +73,24 @@ def test_homepage_routes_and_local_settings(monkeypatch, tmp_path):
 
     dlg = SettingsDialog(cfg)
     dlg.show()
+    from PySide6.QtCore import Qt, QPoint
+    from PySide6.QtTest import QTest
+
+    group = dlg._nav_items["local_mt", cfg.local_mt.model].parent()
+    dlg.navigation.scrollToItem(group)
+    app.processEvents()
+    rect = dlg.navigation.visualItemRect(group)
+    arrow = QPoint(rect.left() - dlg.navigation.indentation() // 2, rect.center().y())
+    for pos in (rect.center(), rect.center(), arrow, arrow):
+        expanded = group.isExpanded()
+        QTest.mouseClick(dlg.navigation.viewport(), Qt.LeftButton, pos=pos)
+        assert group.isExpanded() != expanded
 
     def open_page(page, model=""):
         item = dlg._nav_items[page, model]
         if item.parent():
             item.parent().setExpanded(True)
         dlg.navigation.scrollToItem(item)
-        from PySide6.QtCore import Qt
-        from PySide6.QtTest import QTest
         QTest.mouseClick(dlg.navigation.viewport(), Qt.MouseButton.LeftButton,
                          pos=dlg.navigation.visualItemRect(item).center())
         assert dlg.navigation.currentItem() is item

@@ -25,12 +25,14 @@ from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QMenu, QWidgetAction,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -432,6 +434,7 @@ class ControlPanel(QWidget):
         self._sealed: set[int] = set()
 
         self.setObjectName("root")
+        self.setProperty("captionWorkspace", True)
         self.setWindowTitle(PANEL_TITLE)
         self.setStyleSheet(PANEL_QSS)
         self.resize(1060, 690)
@@ -511,7 +514,9 @@ class ControlPanel(QWidget):
         h.addWidget(self.elapsed)
         h.addStretch(1)
         reading = QPushButton("阅读设置")
+        reading.setObjectName("readingOptions")
         menu = QMenu(reading)
+        menu.setObjectName("readingMenu")
         controls = QWidget()
         controls.setLayout(self._build_reading_controls())
         action = QWidgetAction(menu)
@@ -647,10 +652,19 @@ class ControlPanel(QWidget):
         combo = QComboBox()
         combo.setAccessibleName(title)
         combo.setObjectName("modelChoice")
+        combo.setItemDelegate(QStyledItemDelegate(combo))
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for name, choices in groups:
             combo.addItem(name)
-            combo.model().item(combo.count() - 1).setEnabled(False)
+            heading = combo.model().item(combo.count() - 1)
+            heading.setFlags(Qt.ItemFlag.NoItemFlags)
+            font = combo.font()
+            font.setBold(True)
+            heading.setFont(font)
+            icon = {"本地": "engine-local", "云端": "engine-cloud"}.get(name)
+            if icon:
+                heading.setIcon(ui_icon(icon))
+                heading.setData(icon, Qt.UserRole + 1)
             for label, key in choices:
                 combo.addItem(label, key)
         combo.currentIndexChanged.connect(lambda _: handler(combo.currentData()))
@@ -719,7 +733,7 @@ class ControlPanel(QWidget):
 
     def _build_metrics(self) -> QFrame:
         card = QFrame()
-        card.setObjectName("card")
+        card.setObjectName("metrics")
         row = QHBoxLayout(card)
         row.setContentsMargins(12, 7, 12, 7)
         row.setSpacing(10)
@@ -737,8 +751,9 @@ class ControlPanel(QWidget):
 
     def _build_stream(self) -> QFrame:
         card = QFrame()
+        card.setObjectName("captionSurface")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(2, 0, 2, 0)
+        lay.setContentsMargins(9, 7, 9, 7)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.viewport().setAutoFillBackground(False)
@@ -764,64 +779,48 @@ class ControlPanel(QWidget):
         self.stream.setSpacing(self.cfg.ui.stream_row_gap)
         return card
 
-    def _build_reading_controls(self) -> QHBoxLayout:
-        h = QHBoxLayout()
-        h.setSpacing(4)
+    def _build_reading_controls(self) -> QGridLayout:
+        grid = QGridLayout()
+        grid.setContentsMargins(12, 10, 12, 10)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
 
         # 主界面字幕流的阅读设置。
-        def font_control(title: str):
+        def control(row, title, minimum, maximum):
             label = QLabel(title)
             label.setObjectName("sub")
-            h.addWidget(label)
+            grid.addWidget(label, row, 0)
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setAccessibleName(title)
-            slider.setRange(11, 40)
-            slider.setMinimumWidth(36)
-            slider.setMaximumWidth(96)
-            h.addWidget(slider, 1)
+            slider.setRange(minimum, maximum)
+            slider.setFixedWidth(116)
+            grid.addWidget(slider, row, 1)
             value = QLabel()
             value.setObjectName("sub")
-            value.setMinimumWidth(20)
-            value.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            h.addWidget(value)
+            value.setMinimumWidth(34)
+            value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            grid.addWidget(value, row, 2)
             return slider, value
 
-        self.sld_source_font, self.lab_source_font = font_control("原文字号")
-        self.sld_stream_font, self.lab_stream_font = font_control("译文字号")
+        self.sld_source_font, self.lab_source_font = control(0, "原文字号", 11, 40)
+        self.sld_stream_font, self.lab_stream_font = control(1, "译文字号", 11, 40)
         self.sld_source_font.valueChanged.connect(self._on_stream_font)
         self.sld_stream_font.valueChanged.connect(self._on_stream_font)
-        h.addSpacing(4)
-        lab_lines = QLabel("分块")
-        lab_lines.setObjectName("sub")
-        h.addWidget(lab_lines)
-        self.sld_lines = QSlider(Qt.Orientation.Horizontal)
+        self.sld_lines, self.lab_lines = control(2, "分块行数", 1, 6)
         self.sld_lines.setAccessibleName("无标点字幕的每块行数")
-        self.sld_lines.setRange(1, 6)
-        self.sld_lines.setSingleStep(1)
-        self.sld_lines.setMinimumWidth(36)
-        self.sld_lines.setMaximumWidth(64)
         self.sld_lines.setToolTip(
             "没有标点的一长串，每块最多几行——正常句子是完整一块，多高都不拆。\n"
             "每个字幕块固定装一句（iTour 口径）：行只在真句末换行，块边界就落在句号上。\n"
             "只改界面怎么排，识别和翻译完全不受影响。"
         )
         self.sld_lines.valueChanged.connect(self._on_block_lines)
-        h.addWidget(self.sld_lines, 1)
-        self.lab_lines = QLabel(f"{self.block_lines} 行")
-        self.lab_lines.setObjectName("sub")
-        self.lab_lines.setMinimumWidth(26)
-        h.addWidget(self.lab_lines)
-
-        h.addWidget(QLabel("段距"))
-        gap = QSlider(Qt.Horizontal)
-        gap.setAccessibleName("字幕段间距")
-        gap.setRange(0, 32)
-        gap.setFixedWidth(68)
+        self.lab_lines.setText(f"{self.block_lines} 行")
+        gap, gap_value = control(3, "字幕段间距", 0, 32)
+        gap.valueChanged.connect(lambda px: gap_value.setText(f"{px} px"))
         gap.setValue(self.cfg.ui.stream_row_gap)
+        gap_value.setText(f"{gap.value()} px")
         gap.valueChanged.connect(self._change_gap)
-        h.addWidget(gap)
-        h.addStretch(1)
-        return h
+        return grid
 
     # ------------------------------------------------------------------ 状态
     def _change_gap(self, gap: int) -> None:
