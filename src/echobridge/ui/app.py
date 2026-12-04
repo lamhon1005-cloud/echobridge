@@ -12,7 +12,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -51,7 +51,6 @@ class Application:
         # 全局装上：滚轮别把下拉/数字框的值滚歪了
         install_wheel_guard(self.app)
         self.app.setApplicationName("EchoBridge")
-        self.app.setWindowIcon(QIcon(str(Path(__file__).with_name("echobridge-mono.png"))))
         self.app.setApplicationVersion(__version__)
         from .. import providers
 
@@ -152,6 +151,13 @@ class Application:
     def _update_theme(self):
         mode = appearance.colors(self.cfg.ui)
         if mode != self._theme:
+            dark, _ = mode
+            if self._theme is None or dark != self._theme[0]:
+                filename = "echobridge-mono.png" if dark else "echobridge.png"
+                icon = QIcon(str(Path(__file__).with_name(filename)))
+                self.app.setWindowIcon(icon)
+                logo = self.panel.brand_logo
+                logo.setPixmap(icon.pixmap(QSize(30, 30), logo.devicePixelRatioF()))
             self._theme = mode
             appearance.apply(self.panel,mode)
             for dialog in (self.history, getattr(self,"settings_dialog",None), getattr(self,"quota_dialog",None)):
