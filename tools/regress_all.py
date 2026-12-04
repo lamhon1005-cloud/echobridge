@@ -304,9 +304,11 @@ def t_ui_panel(ctx):
     retain = a.panel.retain
     truth(history.parentWidget() is retain.parentWidget() and retain.x() > history.geometry().right(),
           "保存开关应位于会议记录右侧")
-    truth(history.mapToGlobal(history.rect().topLeft()).y() >
-          buttons["运行日志"].mapToGlobal(buttons["运行日志"].rect().bottomLeft()).y(),
-          "会议记录应在导航栏最下方")
+    eq(retain.text(), "启用", "会议记录开关文案")
+    engine_card = a.panel.cmb_engine.parentWidget()
+    rail_layout = engine_card.parentWidget().layout()
+    eq(rail_layout.indexOf(history.parentWidget()), rail_layout.indexOf(engine_card) + 1,
+       "会议管理应紧接引擎")
     reading = buttons["阅读设置"]
     truth(reading.parentWidget() is a.panel.m_e2e.parentWidget() and
           reading.x() > a.panel.m_e2e.geometry().right(), "阅读设置应位于延迟指标行右端")

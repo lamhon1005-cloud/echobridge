@@ -108,7 +108,7 @@ class MeetingHistory(QDialog):
         self.slider.setValue(0)
         if not item:
             self.title.setText("会议记录")
-            self.text.setPlainText("暂无会议记录。在同传面板开启「保存会议记录」后开始一场会议。")
+            self.text.setPlainText("暂无会议记录。在主窗口左侧的「会议管理」中勾选「启用」，即可保存下一场会议的记录。")
             return
         path = Path(item.data(Qt.UserRole))
         try:
