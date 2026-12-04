@@ -295,9 +295,18 @@ def t_ui_panel(ctx):
     for need in ("开始", "日志", "阅读设置", "悬浮字幕", "额度"):
         truth(any(need in t for t in buttons), f"缺少按钮「{need}」")
     start = a.panel.btn_start.geometry()
-    floating = buttons["悬浮字幕"].geometry()
-    eq((start.top(), start.bottom()), (floating.top(), floating.bottom()), "顶部两个操作应等高对齐")
+    theater = buttons["悬浮字幕"]
+    floating = theater.geometry()
+    eq((start.top(), start.size()), (floating.top(), floating.size()), "顶部两个操作应等大对齐")
+    eq(a.panel.btn_start.font(), theater.font(), "顶部两个操作字体应一致")
     truth(start.left() > floating.right(), "开始按钮应位于悬浮字幕右边")
+    history = buttons["会议记录"]
+    retain = a.panel.retain
+    truth(history.parentWidget() is retain.parentWidget() and retain.x() > history.geometry().right(),
+          "保存开关应位于会议记录右侧")
+    truth(history.mapToGlobal(history.rect().topLeft()).y() >
+          buttons["运行日志"].mapToGlobal(buttons["运行日志"].rect().bottomLeft()).y(),
+          "会议记录应在导航栏最下方")
     reading = buttons["阅读设置"]
     truth(reading.parentWidget() is a.panel.m_e2e.parentWidget() and
           reading.x() > a.panel.m_e2e.geometry().right(), "阅读设置应位于延迟指标行右端")

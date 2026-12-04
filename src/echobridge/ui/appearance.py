@@ -117,7 +117,6 @@ def apply(window, mode):
     QLabel#cardTitle,QLabel#metricValue {{font-weight:600;}}
     QLabel#metricUnit,QWidget#rail QLabel {{font-size:12px;}}
     QWidget#rail QLabel#title {{font-size:21px;}}
-    QLabel#currentPage {{background:{selected};border-radius:5px;padding:4px 8px;font-weight:600;}}
     QLabel#modeError {{color:{'#f7b5a5' if dark else '#963c24'};}}
     QPushButton,QComboBox,QLineEdit,QSpinBox,QDoubleSpinBox,QTimeEdit {{
       color:{text};background:{bg};border:1px solid {border};border-radius:6px;padding:5px 8px;}}

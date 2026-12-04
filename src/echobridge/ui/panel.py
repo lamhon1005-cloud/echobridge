@@ -20,7 +20,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QFont, QFontMetrics, QPalette
+from PySide6.QtGui import QFont, QFontMetrics, QIcon, QPalette
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QMenu, QWidgetAction,
     QComboBox,
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QStyle,
+    QStyleOptionButton,
     QStyleOptionComboBox,
     QStylePainter,
     QStyledItemDelegate,
@@ -312,6 +313,28 @@ class SegmentItem(QWidget):
         self._style_dst()
 
 
+class SidebarLinkButton(QPushButton):
+    """将图标和汉字的可见字形对齐在同一条水平中线上。"""
+
+    def paintEvent(self, event):
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        text = self.text()
+        option.text, option.icon = "", QIcon()
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.CE_PushButton, option)
+        ink = self.fontMetrics().tightBoundingRect(text)
+        size = self.iconSize()
+        gap = 6
+        left = (self.width() - size.width() - gap - ink.width()) // 2
+        icon_rect = QRect(QPoint(left, (self.height() - size.height()) // 2), size)
+        mode = QIcon.Normal if self.isEnabled() else QIcon.Disabled
+        self.icon().paint(painter, icon_rect, Qt.AlignCenter, mode)
+        painter.setPen(option.palette.buttonText().color())
+        baseline = (self.height() - ink.height()) // 2 - ink.top()
+        painter.drawText(QPoint(left + size.width() + gap - ink.left(), baseline), text)
+
+
 class LanguageComboBox(QComboBox):
     """将当前语言相对整个框居中，保留原生下拉按钮和键盘操作。"""
 
@@ -481,17 +504,6 @@ class ControlPanel(QWidget):
         brand.addWidget(title)
         brand.addStretch()
         lv.addLayout(brand)
-        current_page = QLabel("同传面板")
-        current_page.setObjectName("currentPage")
-        lv.addWidget(current_page)
-        history = QPushButton(ui_icon("view-history"), "会议记录")
-        history.clicked.connect(self.historyRequested)
-        lv.addWidget(history)
-        self.retain = QCheckBox("保存会议记录")
-        self.retain.setChecked(cfg.ui.retain_meetings)
-        self.retain.setToolTip("开启后从下一场开始留存，关闭会取消本场留存。")
-        self.retain.toggled.connect(self.retentionChanged)
-        lv.addWidget(self.retain)
         lv.addWidget(self._build_audio_card())
         lv.addWidget(self._build_mode_card())
         lv.addWidget(self._build_language_card())
@@ -500,10 +512,23 @@ class ControlPanel(QWidget):
         links = QHBoxLayout()
         for icon, text, signal in (("view-log", "运行日志", self.logRequested),
                                    ("app-settings", "设置", self.settingsRequested)):
-            button = QPushButton(ui_icon(icon), text)
+            button = SidebarLinkButton(ui_icon(icon), text)
+            button.setIconSize(QSize(16, 16))
             button.clicked.connect(signal)
-            links.addWidget(button)
+            links.addWidget(button, 1)
         lv.addLayout(links)
+        meetings, meeting_layout = self._card("会议管理")
+        meeting_actions = QHBoxLayout()
+        history = QPushButton(ui_icon("view-history"), "会议记录")
+        history.clicked.connect(self.historyRequested)
+        meeting_actions.addWidget(history, 1)
+        self.retain = QCheckBox("保存会议记录")
+        self.retain.setChecked(cfg.ui.retain_meetings)
+        self.retain.setToolTip("开启后从下一场开始留存，关闭会取消本场留存。")
+        self.retain.toggled.connect(self.retentionChanged)
+        meeting_actions.addWidget(self.retain)
+        meeting_layout.addLayout(meeting_actions)
+        lv.addWidget(meetings)
         rail.setWidget(left)
         body.addWidget(rail)
         workspace = QVBoxLayout()
@@ -539,10 +564,12 @@ class ControlPanel(QWidget):
         h.addWidget(self.btn_end)
         start = self._build_action()
         theater = QPushButton(ui_icon("view-floating-captions"), "悬浮字幕")
-        theater.setMinimumHeight(start.minimumHeight())
         theater.clicked.connect(self.theaterRequested)
-        h.addWidget(theater)
-        h.addWidget(start)
+        for button in (theater, start):
+            button.setFixedSize(122, 38)
+            button.setIconSize(QSize(16, 16))
+            button.setStyleSheet("font-size:13px;font-weight:400;")
+            h.addWidget(button)
         return h
 
     def _card(
@@ -734,7 +761,6 @@ class ControlPanel(QWidget):
         self.btn_start = QPushButton(ui_icon("session-start", "#ffffff"), "开始同传")
         self.btn_start.setObjectName("primary")
         self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_start.setMinimumSize(122, 38)
         self.btn_start.clicked.connect(self._on_action)
         return self.btn_start
 
@@ -1747,6 +1773,7 @@ class ControlPanel(QWidget):
         self.btn_start.setEnabled(False)
         self.btn_start.setIcon(ui_icon("status-working", disabled="#2155c3"))
         self.btn_start.setText(text)
+        self.btn_start.setToolTip(text)
 
     def set_running(self, running: bool, note: str = "") -> None:
         foreground = self.property("onAccent") or "#ffffff"
@@ -1757,6 +1784,7 @@ class ControlPanel(QWidget):
         self.btn_end.setVisible(running)
         self.btn_end.setEnabled(True)
         self.btn_start.setText(("暂停" if running else "开始") + self._verb())
+        self.btn_start.setToolTip("")
         self.btn_start.setObjectName("danger" if running else "primary")
         self.btn_start.style().unpolish(self.btn_start)
         self.btn_start.style().polish(self.btn_start)
