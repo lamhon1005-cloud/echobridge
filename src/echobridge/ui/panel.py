@@ -20,7 +20,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QFont, QFontMetrics
+from PySide6.QtGui import QFont, QFontMetrics, QPalette
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QMenu, QWidgetAction,
     QComboBox,
@@ -32,6 +32,9 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QStyle,
+    QStyleOptionComboBox,
+    QStylePainter,
     QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
@@ -309,6 +312,21 @@ class SegmentItem(QWidget):
         self._style_dst()
 
 
+class LanguageComboBox(QComboBox):
+    """将当前语言相对整个框居中，保留原生下拉按钮和键盘操作。"""
+
+    def paintEvent(self, event):
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        painter = QStylePainter(self)
+        painter.drawComplexControl(QStyle.CC_ComboBox, option)
+        arrow = self.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxArrow, self)
+        inset = arrow.width() + 2
+        bounds = self.rect().adjusted(inset, 0, -inset, 0)
+        label = self.fontMetrics().elidedText(self.currentText(), Qt.ElideRight, bounds.width())
+        painter.drawItemText(bounds, Qt.AlignCenter, option.palette, self.isEnabled(), label, QPalette.ButtonText)
+
+
 class MetricTile(QFrame):
     def __init__(self, title: str) -> None:
         super().__init__()
@@ -476,6 +494,7 @@ class ControlPanel(QWidget):
         lv.addWidget(self.retain)
         lv.addWidget(self._build_audio_card())
         lv.addWidget(self._build_mode_card())
+        lv.addWidget(self._build_language_card())
         lv.addWidget(self._build_engine_card())
         lv.addStretch(1)
         links = QHBoxLayout()
@@ -513,26 +532,17 @@ class ControlPanel(QWidget):
         self.elapsed.setObjectName("sub")
         h.addWidget(self.elapsed)
         h.addStretch(1)
-        reading = QPushButton("阅读设置")
-        reading.setObjectName("readingOptions")
-        menu = QMenu(reading)
-        menu.setObjectName("readingMenu")
-        controls = QWidget()
-        controls.setLayout(self._build_reading_controls())
-        action = QWidgetAction(menu)
-        action.setDefaultWidget(controls)
-        menu.addAction(action)
-        reading.setMenu(menu)
-        h.addWidget(reading)
         self.btn_end = QPushButton("结束会议")
         self.btn_end.setObjectName("ghost")
         self.btn_end.clicked.connect(self.stopRequested)
         self.btn_end.hide()
         h.addWidget(self.btn_end)
-        h.addWidget(self._build_action())
-        theater = QPushButton(ui_icon("view-floating-captions"), "悬浮字幕条")
+        start = self._build_action()
+        theater = QPushButton(ui_icon("view-floating-captions"), "悬浮字幕")
+        theater.setMinimumHeight(start.minimumHeight())
         theater.clicked.connect(self.theaterRequested)
         h.addWidget(theater)
+        h.addWidget(start)
         return h
 
     def _card(
@@ -612,12 +622,16 @@ class ControlPanel(QWidget):
             row.addWidget(btn)
         lay.addLayout(row)
 
+        return card
+
+    def _build_language_card(self) -> QFrame:
+        card, lay = self._card("语言")
         # 语言/方向：源语言只列「当前引擎听得懂」的，目标语言只列「当前译文来源
         # 能译成」的。下拉里选不到的东西就是做不到的东西——不再靠红字提醒，
         # 因为红字拦不住一个已经点下去的「开始」。
         lang_row = QHBoxLayout()
         lang_row.setSpacing(6)
-        self.cmb_src = QComboBox()
+        self.cmb_src = LanguageComboBox()
         self.cmb_src.setAccessibleName("源语言")
         self.cmb_src.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_src.currentIndexChanged.connect(self._on_src)
@@ -625,20 +639,13 @@ class ControlPanel(QWidget):
         self.lab_arrow.setToolTip("互换原文和译文语言")
         self.lab_arrow.clicked.connect(self.swap_languages)
         self.lab_arrow.setObjectName("sub")
-        self.cmb_dst = QComboBox()
+        self.cmb_dst = LanguageComboBox()
         self.cmb_dst.setAccessibleName("目标语言")
         self.cmb_dst.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_dst.currentIndexChanged.connect(self._on_dst)
-        src_column = QVBoxLayout()
-        src_column.addWidget(QLabel("原文语言"))
-        src_column.addWidget(self.cmb_src)
-        lang_row.addLayout(src_column, 1)
-        lang_row.addWidget(self.lab_arrow, 0, Qt.AlignBottom)
-        dst_column = QVBoxLayout()
-        self.target_label = QLabel("译文语言")
-        dst_column.addWidget(self.target_label)
-        dst_column.addWidget(self.cmb_dst)
-        lang_row.addLayout(dst_column, 1)
+        lang_row.addWidget(self.cmb_src, 1)
+        lang_row.addWidget(self.lab_arrow)
+        lang_row.addWidget(self.cmb_dst, 1)
         lay.addLayout(lang_row)
 
         self.lab_engine = QLabel("")
@@ -747,6 +754,17 @@ class ControlPanel(QWidget):
         self.m_e2e = MetricTile("可见")
         for t in (self.m_first, self.m_draft, self.m_final, self.m_mt, self.m_e2e):
             row.addWidget(t)
+        reading = QPushButton("阅读设置")
+        reading.setObjectName("readingOptions")
+        menu = QMenu(reading)
+        menu.setObjectName("readingMenu")
+        controls = QWidget()
+        controls.setLayout(self._build_reading_controls())
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(controls)
+        menu.addAction(action)
+        reading.setMenu(menu)
+        row.addWidget(reading)
         return card
 
     def _build_stream(self) -> QFrame:
@@ -1508,7 +1526,6 @@ class ControlPanel(QWidget):
         is_asr = self.cfg.mode == "asr"
         self.lab_arrow.setVisible(not is_asr)
         self.cmb_dst.setVisible(not is_asr)
-        self.target_label.setVisible(not is_asr)
         if is_asr:
             self.cfg.mt.target_lang = src
 

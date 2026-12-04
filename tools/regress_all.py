@@ -291,9 +291,16 @@ def t_ui_panel(ctx):
     a.panel.show()
     a.app.processEvents()
     eq((a.panel.width(), a.panel.height()), (1060, 690), "主窗口尺寸")
-    labels = {b.text() for b in a.panel.findChildren(type(a.panel.btn_start))}
-    for need in ("开始", "日志", "设置", "字幕条", "额度"):
-        truth(any(need in t for t in labels), f"缺少按钮「{need}」")
+    buttons = {b.text(): b for b in a.panel.findChildren(type(a.panel.btn_start))}
+    for need in ("开始", "日志", "阅读设置", "悬浮字幕", "额度"):
+        truth(any(need in t for t in buttons), f"缺少按钮「{need}」")
+    start = a.panel.btn_start.geometry()
+    floating = buttons["悬浮字幕"].geometry()
+    eq((start.top(), start.bottom()), (floating.top(), floating.bottom()), "顶部两个操作应等高对齐")
+    truth(start.left() > floating.right(), "开始按钮应位于悬浮字幕右边")
+    reading = buttons["阅读设置"]
+    truth(reading.parentWidget() is a.panel.m_e2e.parentWidget() and
+          reading.x() > a.panel.m_e2e.geometry().right(), "阅读设置应位于延迟指标行右端")
     truth(not hasattr(a.panel, "chk_tts"), "不该再有语音播报复选框")
     try:
         a.panel.resize(a.panel.minimumSize())
