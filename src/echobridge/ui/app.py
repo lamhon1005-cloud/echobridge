@@ -483,18 +483,24 @@ class Application:
 
         run_background(self.panel, work, lambda result: self._checked_updates(result, manual))
 
+    def _dialog_parent(self):
+        """弹框挂到当前真正可见的窗口：字幕条模式下主面板是藏着的。"""
+        return self.panel if self.panel.isVisible() else self.overlay
+
     def _checked_updates(self, result: tuple, manual: bool) -> None:
         self._update_busy = False
         release, error = result
         if error:
             if manual:
-                QMessageBox.warning(self.panel, "检查更新失败", f"没能连上更新源：{error}")
+                QMessageBox.warning(self._dialog_parent(), "检查更新失败", f"没能连上更新源：{error}")
             return
         if release is None:
             self._release = None
             self.panel.clear_update()
             if manual:
-                QMessageBox.information(self.panel, "已是最新", f"当前 v{__version__} 已是最新版本。")
+                QMessageBox.information(
+                    self._dialog_parent(), "已是最新", f"当前 v{__version__} 已是最新版本。"
+                )
             return
         self._release = release
         self.panel.offer_update(release.version)
@@ -512,14 +518,17 @@ class Application:
         from .update_ui import DownloadDialog, prompt_release
 
         if self.panel.running or self._stopping:
-            QMessageBox.information(self.panel, "稍后再更新", "当前正在同传，结束这场会议后再更新。")
+            QMessageBox.information(
+                self._dialog_parent(), "稍后再更新", "当前正在同传，结束这场会议后再更新。"
+            )
             return
-        if not prompt_release(self.panel, release):
+        parent = self._dialog_parent()
+        if not prompt_release(parent, release):
             return
-        dialog = DownloadDialog(release, self.panel)
+        dialog = DownloadDialog(release, parent)
         self._download_dialog = dialog
         dialog.downloaded.connect(self._install_update)
-        dialog.failed.connect(lambda text: QMessageBox.critical(self.panel, "更新失败", text))
+        dialog.failed.connect(lambda text: QMessageBox.critical(parent, "更新失败", text))
         dialog.exec()
         self._download_dialog = None
         dialog.deleteLater()
@@ -530,7 +539,7 @@ class Application:
         try:
             U.launch_installer(path)
         except Exception as exc:
-            QMessageBox.critical(self.panel, "更新失败", str(exc))
+            QMessageBox.critical(self._dialog_parent(), "更新失败", str(exc))
             return
         # 安装器要整目录覆盖程序文件：本进程必须立刻退出，装完由安装脚本拉起
         self.panel.hide()
