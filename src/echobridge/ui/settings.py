@@ -535,12 +535,49 @@ class SettingsDialog(QDialog):
         return card
 
     @staticmethod
-    def _integer(form, label, maximum, default_text=None, minimum=0):
+    def _add_numeric_parameter(form, label, box):
+        box.setButtonSymbols(box.ButtonSymbols.NoButtons)
+        box.setAccessibleName(label)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        row.addWidget(box, 1)
+
+        decrease = QPushButton("−")
+        increase = QPushButton("+")
+        for button, action, step in ((decrease, "减小", box.stepDown), (increase, "增大", box.stepUp)):
+            button.setAccessibleName(f"{action}{label}")
+            button.setToolTip(button.accessibleName())
+            button.setAutoDefault(False)
+            button.setAutoRepeat(True)
+            button.setFixedWidth(34)
+            button.setStyleSheet("font-size: 17px; min-height: 28px; padding: 0;")
+            button.clicked.connect(step)
+            row.addWidget(button)
+
+        def update_buttons():
+            decrease.setEnabled(box.value() > box.minimum())
+            increase.setEnabled(box.value() < box.maximum())
+
+        box.valueChanged.connect(update_buttons)
+        update_buttons()
+        form.addRow(label, row)
+
+    @classmethod
+    def _integer(cls, form, label, maximum, default_text=None, minimum=0, step=1):
         box = QSpinBox()
         box.setRange(minimum, maximum)
+        box.setSingleStep(step)
         if default_text:
             box.setSpecialValueText(default_text)
-        form.addRow(label, box)
+        cls._add_numeric_parameter(form, label, box)
+        return box
+
+    @classmethod
+    def _decimal(cls, form, label, maximum, step):
+        box = QDoubleSpinBox()
+        box.setRange(0.0, maximum)
+        box.setSingleStep(step)
+        cls._add_numeric_parameter(form, label, box)
         return box
 
     def _local_form(self, title):
@@ -587,9 +624,8 @@ class SettingsDialog(QDialog):
         form.addRow("音频投影 mmproj", self._path_field(self.ed_rumble_mmproj, directory=False,
                                                      filters="GGUF (*.gguf);;所有文件 (*)"))
         self.rumble_threads = self._integer(form, "CPU 线程", 256, "llama.cpp 默认")
-        self.rumble_english_silence = self._integer(form, "英文句末静音", 5000, "跟随全局设置")
+        self.rumble_english_silence = self._integer(form, "英文句末静音", 5000, "跟随全局设置", step=50)
         self.rumble_english_silence.setSuffix(" ms")
-        self.rumble_english_silence.setSingleStep(50)
         self.rumble_english_silence.setToolTip("英文停顿达到此时长后开始识别。调低会更快出字幕，也更容易在句中断开。")
         self._model_docs(form, "https://huggingface.co/Reson8/Rumble-2-Flash")
         return card
@@ -627,18 +663,10 @@ class SettingsDialog(QDialog):
         self.mt_threads = self._integer(form, "翻译 CPU 线程", 256, "llama.cpp 默认")
         self.mt_ctx = self._integer(form, "上下文长度", 262144, "llama.cpp 默认")
         self.mt_predict = self._integer(form, "最大输出 token 数", 65536, minimum=1)
-        self.mt_temperature = QDoubleSpinBox()
-        self.mt_temperature.setRange(0.0, 2.0)
-        self.mt_temperature.setSingleStep(0.1)
-        form.addRow("采样温度", self.mt_temperature)
+        self.mt_temperature = self._decimal(form, "采样温度", 2.0, 0.1)
         self.mt_k = self._integer(form, "候选词数 top_k", 65536, "关闭")
-        self.mt_p = QDoubleSpinBox()
-        self.mt_penalty = QDoubleSpinBox()
-        for label, box, maximum in (("累计概率 top_p", self.mt_p, 1.0),
-                                    ("重复惩罚", self.mt_penalty, 10.0)):
-            box.setRange(0.0, maximum)
-            box.setSingleStep(0.05)
-            form.addRow(label, box)
+        self.mt_p = self._decimal(form, "累计概率 top_p", 1.0, 0.05)
+        self.mt_penalty = self._decimal(form, "重复惩罚", 10.0, 0.05)
         self.mt_temperature.setToolTip("较低值倾向于稳定措辞。模型卡推荐 0.7；调成 0 为贪心解码。")
         self.mt_ctx.setToolTip("上下文容纳提示、术语、前文及译文。较大的窗口需要更多内存。")
         self.mt_predict.setToolTip("每次译文的生成上限。过低会截断长句。")
