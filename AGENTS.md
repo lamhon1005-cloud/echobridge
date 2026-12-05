@@ -42,6 +42,19 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 测试音频在 `test video/`（不进 git）：`eng-ch test.wav`（英中）、`zh-jiebian test.wav`（中文辩论 556s）。
 `tools/ffmpeg.exe` 是本地工具（不进 git），用于转码。
 
+### 发布与客户端自更新
+
+版本事实源只有 `src/echobridge/__init__.py` 的 `__version__`；安装包文件名与 tag 都从它派生。
+客户端查公开仓库 `lamhon1005-cloud/echobridge` 的 `releases/latest`（`src/echobridge/update.py`），
+因此**仓库必须保持公开**，且 Release 资产名必须以 `-Setup.exe` 结尾。
+
+```bash
+GITHUB_TOKEN=... PYTHONPATH=src .venv/Scripts/python.exe tools/release_github.py --build
+```
+
+一条命令完成：升版本 → 构建 → 打 tag → 推 main → 建 Release → 上传安装包。完整步骤与回滚见
+[`docs/发布与自动更新.md`](docs/发布与自动更新.md)。
+
 ---
 
 ## 3. 架构：三条工作线程 + 八事件
@@ -78,6 +91,7 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 | `asr/punct_rule.py` | `RulePunctuatedAsr`：给无标点引擎补句号/大写（partial **绝不补**） | 很少动 |
 | `mt/*.py` | 翻译：`llama`（本地 HY-MT3，默认）/ `llm`（OpenAI 兼容）/ `baidu` / `tencent`（混元）/ `passthrough` | 少动 |
 | `llama_runtime.py` | 本地 `llama-server` 进程池：按 `ServerSpec` 复用、单槽位（`--parallel 1`）、闲置回收 | 少动 |
+| `update.py` | 客户端自更新：查 `releases/latest`、版本比较、下载校验、静默安装（不碰 Qt） | 少动 |
 | `audio/` | 采集、设备、VAD、`Frame` | 少动 |
 | `ui/textflow.py` | 字幕分块：一句一块、`align_blocks` 译文对齐 | 中 |
 | `ui/panel.py` / `overlay.py` | 主面板 / 悬浮条；`_queue_reflow` 攒批重排 | 中 |
@@ -306,8 +320,10 @@ PYTHONPATH=src .venv/Scripts/python.exe tools/regress_all.py --quick   # 界面�
 | 原版 iTour 怎么分级、为什么选这些引擎 | `docs/原版分级分类.md` |
 | Azure 三条路怎么选 | `docs/Azure-语音-接入.md` / `Azure-MAI-接入.md` |
 | 要不要做 AEC | `docs/AEC评估_是否纳入_20261031.md` |
+| 某一天的原始改动记录（DEVLOG 的出处） | `docs/changes/改动记录_*.md` |
+| 事故复盘（字幕译文流回退、为何不实时） | `docs/reviews/复盘_*.md` |
 | 用户侧使用说明、参数含义 | `README.md` |
 | 逆向依据（iTour 协议、字幕事件号） | `../research/`（工程不依赖） |
 
-> `docs/` 里 `改动记录_*.md` 是历史原始记录，已被 DEVLOG 归纳。**不要通读**，
+> `docs/changes/` 里 `改动记录_*.md` 是历史原始记录，已被 DEVLOG 归纳。**不要通读**，
 > 只在 DEVLOG 指向某一天时去翻原始上下文。

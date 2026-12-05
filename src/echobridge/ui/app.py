@@ -109,6 +109,10 @@ class Application:
         self.overlay.settingsRequested.connect(self.open_settings)
         self.panel.sourceChanged.connect(self._on_mode)
         self.panel.deviceChanged.connect(self._on_mode)
+        self.panel.updateRequested.connect(self._update_clicked)
+        #: 自动检查找到的发布；`None` = 已是最新或还没查过
+        self._release = None
+        self._update_busy = False
 
         # 用量每秒刷一次：识别时肉眼能看到数字在走，心里有底
         self._usage_timer = QTimer(self.app)
@@ -223,6 +227,9 @@ class Application:
         QTimer.singleShot(0, self.panel, self.panel.refresh_devices)
         self._usage_timer.start()
         self._refresh_usage()
+        # 更新检查放在界面起来之后：启动阶段本地模型预热已经够忙了
+        if self.cfg.update.check_on_start:
+            QTimer.singleShot(3000, self._check_updates_startup)
         return self.app.exec()
 
     def _sync_local_mt_light(self) -> None:
@@ -455,13 +462,93 @@ class Application:
             self._engine.invalidate()
 
     # ------------------------------------------------------------------ 设置
+    # ------------------------------------------------------------------ 更新
+    def _check_updates_startup(self) -> None:
+        self.check_updates(manual=False)
+
+    def check_updates(self, manual: bool) -> None:
+        """查最新正式版。`manual=False` 时静默失败——启动旁路任务不该弹错误框。"""
+        if self._update_busy:
+            return
+        from .. import update as U
+
+        self._update_busy = True
+        feed = (self.cfg.update.feed_url or "").strip()
+
+        def work() -> tuple:
+            try:
+                return (U.check(__version__, feed=feed) if feed else U.check(__version__)), ""
+            except Exception as exc:
+                return None, str(exc)
+
+        run_background(self.panel, work, lambda result: self._checked_updates(result, manual))
+
+    def _checked_updates(self, result: tuple, manual: bool) -> None:
+        self._update_busy = False
+        release, error = result
+        if error:
+            if manual:
+                QMessageBox.warning(self.panel, "检查更新失败", f"没能连上更新源：{error}")
+            return
+        if release is None:
+            self._release = None
+            self.panel.clear_update()
+            if manual:
+                QMessageBox.information(self.panel, "已是最新", f"当前 v{__version__} 已是最新版本。")
+            return
+        self._release = release
+        self.panel.offer_update(release.version)
+        # 会中不弹窗：同传正说着话，弹一个模态框等于打断整场记录
+        if not self.panel.running:
+            self._offer_update(release)
+
+    def _update_clicked(self) -> None:
+        if self._release is not None:
+            self._offer_update(self._release)
+        else:
+            self.check_updates(manual=True)
+
+    def _offer_update(self, release) -> None:
+        from .update_ui import DownloadDialog, prompt_release
+
+        if self.panel.running or self._stopping:
+            QMessageBox.information(self.panel, "稍后再更新", "当前正在同传，结束这场会议后再更新。")
+            return
+        if not prompt_release(self.panel, release):
+            return
+        dialog = DownloadDialog(release, self.panel)
+        self._download_dialog = dialog
+        dialog.downloaded.connect(self._install_update)
+        dialog.failed.connect(lambda text: QMessageBox.critical(self.panel, "更新失败", text))
+        dialog.exec()
+        self._download_dialog = None
+        dialog.deleteLater()
+
+    def _install_update(self, path) -> None:
+        from .. import update as U
+
+        try:
+            U.launch_installer(path)
+        except Exception as exc:
+            QMessageBox.critical(self.panel, "更新失败", str(exc))
+            return
+        # 安装器要整目录覆盖程序文件：本进程必须立刻退出，装完由安装脚本拉起
+        self.panel.hide()
+        self.app.quit()
+
+    def _settings_update(self, release) -> None:
+        """设置页点了「立即更新」：把发布交回主程序，复用同一套下载安装流程。"""
+        self._release = release
+        self.panel.offer_update(release.version)
+        self._offer_update(release)
+
     def open_settings(self) -> None:
         from .settings import SettingsDialog
 
         # 字幕条模式下主窗口是藏起来的：挂在隐藏窗口上的对话框会被
         # 窗口管理器压到别的程序后面，用户以为"设置按钮没反应"。
         parent = self.panel if self.panel.isVisible() else self.overlay
-        dlg = SettingsDialog(self.cfg, parent)
+        dlg = SettingsDialog(self.cfg, parent, on_update=self._settings_update)
         self.settings_dialog = dlg
         before = deepcopy(self.cfg)
         def saved():

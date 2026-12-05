@@ -9,6 +9,8 @@
 ;   3. config.json 与 secrets\ 只在缺失时写入，卸载也不删除 → 云端 API Key、
 ;      Google 服务账号等凭证跨版本保留。
 ;   4. 上一版装在别的目录时，安装前把 config.json / secrets 搬到新目录。
+;   5. 客户端自更新用 /SILENT 跑本脚本：装完由 [Run] 最后一行拉起新版本，
+;      用户点一次「立即更新」之后不用再点第二次。
 
 [Setup]
 AppId=EchoBridge.Internal
@@ -67,6 +69,9 @@ Filename: "{app}\runtime\pythonw.exe"; Parameters: "-m echobridge.model_setup --
 ; 首次安装：打开配置窗口，方便选择 GGUF 所在目录
 Filename: "{app}\runtime\pythonw.exe"; Parameters: "-m echobridge.model_setup"; WorkingDir: "{app}"; Flags: waituntilterminated; Check: (not IsUpgrade) and (not WizardSilent)
 Filename: "{app}\EchoBridge.exe"; Description: "启动 EchoBridge"; Flags: nowait postinstall skipifsilent
+; 静默自更新（客户端 /SILENT）：用户只点了「立即更新」一次，装完必须自己回来。
+; postinstall 那行带 skipifsilent，不能指望它——它只在有向导页时执行。
+Filename: "{app}\EchoBridge.exe"; Flags: nowait; Check: WizardSilent and IsUpgrade
 
 [Code]
 var

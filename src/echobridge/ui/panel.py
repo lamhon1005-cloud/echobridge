@@ -382,6 +382,7 @@ class ControlPanel(QWidget):
     logRequested = Signal()
     historyRequested = Signal()
     retentionChanged = Signal(bool)
+    updateRequested = Signal()
 
     EMPTY_TIP = "开始后，实时字幕会显示在这里。"
 
@@ -558,6 +559,14 @@ class ControlPanel(QWidget):
         self.elapsed.setObjectName("sub")
         h.addWidget(self.elapsed)
         h.addStretch(1)
+        # 发现新版本才出现：平时不占位置，免得一开机就有个按钮催人升级
+        self.btn_update = QPushButton(ui_icon("download-package"), "有新版本")
+        self.btn_update.setObjectName("ghost")
+        self.btn_update.setIconSize(QSize(16, 16))
+        self.btn_update.setToolTip("发现新版本，点击查看并更新")
+        self.btn_update.clicked.connect(self.updateRequested)
+        self.btn_update.hide()
+        h.addWidget(self.btn_update)
         self.btn_end = QPushButton("结束会议")
         self.btn_end.setObjectName("ghost")
         self.btn_end.clicked.connect(self.stopRequested)
@@ -572,6 +581,15 @@ class ControlPanel(QWidget):
             button.setStyleSheet("font-size:13px;font-weight:400;")
             h.addWidget(button)
         return h
+
+    # ------------------------------------------------------------------ 更新
+    def offer_update(self, version: str) -> None:
+        """发现新版本时亮出顶栏入口。**只提示，不打断**：更新由用户点开确认。"""
+        self.btn_update.setText(f"新版本 v{version}")
+        self.btn_update.show()
+
+    def clear_update(self) -> None:
+        self.btn_update.hide()
 
     def _card(
         self, title: str, action: QWidget | None = None, icon: str | None = None

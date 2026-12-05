@@ -1,7 +1,7 @@
 """同一模型、同一输入的开关对照：按冻结样本 ID 配对两轮。
 
     PYTHONPATH=src .venv/Scripts/python.exe tools/eval_ab_pair.py \
-        --a ../.review_tmp/p_on --b ../.review_tmp/p_off
+        --a ../_scratch/p_on --b ../_scratch/p_off
 
 配对键是 `item_id`（冻结样本 ID），**不是**输入指纹：按指纹配对时，
 "输入确实变了"的那几条恰好配不上，全部漏掉。指纹用来核验两件事：

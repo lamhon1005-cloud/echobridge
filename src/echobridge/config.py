@@ -552,6 +552,16 @@ def _credentials_wiped(old_text: str, new_text: str) -> list[str]:
 
 
 @dataclass
+class UpdateConfig:
+    """客户端自更新。默认走 GitHub 公开仓库的最新正式版。"""
+
+    #: 启动后是否自动检查更新；关掉只保留手动入口（侧栏「检查更新」）。
+    check_on_start: bool = True
+    #: 自建更新源时填这里（GitHub Release JSON），空 = 用 `update.FEED_URL`。
+    feed_url: str = ""
+
+
+@dataclass
 class AppConfig:
     # 工作模式：asr = 只要原文（识别），interp = 原文 + 译文（同传）
     # 放在顶层而不是 asr 分节里，因为它是「这个程序要干什么」，
@@ -574,6 +584,7 @@ class AppConfig:
     mt: MtConfig = field(default_factory=MtConfig)
     interim: InterimConfig = field(default_factory=InterimConfig)
     ui: UiConfig = field(default_factory=UiConfig)
+    update: UpdateConfig = field(default_factory=UpdateConfig)
 
     # ---------- 读 ----------
     @classmethod

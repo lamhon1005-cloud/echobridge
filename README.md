@@ -63,6 +63,17 @@ run-debug.bat transcribe samples\speech_zh.mp3 --realtime
 设置页/额度对话框/滚轮、本机与云端两条链路、`doctor` 与 `providers`。
 它**不会改写 `config.json`**（界面用例会点下拉，落盘已在测试里掐断）。
 
+## 更新
+
+安装版（`EchoBridge-v*-Windows-x64-Internal-Setup.exe`）启动约 3 秒后会向 GitHub 查一次最新正式版。发现新版本时，主界面右上角出现「新版本 v0.3.5」，点开确认后自动下载、静默覆盖安装并重新打开，**不需要再手动下载安装包**。`config.json` 与 `secrets\` 原样保留。
+
+- 正在同传时不会弹更新提示；结束这场会议后再点顶栏入口即可。
+- 「设置 → 更新」可以关掉「启动时自动检查更新」，也可以手动检查。
+- 更新源是公开仓库的 `releases/latest`；自建镜像时把 `config.json` 的 `update.feed_url` 改成对应的 Release JSON 地址。
+- **0.3.5 之前的版本没有更新器**，需要手动装一次 0.3.5；之后每次发版都能自动收到。
+
+发版流程见 [`docs/发布与自动更新.md`](docs/发布与自动更新.md)。
+
 ## 换密钥 / 换供应商
 
 点主面板右下角「设置」，一页搞定三件事，保存后引擎自动重启（1–2 秒），不用退出程序。
@@ -329,6 +340,7 @@ src/echobridge/subtitle.py   句界与装行（唯一事实源）
 src/echobridge/audio/        采集、设备、VAD
 src/echobridge/asr/          识别适配器 + 建连治理（link.py）
 src/echobridge/mt/           翻译（LLM / 百度 / 腾讯混元 / 直通）
+src/echobridge/update.py     客户端自更新（查最新版、下载校验、静默安装）
 src/echobridge/ui/           面板、悬浮字幕、设置、分块
 logs/latency_*.csv           每句话的延迟实测
 docs/工程方案.md              设计决策、法务边界、路线图

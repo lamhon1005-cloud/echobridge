@@ -12,7 +12,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, replace
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -61,9 +61,13 @@ MT_CHOICES = caps.mt_choices()
 class SettingsDialog(QDialog):
     saved = Signal()
 
-    def __init__(self, cfg: AppConfig, parent=None) -> None:
+    def __init__(self, cfg: AppConfig, parent=None, on_update: Callable | None = None) -> None:
         super().__init__(parent)
         self.cfg = cfg
+        #: 由 Application 注入：设置页里点「立即更新」时交回主程序去下载安装。
+        #: 设置页自己不做下载——它连进度框都不该管。
+        self.on_update = on_update
+        self._release = None
         self._checking: set[QPushButton] = set()
         self.setObjectName("root")
         self.setWindowTitle("设置 · EchoBridge")
@@ -114,6 +118,9 @@ class SettingsDialog(QDialog):
         self.appearance = AppearanceControls(cfg.ui)
         layout.addWidget(self.appearance)
         self._add_page("appearance", card)
+        card, layout = self._card("更新")
+        self._build_update_card(layout)
+        self._add_page("update", card)
         self._build_navigation()
 
         footer = QHBoxLayout()
@@ -148,6 +155,77 @@ class SettingsDialog(QDialog):
         self._collect(self._baseline)
 
     # ------------------------------------------------------------------ 卡片
+    # ------------------------------------------------------------------ 更新
+    def _build_update_card(self, layout) -> None:
+        from .. import __version__
+
+        head = QLabel(f"当前版本 v{__version__}")
+        head.setObjectName("sub")
+        layout.addWidget(head)
+        self.chk_auto_update = QCheckBox("启动时自动检查更新")
+        self.chk_auto_update.setChecked(self.cfg.update.check_on_start)
+        layout.addWidget(self.chk_auto_update)
+        row = QHBoxLayout()
+        self.btn_check_update = QPushButton(ui_icon("download-package"), "检查更新")
+        self.btn_check_update.setIconSize(QSize(16, 16))
+        self.btn_check_update.clicked.connect(self._check_update)
+        row.addWidget(self.btn_check_update)
+        self.btn_update_now = QPushButton("立即更新")
+        self.btn_update_now.setObjectName("primary")
+        self.btn_update_now.clicked.connect(self._start_update)
+        self.btn_update_now.hide()
+        row.addWidget(self.btn_update_now)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.lab_update = QLabel("更新会覆盖程序文件，配置与凭证保留。")
+        self.lab_update.setObjectName("sub")
+        self.lab_update.setWordWrap(True)
+        layout.addWidget(self.lab_update)
+
+    def _check_update(self) -> None:
+        from .. import __version__
+        from .. import update as U
+
+        if not self.btn_check_update.isEnabled():
+            return
+        self.btn_check_update.setEnabled(False)
+        self.btn_check_update.setText("检查中…")
+        self.btn_update_now.hide()
+        self.lab_update.setText("正在查询更新源…")
+        feed = self.cfg.update.feed_url.strip()
+
+        def work() -> tuple:
+            try:
+                return (U.check(__version__, feed=feed) if feed else U.check(__version__)), ""
+            except Exception as exc:
+                return None, str(exc)
+
+        run_background(self, work, self._on_update_checked)
+
+    def _on_update_checked(self, result: tuple) -> None:
+        from .. import __version__
+
+        release, error = result
+        self.btn_check_update.setEnabled(True)
+        self.btn_check_update.setText("检查更新")
+        self.btn_check_update.setIcon(ui_icon("download-package"))
+        if error:
+            self._release = None
+            self.lab_update.setText(f"检查失败：{error}")
+            return
+        if release is None:
+            self._release = None
+            self.lab_update.setText(f"当前 v{__version__} 已是最新。")
+            return
+        self._release = release
+        self.lab_update.setText(f"发现 v{release.version}。更新会重启程序，正在同传时先结束会议。")
+        if self.on_update is not None:
+            self.btn_update_now.show()
+
+    def _start_update(self) -> None:
+        if self._release is not None and self.on_update is not None:
+            self.on_update(self._release)
+
     def preview_appearance(self):
         draft = replace(self.cfg.ui)
         self.appearance.collect(draft)
@@ -202,6 +280,7 @@ class SettingsDialog(QDialog):
         self._nav_item(self.navigation, "本地运行设置", "shared")
         self._nav_item(self.navigation, "字幕条", "overlay")
         self._nav_item(self.navigation, "外观", "appearance")
+        self._nav_item(self.navigation, "更新", "update")
         for item, name in ((recognition,"local-recognition"), (self._translation_group,"local-translation"),
                            (cloud_asr,"cloud-recognition"), (cloud_mt,"cloud-translation")):
             item.setIcon(0,ui_icon(name, "#78827c"))
@@ -864,6 +943,8 @@ class SettingsDialog(QDialog):
 
         self._fill_fields()
 
+        self.chk_auto_update.setChecked(self.cfg.update.check_on_start)
+
         self.ed_fy_appid.setText(self.cfg.fanyi.app_id)
         self.ed_fy_secret.setText(self.cfg.fanyi.secret_key)
 
@@ -1220,6 +1301,7 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------------ 保存
     def _collect(self, cfg: AppConfig) -> None:
         self.appearance.collect(cfg.ui)
+        cfg.update.check_on_start = self.chk_auto_update.isChecked()
         cfg.baidu.app_id = self.ed_appid.text().strip()
         cfg.baidu.api_key = self.ed_apikey.text().strip()
         cfg.baidu.secret_key = self.ed_secret.text().strip()
