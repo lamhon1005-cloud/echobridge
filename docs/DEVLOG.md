@@ -1,5 +1,29 @@
 # DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-05）
 
+## 2026-12-05 · 事故：公开安装包里带着云服务凭证
+
+**现象**：v0.3.5 首次发布（仓库同一时间转公开）后确认：安装包内嵌了整份 `config.json` 与
+`secrets/ecobridge-*.json`，包含 9 家云服务的 17 项凭证。
+
+**处置**：删除该 Release 资产（匿名下载已 404），本地同版安装包一并删除；含凭证的功能代码未受影响。
+
+**根因**：`tools/build_internal.py` 的 `prepare()` 把开发机 `config.json` 原样写进 payload，
+并且在 `google.service_account_file` 存在时连同服务账号 JSON 一起复制。打包脚本既没有脱敏步骤，
+也没有出包前的检查——安装包曾经只在自己机器上用，转公开分发后这条路径就成了泄密通道。
+
+**改法**：
+- `config.clear_credentials()` 按 `CREDENTIAL_FIELDS` 单一清单清空凭证（本次 17 项），返回字段名、不带值；
+- `prepare()` 不再复制 `secrets/`；新增 `secret_leftovers()` 兜底扫描（名字含 key/secret/token/password
+  且值不短），发现残留直接拒绝出包；
+- 出包时写 `*.exe.json` 标记（`sanitized: true` + 已清字段）；`release_github.py --skip-build`
+  看不到标记就拒发，避免复用手工遗留的旧包；
+- 补 `tests/test_build_sanitize.py`。
+
+**验证**：重建后审计 payload 2409 个文件，凭证值命中 **0** 处，`secrets/` 目录不存在。
+
+**教训**：安装包的 payload 属于"公开产物"，任何从开发机直接复制的配置文件都要先脱敏，
+并把检查放在构建链里，而不是写在文档里靠人记得。
+
 ## 2026-12-05 · v0.3.5：客户端自更新
 
 **现象**：每发一版都要把安装包发给用户、让用户卸载重装；配置和凭证虽然能保留，但流程本身要人盯着。

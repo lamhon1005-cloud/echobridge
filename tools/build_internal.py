@@ -12,7 +12,7 @@ import sys
 sys.path.insert(0, str(ROOT / "src"))
 from echobridge import __version__
 from echobridge.asr.local import LlamaServerAsr
-from echobridge.config import AppConfig
+from echobridge.config import AppConfig, clear_credentials
 from echobridge.llama_runtime import server_bin
 
 REVISIONS = {
@@ -27,6 +27,28 @@ def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def secret_leftovers(node, prefix: str = "") -> list[str]:
+    """打包前的兜底扫描：配置里还留着任何像凭证的字符串就拒绝出包。
+
+    字段清单（`config.CREDENTIAL_FIELDS`）负责已知项，这里按名字兜住"以后新加的服务商"。
+    只看名字含 key/secret/token/password 且值不短的字符串——路径、模型名不会误伤。
+    """
+    hits: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            name = f"{prefix}{key}"
+            if isinstance(value, str) and len(value.strip()) >= 8 and any(
+                word in key.lower() for word in ("key", "secret", "token", "password")
+            ):
+                hits.append(name)
+            else:
+                hits.extend(secret_leftovers(value, f"{name}."))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            hits.extend(secret_leftovers(value, f"{prefix}{index}."))
+    return hits
+
+
 def prepare(app):
     cfg = AppConfig.load(ROOT / "config.json")
     data = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
@@ -38,10 +60,8 @@ def prepare(app):
     executable = server_bin(cfg)
     for path in [executable, *executable.parent.glob("*.dll"), *executable.parent.glob("LICENSE*")]:
         copy(path, app / "llama-bin" / path.name)
-    account = data["google"].get("service_account_file")
-    if account:
-        data["google"]["service_account_file"] = "secrets/google-service-account.json"
-        copy(ROOT / account, app / data["google"]["service_account_file"])
+    # 安装包会公开分发：**不**打包开发机的 Google 服务账号，凭证一律留空由用户自填。
+    # 2026-12-05 事故：首版 v0.3.5 安装包把整份 config.json（含九家云服务密钥）打了进去。
 
     assets = []
     def add_asset(field, source, repo):
@@ -65,6 +85,14 @@ def prepare(app):
     data["local_inference"]["llama_bin"] = "llama-bin/llama-server.exe"
     data["audio"]["device"] = None
     data["asr"]["local_model_root"] = "models"
+
+    removed = clear_credentials(data)
+    if removed:
+        print(f"脱敏：清空 {len(removed)} 项凭证 — {', '.join(removed)}")
+    leftovers = secret_leftovers(data)
+    if leftovers:
+        raise SystemExit(f"拒绝打包：配置里仍有疑似凭证 {leftovers}")
+
     write_json(app / "config.json", data)
     write_json(app / "local-profile.json", dict(assets=assets, local_mt=data["local_mt"],
                                                local_inference=data["local_inference"]))
@@ -73,6 +101,7 @@ def prepare(app):
                     f"/win32icon:{ROOT / 'src/echobridge/ui/echobridge.ico'}",
                     "/reference:System.Windows.Forms.dll", f"/out:{app / 'EchoBridge.exe'}",
                     str(ROOT / "tools/EchoBridgeLauncher.cs")], check=True)
+    return removed
 
 
 if __name__ == "__main__":
@@ -83,6 +112,14 @@ if __name__ == "__main__":
     dest = args.output_dir.resolve()
     dest.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="eb-internal-", dir=dest) as temp:
-        prepare(Path(temp))
+        removed = prepare(Path(temp))
         subprocess.run([str(args.compiler.resolve()), "/Qp", f"/DAppVersion={__version__}",
                         f"/DPayload={temp}", f"/O{dest}", str(ROOT / "tools/internal.iss")], check=True)
+    # 出包标记：发布脚本用 `--skip-build` 复用安装包时必须看到它，否则可能是旧版泄漏包
+    asset = dest / f"EchoBridge-v{__version__}-Windows-x64-Internal-Setup.exe"
+    write_json(asset.with_name(asset.name + ".json"), {
+        "version": __version__,
+        "sanitized": True,
+        "credentials_cleared": removed,
+    })
+    print(f"完成：{asset.name}（已脱敏 {len(removed)} 项凭证）")

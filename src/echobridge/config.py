@@ -527,6 +527,24 @@ CREDENTIAL_FIELDS: tuple[tuple[str, str], ...] = (
 )
 
 
+def clear_credentials(raw: dict[str, Any]) -> list[str]:
+    """清空配置里的全部凭证，返回被清掉的字段名（**只返回名字，不带值**）。
+
+    给打包用：安装包会被公开分发，带上开发机的账号就等于公开密钥。
+    字段清单只认 `CREDENTIAL_FIELDS` 一份，避免"新加了服务商，打包却忘了脱敏"。
+    """
+    cleared: list[str] = []
+    for section, key in CREDENTIAL_FIELDS:
+        block = raw.get(section)
+        if not isinstance(block, dict):
+            continue
+        value = block.get(key)
+        if isinstance(value, str) and value.strip():
+            block[key] = ""
+            cleared.append(f"{section}.{key}")
+    return cleared
+
+
 def _credential_values(raw: dict[str, Any]) -> dict[str, str]:
     out: dict[str, str] = {}
     for section, key in CREDENTIAL_FIELDS:

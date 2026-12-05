@@ -190,6 +190,19 @@ def verify(http: httpx.Client, repo: str, version: str, asset: Path) -> None:
         raise SystemExit("自检失败：latest 指向的版本或资产与本次发布不一致")
 
 
+def check_marker(asset: Path, version: str) -> None:
+    """复用已有安装包时，必须看到构建脚本写下的"已脱敏"标记。
+
+    2026-12-05 事故就是拿了一份含开发机凭证的安装包直接发布；没有标记的包一律拒发。
+    """
+    marker = asset.with_name(asset.name + ".json")
+    if not marker.exists():
+        raise SystemExit(f"拒绝发布：缺少出包标记 {marker.name}（先 --build 重新构建）")
+    meta = json.loads(marker.read_text(encoding="utf-8"))
+    if meta.get("sanitized") is not True or meta.get("version") != version:
+        raise SystemExit(f"拒绝发布：{marker.name} 不是本版本的脱敏包（{meta}）")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", action="store_true", help="构建安装包（不构建则用现有产物）")
@@ -210,6 +223,8 @@ def main() -> None:
         return
     if not asset.exists():
         raise SystemExit(f"缺少安装包：{asset}（先 --build 或确认版本号）")
+    if args.skip_build:
+        check_marker(asset, version)
     ensure_clean()
 
     if subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
