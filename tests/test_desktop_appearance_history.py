@@ -30,12 +30,15 @@ def test_system_day_night_and_accent_are_independent(app, monkeypatch):
     assert appearance.colors(ui) == (False, ui.accent_color)
 
 
-def test_history_timestamp_play_pause_and_close(app, tmp_path, monkeypatch):
+@pytest.mark.parametrize("timestamp", [None, "2026-12-05T00:01:24+08:00"])
+def test_history_timestamp_play_pause_and_close(app, tmp_path, monkeypatch, timestamp):
     folder = tmp_path / "20261204-120000-session"
     folder.mkdir()
     data = dict(date="2026-12-04T12:00:00", direction="英语 → 中文", duration=4,
                 rows=[dict(seconds=0, source="First", translation="第一句"),
                       dict(seconds=2, source="<second>", translation="第二句")])
+    if timestamp:
+        data["rows"][1]["timestamp"] = timestamp
     (folder / "record.json").write_text(json.dumps(data, ensure_ascii=False), "utf-8")
     (folder / "audio.wav").touch()
     dialog = history.MeetingHistory(tmp_path, None)
@@ -54,7 +57,11 @@ def test_history_timestamp_play_pause_and_close(app, tmp_path, monkeypatch):
     monkeypatch.setattr(dialog, "command", command)
     dialog.show()
     try:
-        assert "<second>" in dialog.text.toPlainText()
+        assert dialog.sessions.item(0).text() == "2026-12-04 12:00:00"
+        assert dialog.title.text().startswith("2026-12-04 12:00:00")
+        text = dialog.text.toPlainText()
+        label = "2026-12-05 00:01:24" if timestamp else "00:02"
+        assert label in text and "<second>" in text
         dialog.text.anchorClicked.emit(QUrl("seek:2000"))
         assert commands[-1] == f"play {dialog.alias} from 2000"
         assert dialog.playing and dialog.highlighted == 1

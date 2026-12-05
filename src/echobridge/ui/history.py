@@ -12,6 +12,9 @@ from PySide6.QtWidgets import (QDialog, QListWidget, QListWidgetItem, QLabel, QS
                                QHBoxLayout, QVBoxLayout, QPushButton, QTextBrowser, QTextEdit)
 
 
+LOCAL_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
 def clock(seconds):
     minutes, seconds = divmod(int(seconds), 60)
     return f"{minutes:02}:{seconds:02}"
@@ -70,7 +73,7 @@ class MeetingHistory(QDialog):
                 date = datetime.strptime(path.parent.name[:15],"%Y%m%d-%H%M%S")
             except ValueError:
                 continue
-            item = QListWidgetItem(date.strftime("%Y-%m-%d   %H:%M:%S"))
+            item = QListWidgetItem(date.strftime(LOCAL_TIMESTAMP_FORMAT))
             item.setData(Qt.UserRole, str(path))
             self.sessions.addItem(item)
             if str(path) == key:
@@ -113,13 +116,18 @@ class MeetingHistory(QDialog):
         path = Path(item.data(Qt.UserRole))
         try:
             data = json.loads(path.read_text("utf-8"))
-            self.title.setText(data["date"][:19].replace("T", "  ") + "   " + data["direction"])
+            date = datetime.fromisoformat(data["date"]).strftime(LOCAL_TIMESTAMP_FORMAT)
+            self.title.setText(date + "   " + data["direction"])
             self.slider.setRange(0, int(data["duration"] * 1000))
             blocks = []
             for row in data["rows"]:
                 second = row["seconds"]
-                self.timestamps.append(int(second*1000))
-                blocks.append(f'<p><a href="seek:{int(second*1000)}">{clock(second)}</a>　'
+                seek_ms = int(second * 1000)
+                self.timestamps.append(seek_ms)
+                timestamp = row.get("timestamp")
+                label = (datetime.fromisoformat(timestamp).strftime(LOCAL_TIMESTAMP_FORMAT)
+                         if timestamp else clock(second))
+                blocks.append(f'<p><a href="seek:{seek_ms}">{label}</a>　'
                               f'{escape(row["source"])}<br><b>{escape(row["translation"])}</b></p>')
             self.text.setHtml("".join(blocks) or "本场没有识别到字幕。")
             self.highlight(0)

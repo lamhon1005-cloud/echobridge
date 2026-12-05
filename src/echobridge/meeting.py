@@ -5,6 +5,7 @@ import json
 import queue
 import struct
 import threading
+import time
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -20,8 +21,9 @@ class MeetingRecording:
         self.rate = rate
         self.direction = direction
         self.completed = completed
-        self.date = datetime.now().astimezone().isoformat(timespec="seconds")
-        self.id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:12]
+        started = datetime.fromtimestamp(time.time()).astimezone()
+        self.date = started.isoformat(timespec="seconds")
+        self.id = started.strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:12]
         self.rows = {}
         self.origin = None
         self.samples = 0
@@ -54,9 +56,17 @@ class MeetingRecording:
         if event.kind == "retract":
             self.rows.pop(key, None)
         elif source and self.origin is not None:
-            onset = max(0, event.meta.get("t_onset", event.t) - self.origin)
-            row = self.rows.setdefault(key, [onset, "", ""])
-            row[:] = [min(row[0], onset), source, translation]
+            onset = event.meta.get("t_onset", event.t)
+            seconds = max(0, onset - self.origin)
+            previous = self.rows.get(key)
+            if previous is not None and previous[0] <= seconds:
+                seconds, timestamp, _, _ = previous
+            else:
+                # Reconstruct speech time from the capture clock. The replay
+                # offset omits pauses and cannot be used as a wall-clock offset.
+                wall_time = time.time() - (time.perf_counter() - onset)
+                timestamp = datetime.fromtimestamp(wall_time).astimezone().isoformat(timespec="seconds")
+            self.rows[key] = (seconds, timestamp, source, translation)
 
     def finish(self, discard=False):
         if discard:
@@ -90,9 +100,9 @@ class MeetingRecording:
                 if not samples:
                     return
                 duration = samples / self.rate
-                rows = [{"seconds": min(duration, onset),
+                rows = [{"seconds": min(duration, seconds), "timestamp": timestamp,
                          "source": src, "translation": dst}
-                        for onset, src, dst in sorted(self.rows.values(), key=lambda row: row[0])]
+                        for seconds, timestamp, src, dst in sorted(self.rows.values(), key=lambda row: row[0])]
                 manifest = dict(date=self.date, direction=self.direction, duration=duration, rows=rows)
                 (folder / "record.json").write_text(json.dumps(manifest, ensure_ascii=False), "utf-8")
                 folder.rename(self.root / self.id)
