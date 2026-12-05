@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -154,13 +155,23 @@ def upload_asset(http: httpx.Client, repo: str, release: dict, asset: Path) -> d
         http.delete(f"{API}/repos/{repo}/releases/assets/{old['id']}").raise_for_status()
         print(f"删除旧资产：{asset.name}")
     print(f"上传 {asset.name}（{asset.stat().st_size / 1048576:.1f} MB）…")
-    response = http.post(
-        f"{UPLOADS}/repos/{repo}/releases/{release['id']}/assets",
-        params={"name": asset.name},
-        content=asset.read_bytes(),
-        headers={"Content-Type": "application/octet-stream"},
-    )
-    if response.status_code >= 400:
+    payload = asset.read_bytes()
+    # 刚建好的 Release 在 uploads 主机上有一小段缓存延迟，偶尔 404；
+    # 也可能遇到 5xx。重试几次比让人重跑一遍整条发布流程便宜得多。
+    for attempt in range(1, 5):
+        response = http.post(
+            f"{UPLOADS}/repos/{repo}/releases/{release['id']}/assets",
+            params={"name": asset.name},
+            content=payload,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        if response.status_code < 400:
+            break
+        if response.status_code not in (404, 500, 502, 503, 504):
+            raise SystemExit(f"上传失败 {response.status_code}：{response.text[:500]}")
+        print(f"第 {attempt} 次上传返回 {response.status_code}，3 秒后重试…")
+        time.sleep(3)
+    else:
         raise SystemExit(f"上传失败 {response.status_code}：{response.text[:500]}")
     data = response.json()
     print(f"资产已上传：{data['name']}  digest={data.get('digest') or '（源未返回）'}")
