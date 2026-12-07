@@ -194,3 +194,64 @@ def test_readable_block_captions_survive_an_unsplittable_row_translation(qapp) -
         f"缺块的行应由整行兜底块补上：{shown}"
     panel.close()
     ov.close()
+
+
+def test_old_offscreen_row_preview_cannot_steal_slot_during_pending_layout(qapp, monkeypatch) -> None:
+    """早已滚出屏幕的历史旧行，即使撞上当前行的布局窗口也不得抢占流式预览位。"""
+    monkeypatch.setattr(O, "HISTORY_WAIT_MS", 0)
+    monkeypatch.setattr(O, "HISTORY_READ_MS", 0)
+    cfg = _cfg("deepseek", source="zh", target="en")
+    cfg.ui.motion = "off"
+    panel, ov = _board(qapp, cfg)
+    ov.history = 2
+    for seg in range(1, 7):
+        src = f"第{seg}句已经说完了。"
+        _feed(qapp, panel, ov, Event("final", seg, src, meta={"rev": 1, "seq": 1, "vid": 1, "seg": seg}))
+    assert all(r.seg_id != 1 for r in ov._visible_rows()), "前提：第 1 句必须已经滚出屏幕"
+    # 制造当前行正在更新、布局定时器/脏集合活跃的场景
+    ov.apply_event(Event("partial", 6, "第6句已经说完了继续补充", meta={"seg": 6, "vid": 2}))
+    assert ov._dirty or ov._layout_timer.isActive()
+    # seg 1 早已滚出屏幕，迟到的流式预览不得被收下
+    ov.apply_event(Event("draft_translation", 1, "Sentence 1 stale preview",
+                         meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 9,
+                               "cover_text": "第1句已经说完了。",
+                               "stream_preview": 99, "caption_index": 0,
+                               "caption_source": "第1句已经说完了。", "seg": 1}))
+    assert ov._stream_preview is None
+    panel.close()
+    ov.close()
+
+
+def test_google_panel_and_overlay_skip_duplicate_fallback_when_all_units_have_captions(qapp) -> None:
+    """Google 多块段每一块都已有句块译文时，整行译文句数对不上也不得追加无原文重复块。"""
+    cfg = _cfg("deepseek", source="zh", target="en")
+    cfg.google.model = "long"
+    panel, ov = _board(qapp, cfg)
+    u0 = "我让你看尽这个世间所有丑恶的部分，你会想要跳楼，"
+    u1 = "如果让你挑选你觉得值得奋斗的部分。"
+    src = u0 + u1
+    t0 = "I will show you all the ugly parts of this world, and you will want to jump."
+    t1 = "If you pick the parts worth fighting for."
+    whole = ("I will show you all the ugly parts of this world and make you want to jump, "
+             "if you pick the parts worth fighting for.")  # 单句英文，strict 对齐返回 []
+    _feed(
+        qapp, panel, ov,
+        Event("final", 1, src, meta={"rev": 1, "seq": 1, "vid": 1, "seg": 1}),
+        Event("draft_translation", 1, t0,
+              meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 2,
+                    "cover_text": src, "caption_index": 0, "caption_source": u0,
+                    "caption_only": True, "caption_committed": True, "seg": 1}),
+        Event("draft_translation", 1, t1,
+              meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 3,
+                    "cover_text": src, "caption_index": 1, "caption_source": u1,
+                    "caption_only": True, "caption_committed": True, "seg": 1}),
+        Event("translation", 1, whole,
+              meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 4,
+                    "cover_text": src, "seg": 1}),
+    )
+    ov_rows = [(r.caption[0], r.caption[2]) for r in ov._flat]
+    pn_rows = [(it.src.text().replace("\n", ""), " ".join(it.dst.text().split())) for it in panel._flat]
+    assert ov_rows == [(u0, t0), (u1, t1)]
+    assert pn_rows == [(u0, t0), (u1, t1)]
+    panel.close()
+    ov.close()

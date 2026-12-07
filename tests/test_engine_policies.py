@@ -384,10 +384,82 @@ def test_google_policy_disables_punct_end():
     assert pol.min_silence_ms == 800
     assert pol.min_silence_ms_cjk == 620
     assert pol.pause_window_s == 14.0
+    assert pol.pause_window_s_cjk == 4.0
     assert pol.max_segment_s == 6.0
     assert pol.cut_is_boundary is True
     assert pol.cut_grace_ms == 250
     assert pol.tail_grace_ms >= 900
+
+
+def test_google_cjk_pause_window_is_isolated_to_google():
+    """中文停顿窗口收窄只挂在 GOOGLE_CHUNK 上，其余引擎全部保持 0。"""
+    assert caps.subtitle_policy("google").pause_window_s_cjk == 4.0
+    for key in (
+        "volc", "aliyun", "baidu", "azure_speech", "azure_translate",
+        "azure_mai_sdk", "qwen_cloud_asr", "qwen_translate", "rumble2_flash", "qwen3_asr",
+    ):
+        pol = caps.subtitle_policy(key)
+        assert pol.pause_window_s == 0.0, key
+        assert pol.pause_window_s_cjk == 0.0, key
+
+
+def test_google_cjk_segments_on_short_breath_pause_and_hard_caps_at_12s():
+    """Google 中文快语速按 180ms 气口及时分段，不被句末「的」拦住，无停顿最多 12 秒硬切；英文仍保持原节奏。"""
+    import numpy as np
+    from types import SimpleNamespace
+    from echobridge.audio.vad import VadResult
+    from echobridge.config import AppConfig
+    from echobridge.engine import Engine, Frame, _Segment
+
+    def make_eng(lang: str):
+        cfg = AppConfig()
+        cfg.asr.provider = "google"
+        cfg.google.language = lang
+        cfg.mt.source_lang = lang
+        cfg.mt.target_lang = "en" if lang == "zh" else "zh"
+        eng = Engine(cfg, lambda _ev: None)
+        eng._pol = caps.GOOGLE_CHUNK
+        eng.max_segment_s = caps.GOOGLE_CHUNK.max_segment_s
+        eng._rows = RowAssembler(cjk=(lang == "zh"))
+        eng._asr = SimpleNamespace(accept=lambda _b: "", independent_segments=True)
+        eng._vad = SimpleNamespace(
+            in_speech=True,
+            process=lambda _pcm, _t: VadResult(speech=True, db=-45.0),
+            reset=lambda: None,
+        )
+        return eng
+
+    # 1) 中文 8.5s、末尾是「的」、出现 180ms 气口 → 立即切段（不再拖到 24 秒）
+    eng_zh = make_eng("zh")
+    eng_zh._seg = _Segment(id=1, t_onset=0.0, t_last_audio=8.48, text="你们的世界编辑的结果都是你挑选的")
+    eng_zh._seg.peak_db = -20.0
+    eng_zh._seg.pause_peak_db = -20.0
+    eng_zh._seg.soft_pause_ms = 160
+    finalized = []
+    eng_zh._finalize = lambda end_t, keep_vad=False, cut=False: finalized.append((end_t, keep_vad, cut))
+    eng_zh._process(Frame(1, 8.5, np.zeros(320, dtype=np.float32)), 8.5, 0.0)
+    assert len(finalized) == 1 and finalized[0][2] is True
+
+    # 2) 中文全程无停顿 → 12.0s 硬切（6 + 4 + 2），而不是 24.0s
+    eng_zh2 = make_eng("zh")
+    eng_zh2._vad.process = lambda _pcm, _t: VadResult(speech=True, db=-20.0)
+    eng_zh2._seg = _Segment(id=1, t_onset=0.0, t_last_audio=12.0, text="一长段完全不停顿的中文连续发言")
+    eng_zh2._ready_to_cut = lambda _now: True
+    rolled = []
+    eng_zh2._roll = lambda now, cut=False: rolled.append((now, cut))
+    eng_zh2._process(Frame(1, 12.0, np.zeros(320, dtype=np.float32)), 12.0, 0.0)
+    assert len(rolled) == 1 and rolled[0][1] is True
+
+    # 3) 英文 8.5s、出现 260ms 气口 → 不切（英文保持 600ms 门槛不变）
+    eng_en = make_eng("en")
+    eng_en._seg = _Segment(id=1, t_onset=0.0, t_last_audio=8.48, text="We finished the inspection")
+    eng_en._seg.peak_db = -20.0
+    eng_en._seg.pause_peak_db = -20.0
+    eng_en._seg.soft_pause_ms = 240
+    en_fin = []
+    eng_en._finalize = lambda end_t, keep_vad=False, cut=False: en_fin.append(end_t)
+    eng_en._process(Frame(1, 8.5, np.zeros(320, dtype=np.float32)), 8.5, 0.0)
+    assert en_fin == []
 
 
 def test_punct_end_is_off_only_where_the_period_is_not_a_sentence_end():

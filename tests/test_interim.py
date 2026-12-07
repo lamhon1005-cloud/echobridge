@@ -277,6 +277,58 @@ def test_google_sends_two_stable_words_before_an_unfinished_tail():
     assert not eng._live_caption_job.final
 
 
+def test_google_multi_unit_caption_backfills_closed_revised_and_late_final_units():
+    """Google 多块段的前序句块（含改写与跨段迟到真定稿）必须补进 backlog；非 Google 不走此路径。"""
+    eng = _engine(interval_s=0.0)
+    eng.cfg.asr.provider = "google"
+    eng.cfg.google.model = "long"
+    eng.cfg.mt.provider = "deepseek"
+    eng.cfg.mt.source_lang, eng.cfg.mt.target_lang = "zh", "en"
+    eng._live_caption_done = False
+    eng._mt = types.SimpleNamespace(streaming=False)
+
+    u0 = "我让你看尽这个世间所有丑恶的部分，你会想要跳楼，"
+    u1 = "如果让你挑选你觉得值得奋斗的部分。"
+    # 1) 跳出第 2 块时，即使第 2 块已够长，第 1 块仍须作为终稿进入 backlog
+    eng._offer_live_caption(Event("partial", 1, u0 + "如果让你挑选你觉得", meta={"vid": 1}))
+    assert [(j.row, j.index, j.source, j.final) for j in eng._live_caption_backlog] == [
+        (1, 0, u0, True),
+    ]
+    assert eng._live_caption_job is not None and eng._live_caption_job.index == 1
+
+    sent = []
+
+    def read(job, _stream_id):
+        sent.append((job.row, job.index, job.source, job.final))
+        if len(sent) == 2:
+            # 2) 模拟第 1 块中途被 Google 改字 → 必须重新补进 backlog
+            u0_fixed = "我让你看尽这个世界所有丑恶的部分，你会想要跳楼，"
+            eng._offer_live_caption(Event("partial", 1, u0_fixed + u1, meta={"vid": 2}))
+        elif len(sent) == 4:
+            # 3) 第 2 段已开口后，第 1 段的迟到多块真定稿到达 → 仍须补齐改写后的句块，不丢弃
+            eng._offer_live_caption(Event("partial", 2, "下一段已经开始说了", meta={"vid": 1}))
+            u0_final = "我让你看尽这个世界所有丑恶的部分，你会想要跳楼，"
+            u1_final = "如果让你挑选你觉得最值得奋斗的部分。"
+            eng._offer_live_caption(Event("final", 1, u0_final + u1_final, meta={"vid": 3, "rev": 2}))
+        elif len(sent) >= 6:
+            eng._live_caption_done = True
+
+    eng._read_live_caption = read
+    eng._live_caption_loop()
+    assert (1, 0, u0, True) in sent
+    assert (1, 0, "我让你看尽这个世界所有丑恶的部分，你会想要跳楼，", True) in sent
+    assert (1, 1, "如果让你挑选你觉得最值得奋斗的部分。", True) in sent
+
+    # 隔离校验：非 Google（如火山）完全不写 _live_caption_backlog
+    volc = _engine()
+    volc.cfg.asr.provider = "volc"
+    volc.cfg.mt.provider = "deepseek"
+    volc.cfg.mt.source_lang, volc.cfg.mt.target_lang = "en", "zh"
+    volc._live_caption_done = False
+    volc._offer_live_caption(Event("partial", 1, "One. Two. Three.", meta={"vid": 1}))
+    assert not volc._live_caption_backlog
+
+
 # ------------------------------------------------------------------ 流式预览不回缩
 def test_new_draft_request_does_not_shrink_the_visible_translation():
     """每条翻译请求都从整段原文的第一个字重新流一遍，新一轮的头几个切片必然比

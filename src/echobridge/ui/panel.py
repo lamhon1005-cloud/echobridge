@@ -990,9 +990,11 @@ class ControlPanel(QWidget):
             draft_flags.extend([unit_draft] * len(sources))
         if dst and covered_units and not targets:
             # A whole-row translation without matching sentence boundaries stays together.
-            src_blocks.append("")
-            dst_blocks.append(dst)
-            draft_flags.append(draft)
+            # Google 按句块补齐后如果每一块都已有可读译文，与悬浮条同口径不再追加重复的无原文整行块。
+            if self.cfg.asr.provider != "google" or any(not t.strip() for t in dst_blocks):
+                src_blocks.append("")
+                dst_blocks.append(dst)
+                draft_flags.append(draft)
         return src_blocks, dst_blocks, draft_flags
 
     def _reflow(self, seg_id: int) -> None:

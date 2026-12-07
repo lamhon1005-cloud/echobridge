@@ -151,19 +151,43 @@ def live_caption_units(text: str, cfg=None) -> list[str]:
     units: list[str] = []
     short_zh = (cfg is not None and cfg.asr.provider == "google"
                 and cfg.google.model == "short" and cfg.mt.source_lang == "zh")
+    google_zh = (cfg is not None and cfg.asr.provider == "google"
+                 and not short_zh and cfg.mt.source_lang == "zh")
     # Short 经常把两三个字的临时猜测也标成句号，第二块须留给上一句及其迟译。
     clause_limit = 68 if short_zh else 48
 
     def append_clause(clause: str) -> None:
         clause = clause.strip()
-        while len(clause) > clause_limit and _CJK.search(clause):
-            pauses = list(re.finditer(r"[，；,;]", clause[:48]))
-            ends = [mark.end() for mark in pauses if mark.end() >= 12]
-            if not ends:
-                break
-            end = ends[-1]
-            units.append(clause[:end].strip())
-            clause = clause[end:].strip()
+        if google_zh and _CJK.search(clause):
+            # Google long/chirp_3 中文长段常只给逗号、不给句号。等超过 48 字再回退到
+            # 前一个逗号切块会让前一块突然变短（如 45→38 字），导致已上屏的句块译文
+            # 不再是前缀而瞬间清成 `…`。改为在 >=24 字的逗号后只要出现新字就单调切分：
+            # 前一块只增不减，译文前缀始终成立，字也不会跨块回跳。
+            while _CJK.search(clause):
+                cut = 0
+                for mark in re.finditer(r"[，；,;]", clause):
+                    if mark.end() >= 24:
+                        if is_meaningful(clause[mark.end():]):
+                            cut = mark.end()
+                        break
+                if not cut and len(clause) > clause_limit:
+                    pauses = list(re.finditer(r"[，；,;]", clause[:48]))
+                    ends = [mark.end() for mark in pauses if mark.end() >= 12]
+                    if ends:
+                        cut = ends[-1]
+                if not cut:
+                    break
+                units.append(clause[:cut].strip())
+                clause = clause[cut:].strip()
+        else:
+            while len(clause) > clause_limit and _CJK.search(clause):
+                pauses = list(re.finditer(r"[，；,;]", clause[:48]))
+                ends = [mark.end() for mark in pauses if mark.end() >= 12]
+                if not ends:
+                    break
+                end = ends[-1]
+                units.append(clause[:end].strip())
+                clause = clause[end:].strip()
         while len(clause) > 170:
             end = max((m.end() for m in _LIVE_CLAUSE_END.finditer(clause, 70, 150)),
                       default=clause.rfind(" ", 90, 151))

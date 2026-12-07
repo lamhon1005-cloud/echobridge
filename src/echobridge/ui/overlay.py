@@ -8,14 +8,16 @@ from time import monotonic
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QEvent,
     QPoint,
     QRect,
+    QRectF,
     Qt,
     QTimer,
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QAction, QFont, QFontMetrics, QGuiApplication
+from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QLabel,
@@ -62,8 +64,130 @@ HISTORY_READ_MS = 900
 MAX_AUTO_ROWS = 6
 #: 内存里至少保留几段，供「拉高窗口」时多显示；不够就变不出旧句子。
 ROWS_KEEP = 6
+#: 滚轮回看时内存里最多留几段。错过一句要能往回翻——留太少滚两下就到底了。
+#: 只影响内存里的行数（隐藏着），不影响屏幕上显示几段。
+SCROLLBACK_SEGMENTS = 200
+#: 滚轮一格的角度增量（Qt 标准值）。触控板给的是小增量，攒够一格再翻一句。
+WHEEL_STEP = 120
 #: 工具栏按钮统一高度：不统一时「开始」比另外几个矮 4px，一排看着是歪的。
 TOOLBAR_BTN_H = 24
+#: 右侧滚动指示条的交互热区宽度（像素）；视觉条居中绘成 4–6px 细胶囊。
+SCROLLBAR_W = 10
+
+
+class _OverlayScrollBar(QWidget):
+    """悬浮字幕右侧的垂直滚动位置条：指示当前在历史中的位置，并支持点击/拖动跳转。"""
+
+    ratioRequested = Signal(float)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._total = 0
+        self._first = 0
+        self._last = 0
+        self._reviewing = False
+        self._hovered = False
+        self._dragging = False
+        self._drag_offset = 0.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("滚动位置指示条：拖动或点击可跳转历史位置")
+
+    def set_state(self, total: int, first: int, last: int, reviewing: bool) -> None:
+        state = (int(total), int(first), int(last), bool(reviewing))
+        if state == (self._total, self._first, self._last, self._reviewing):
+            return
+        self._total, self._first, self._last, self._reviewing = state
+        self.update()
+
+    def thumb_span(self) -> tuple[float, float]:
+        """返回滑块 (top_y, height)，相对本控件坐标。"""
+        h = max(0, self.height())
+        if h <= 0 or self._total <= 0:
+            return 0.0, 0.0
+        span = max(1, self._last - self._first + 1)
+        min_thumb = min(h, max(16, min(28, h // 4)))
+        thumb_h = max(float(min_thumb), min(float(h), h * span / self._total))
+        travel = max(0.0, h - thumb_h)
+        if self._last >= self._total - 1 or self._total <= span:
+            ratio = 1.0
+        else:
+            ratio = max(0.0, min(1.0, self._first / max(1, self._total - span)))
+        return travel * ratio, thumb_h
+
+    def _emit_for_y(self, y: float, *, offset: float | None = None) -> None:
+        h = self.height()
+        _, thumb_h = self.thumb_span()
+        travel = h - thumb_h
+        if travel <= 0:
+            self.ratioRequested.emit(1.0)
+            return
+        top = (y - thumb_h / 2.0) if offset is None else (y - offset)
+        ratio = max(0.0, min(1.0, top / travel))
+        self.ratioRequested.emit(ratio)
+
+    def enterEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
+        self._hovered = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
+        self._hovered = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        y = e.position().y()
+        thumb_y, thumb_h = self.thumb_span()
+        self._dragging = True
+        if thumb_y <= y <= thumb_y + thumb_h:
+            self._drag_offset = y - thumb_y
+        else:
+            self._drag_offset = thumb_h / 2.0
+            self._emit_for_y(y, offset=self._drag_offset)
+        self.update()
+        e.accept()
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
+        if self._dragging and (e.buttons() & Qt.MouseButton.LeftButton):
+            self._emit_for_y(e.position().y(), offset=self._drag_offset)
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
+        if self._dragging and e.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.update()
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802 (Qt 命名)
+        if self._total <= 0 or self.height() <= 0 or self.width() <= 0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        active = self._hovered or self._dragging
+        bar_w = 6.0 if active else 4.0
+        x = (self.width() - bar_w) / 2.0
+        radius = bar_w / 2.0
+        track_alpha = 42 if (active or self._reviewing) else 22
+        p.setBrush(QColor(255, 255, 255, track_alpha))
+        p.drawRoundedRect(QRectF(x, 0.0, bar_w, float(self.height())), radius, radius)
+
+        thumb_y, thumb_h = self.thumb_span()
+        if thumb_h > 0:
+            if self._reviewing:
+                color = QColor(246, 178, 74, 245) if active else QColor(232, 156, 50, 225)
+            else:
+                color = QColor(255, 255, 255, 175) if active else QColor(255, 255, 255, 95)
+            p.setBrush(color)
+            p.drawRoundedRect(QRectF(x, thumb_y, bar_w, thumb_h), radius, radius)
 
 
 def overlay_font_px(width: int, height: int, scale: int = 100) -> int:
@@ -127,6 +251,8 @@ class SubtitleRow(QWidget):
         #: 无条件 setFixedHeight 会让整条字幕条抖（"字词上下跳"的一半原因）。
         self._fit_key: tuple | None = None
         self._font_key: tuple = ()
+        #: 窗口缩放后没重排（隐藏行不参与屏幕绘制，滚回来看时再排一次）。
+        self.stale = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 4, 0, 4)
         self.src = QLabel("")
@@ -284,6 +410,12 @@ class Overlay(QWidget):
         self._wipe_rows: list[tuple[SubtitleRow, int, int]] = []
         self._wipe_busy = False
         self._font_size_key: tuple[int, int, int] | None = None
+        # ---- 回看（滚轮翻页）----
+        #: 回看时锚定的那一行（窗口以它结尾）。None = 跟随最新。
+        self._review_anchor: SubtitleRow | None = None
+        #: 锚点行被裁掉/撤回时，按上次的位置夹住，窗口不会跳回直播尾部。
+        self._review_hint = 0
+        self._wheel_accum = 0
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -362,6 +494,24 @@ class Overlay(QWidget):
         self.btn_settings.adjustSize()
         #: 0 = 全部带文字；1 = 收起主界面和设置文字；2 = 仅保留语向文字
         self._btn_level = -1
+        # 回看提示：滚回去之后新字幕还在继续出，得让人一眼看出"现在没在跟随"
+        # 并且有路回来（点一下回到最新）。不点也能靠滚轮滚到底。
+        self._review_badge = QPushButton(self.frame)
+        self._review_badge.setObjectName("ovBtn")
+        self._review_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._review_badge.setToolTip(
+            "正在回看之前的字幕。滚轮上下翻页；点这里（或滚到最底）回到最新一句。"
+        )
+        self._review_badge.setStyleSheet(
+            "QPushButton{background:rgba(206,132,36,0.92);color:#ffffff;border:none;"
+            "border-radius:11px;padding:4px 10px;font-size:12px;font-weight:600;}"
+            "QPushButton:hover{background:rgba(232,156,50,0.98);}"
+        )
+        self._review_badge.clicked.connect(self.scroll_to_latest)
+        self._review_badge.hide()
+        self._scrollbar = _OverlayScrollBar(self.frame)
+        self._scrollbar.ratioRequested.connect(self.scroll_to_ratio)
+        self._scrollbar.hide()
         self.sync_controls()
 
         self._empty = QLabel("EchoBridge · 待命", self.frame)
@@ -370,8 +520,12 @@ class Overlay(QWidget):
         # Captions are children of view. The buttons only need to be stacked
         # above that view and the idle badge once, when all siblings exist.
         for button in (self.btn_back, self.btn_run, self.btn_settings,
-                       self.btn_lang, self.btn_mode):
+                       self.btn_lang, self.btn_mode, self._scrollbar):
             button.raise_()
+        # 滚轮多半落在内容区或按钮上——事件目标是 frame / QPushButton，它们
+        # 不处理滚轮也就不会冒泡到字幕条。不装过滤器的话"鼠标在字幕上滚没反应"。
+        for widget in (self.frame, *self.frame.findChildren(QWidget)):
+            widget.installEventFilter(self)
 
         # 内容列宽度由 `content_ratio` 决定。
         # 具体值每次排版都由 `_content_rect_now()` 重算，这里只是初始值。
@@ -656,7 +810,12 @@ class Overlay(QWidget):
         self._content_width = width
         self._source_base_px, self.font_px = self._font_sizes(self.width(), self.height())
         for row in self._flat:
-            self._render_row(row)
+            # 只重排屏幕上的行：回看要留几百段，全部重排会让拖边框明显卡顿。
+            # 隐藏行标记为 stale，滚回到它时再排（`_ensure_rendered`）。
+            if id(row) in self._visible_ids:
+                self._render_row(row)
+            else:
+                row.stale = True
         self._update_history()
 
     def _visible_rows(self) -> list[SubtitleRow]:
@@ -696,7 +855,13 @@ class Overlay(QWidget):
         heights = [self._row_height(r, rect.width()) for r in rows]
         gap = self._sentence_gap()
         total = sum(heights) + (len(rows) - 1) * gap
-        if uses_local_mt(self.cfg) and len(rows) == 2 and not rows[-1].src.isHidden():
+        # 回看提示条占掉的底部高度。**别叫 `reserve`**：下面本地 MT 分支的
+        # `reserve` 是"给最新一句留一折行"的高度，含义不同且已经计入 `total`。
+        badge_reserve = self._bottom_reserve()
+        # 回看的是已落句的历史行，不给"最新一句折行"留动态空档，也不改写直播锚点，
+        # 否则会把底部行往下推压到「回看中 · 点此回最新」提示条下面。
+        local_live = uses_local_mt(self.cfg) and self._review_anchor is None
+        if local_live and len(rows) == 2 and not rows[-1].src.isHidden():
             # Leave room for the newest source to wrap once. Consume that space
             # before moving its translation, even at the upper edge of the window.
             latest = rows[-1]
@@ -708,9 +873,9 @@ class Overlay(QWidget):
                 reserve = min(reserve, self._target_positions[latest] - first_line)
             gap += max(0, reserve)
             total += max(0, reserve)
-        top = rect.top() + max(0, (rect.height() - total) // 2)
+        top = rect.top() + max(0, (rect.height() - badge_reserve - total) // 2)
         top = max(top, self._top_floor(rect))
-        if uses_local_mt(self.cfg):
+        if local_live:
             # Keep the first line of a retained translation from sliding down
             # when either source wraps, or a shorter HY revision frees space.
             offsets = {}
@@ -845,6 +1010,10 @@ class Overlay(QWidget):
         self._short_tail = None
         self._history_timer.stop()
         self._history_hold = None
+        self._review_anchor = None
+        self._review_hint = 0
+        self._wheel_accum = 0
+        self._place_review_badge()
         self._empty.show()
         self._place_rows()
 
@@ -1258,8 +1427,12 @@ class Overlay(QWidget):
         rows = self._blocks.get(seg_id, ())
         if 0 <= index < len(rows) and id(rows[index]) in self._visible_ids:
             return True
-        return (not rows or self._wipe_busy or bool(self._dirty)
-                or self._layout_timer.isActive())
+        if not (not rows or self._wipe_busy or bool(self._dirty)
+                or self._layout_timer.isActive()):
+            return False
+        # 只放行最近几段的挂起预览，防止早已滚出屏幕的历史旧行抢占预览槽位。
+        recent = list(self._src_raw)[-max(self.history + 1, 2):]
+        return seg_id in recent
 
     def _short_caption(self, text: str) -> bool:
         return short_caption(self.cfg, text)
@@ -1267,6 +1440,7 @@ class Overlay(QWidget):
     def _render_row(self, row: SubtitleRow) -> None:
         src, src_draft, dst, dst_draft = row.caption
         row.elided_height = None
+        row.stale = False
         src_px = self._source_base_px
         row.src.setFixedWidth(self._content_width)
         row.dst.setFixedWidth(self._content_width)
@@ -1316,6 +1490,8 @@ class Overlay(QWidget):
             self._reflow(seg_id)
 
     def _apply_visible(self, rows: list[SubtitleRow]) -> None:
+        for row in rows:
+            self._ensure_rendered(row)
         self._shown = len(rows)
         self._visible_ids = {id(row) for row in rows}
         for row in self._flat:
@@ -1323,10 +1499,11 @@ class Overlay(QWidget):
             row.set_divider(False)
 
     def _trim_history(self, shown: list[SubtitleRow]) -> None:
-        # 等迟译时正在看的句子都保留；另外多留几段，供「把窗口拉高」时变出来。
+        # 等迟译时正在看的句子都保留；另外多留几段，供「把窗口拉高」时变出来，
+        # 以及滚轮回看时能翻回去（`SCROLLBACK_SEGMENTS`）。
         displayed = {row.seg_id for row in shown}
         ordered = list(dict.fromkeys(row.seg_id for row in self._flat))
-        keep = max(self.history + 1, ROWS_KEEP)
+        keep = max(self.history + 1, ROWS_KEEP, SCROLLBACK_SEGMENTS)
         for seg_id in ordered[:-keep]:
             if seg_id in displayed:
                 continue
@@ -1364,6 +1541,20 @@ class Overlay(QWidget):
         # 在这里重算一次，拉高 20px 就能立刻多出一段。
         self._update_history()
         before = self._visible_rows()
+        review = self._review_window()
+        if review is not None:
+            # 回看中：屏幕钉在锚点那一行，新字幕照常进内存但不上屏。
+            # 不走延时/幕帘那套——那两条都是为"跟着最新"服务的。
+            self._history_hold = None
+            self._history_timer.stop()
+            self._short_tail = None
+            self._short_tail_timer.stop()
+            self._target_positions.clear()
+            self._trim_history(review)
+            self._apply_visible(self._fitting_rows(review))
+            self._place_rows()
+            self._place_review_badge()
+            return
         latest = []
         for row in reversed(self._flat):
             if latest and self._continued_on_new_row(row, latest[-1]):
@@ -1406,6 +1597,7 @@ class Overlay(QWidget):
             self._start_wipe(clones, old_view, old_positions)
         else:
             self._note_displayed_translations(self._visible_rows())
+        self._place_review_badge()
 
     def _note_displayed_translations(self, rows: list[SubtitleRow]) -> None:
         if not self.isVisible():
@@ -1465,6 +1657,11 @@ class Overlay(QWidget):
             and not is_prefix_version(current, previous)
         )
 
+    def _ensure_rendered(self, row: SubtitleRow) -> None:
+        """隐藏行在缩放后没重排过：要用它的高度/上屏之前先补一次。"""
+        if row.stale:
+            self._render_row(row)
+
     def _row_height(self, row: SubtitleRow, width: int | None = None) -> int:
         """按实际字宽算这一行要多高，顺带把标签高度钉死。
 
@@ -1472,13 +1669,14 @@ class Overlay(QWidget):
         实测 456 个字符的译文只报 165px（实际要 320px），窗口设小了，
         后半句就被裁掉——"说着说着字幕没了"多半是这里。
         """
+        self._ensure_rendered(row)
         return row.fit_height(self._content_width if width is None else width)
 
     def _fitting_rows(self, rows: list[SubtitleRow]) -> list[SubtitleRow]:
         if not rows or not FIT_CLIP_FIX:
             return rows
         rect = self._content_rect_now()
-        avail = max(1, rect.height() - self._top_floor(rect) - PAD_MIN)
+        avail = max(1, rect.height() - self._top_floor(rect) - PAD_MIN - self._bottom_reserve())
         latest = rows[-1]
         for row in rows:
             if row.elided_height is not None and row.elided_height != avail:
@@ -1622,9 +1820,210 @@ class Overlay(QWidget):
         self._wipe_busy = False
         self._drop_clones(clones)
         self._place_rows()
+        self._place_scrollbar()
         self._note_displayed_translations(self._visible_rows())
         if self._dirty and not self._dirty_timer.isActive():
             self._dirty_timer.start()
+
+    # ------------------------------------------------------------------ 回看
+    # 滚轮往上 = 往回翻一句。翻回去之后不再跟随（新字幕进内存但不上屏），
+    # 滚到最底或点右下角提示条就恢复跟随。错过一句时不用再回主界面找。
+    def _anchor_index(self) -> int | None:
+        row = self._review_anchor
+        if row is None:
+            return None
+        try:
+            return self._flat.index(row)
+        except ValueError:
+            return None
+
+    def _review_window(self) -> list[SubtitleRow] | None:
+        """回看时该显示哪几行：以锚点行结尾的 `history` 行。None = 跟随最新。"""
+        if self._review_anchor is None:
+            return None
+        flat = self._flat
+        if not flat:
+            self._review_anchor = None
+            return None
+        idx = self._anchor_index()
+        if idx is None:
+            # 锚点那行被裁掉或撤回了：按上次的位置夹住，别跳回直播尾部。
+            idx = max(0, min(len(flat) - 1, self._review_hint))
+            self._review_anchor = flat[idx]
+        else:
+            self._review_hint = idx
+        return flat[max(0, idx - self.history + 1): idx + 1]
+
+    def _review_floor(self) -> int:
+        """翻到最顶时的锚点下限：尽量保留一屏，同时保证 `flat[0]` 一定看得见。
+
+        窗口较矮或顶部句子较长时，`_fitting_rows(flat[:history])` 可能只装得下
+        最后 1 行；把锚点死钉在 `history - 1` 会让 `flat[0]` 永远滚不到。
+        """
+        flat = self._flat
+        limit = min(len(flat), max(1, self.history))
+        if limit <= 1 or not FIT_CLIP_FIX:
+            return max(0, limit - 1)
+        rect = self._content_rect_now()
+        badge_h = (TOOLBAR_BTN_H + 8) if getattr(self, "_review_badge", None) is not None else 0
+        avail = max(1, rect.height() - self._top_floor(rect) - PAD_MIN - badge_h)
+        gap = self._sentence_gap()
+        used = 0
+        fit = 0
+        for row in flat[:limit]:
+            if row.elided_height is not None and row.elided_height != avail:
+                self._render_row(row)
+            h = self._row_height(row, rect.width())
+            needed = h if fit == 0 else gap + h
+            if fit > 0 and used + needed > avail:
+                break
+            used += needed
+            fit += 1
+        return max(0, fit - 1)
+
+    def scroll_rows(self, steps: int) -> None:
+        """往回（`steps` > 0）或往前翻几行。翻到最新一行即恢复跟随。"""
+        steps = int(steps)
+        if not steps or not self._flat:
+            return
+        self._finish_wipe()
+        self._sync_metrics()
+        self._update_history()
+        flat = self._flat
+        idx = self._anchor_index()
+        if idx is None:
+            visible = self._visible_rows()
+            idx = flat.index(visible[-1]) if visible and visible[-1] in flat else len(flat) - 1
+        target = idx - steps
+        # 只有逼近顶部时才量顶部实际可同屏行数，避免长历史中段滚动触发隐藏行提前重排。
+        upper_floor = max(0, min(len(flat) - 1, self.history - 1))
+        floor = self._review_floor() if target < upper_floor else upper_floor
+        new = max(floor, min(len(flat) - 1, target))
+        self._review_hint = new
+        # 滚到底 = 没有更新的句子可看了，回到跟随；触底或触顶停住时清残留滚轮增量。
+        if new >= len(flat) - 1:
+            self._review_anchor = None
+            self._wheel_accum = 0
+        else:
+            self._review_anchor = flat[new]
+            if new == idx:
+                self._wheel_accum = 0
+        self._flush_layout()
+
+    def scroll_to_latest(self) -> None:
+        """回到最新一句并恢复跟随。"""
+        self._review_anchor = None
+        self._review_hint = 0
+        self._wheel_accum = 0
+        self._finish_wipe()
+        self._flush_layout()
+
+    def scroll_to_ratio(self, ratio: float) -> None:
+        """按 0.0（最顶）~ 1.0（最新）直接跳转到对应历史位置。"""
+        if not self._flat:
+            return
+        self._finish_wipe()
+        self._sync_metrics()
+        self._update_history()
+        flat = self._flat
+        ratio = max(0.0, min(1.0, float(ratio)))
+        if ratio >= 1.0:
+            self.scroll_to_latest()
+            return
+        floor = self._review_floor()
+        last = len(flat) - 1
+        if last <= floor:
+            self.scroll_to_latest()
+            return
+        target = floor + round(ratio * (last - floor))
+        new = max(floor, min(last, target))
+        self._review_hint = new
+        self._wheel_accum = 0
+        if new >= last:
+            self._review_anchor = None
+        else:
+            self._review_anchor = flat[new]
+        self._flush_layout()
+
+    def wheelEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
+        delta = e.angleDelta().y() or e.angleDelta().x()
+        if not delta:
+            e.ignore()
+            return
+        # 触控板/高精度滚轮给的是小增量：攒够一格（120）再翻一句。
+        # 用向零截断而不是 `//`：Python 里 `-10 // 120 == -1`，向下轻触就会立刻翻页并留反向余数。
+        self._wheel_accum += delta
+        steps = int(self._wheel_accum / WHEEL_STEP)
+        if steps:
+            self._wheel_accum -= steps * WHEEL_STEP
+            self.scroll_rows(steps)
+        e.accept()
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802 (Qt 命名)
+        """内容区/按钮上的滚轮也归字幕条翻页（见 `installEventFilter` 处）。"""
+        if ev.type() == QEvent.Type.Wheel:
+            self.wheelEvent(ev)
+            return True
+        return super().eventFilter(obj, ev)
+
+    def _review_badge_text(self) -> str:
+        if self._review_anchor is None or not self._flat:
+            return "回看中 · 点此回最新"
+        visible = self._visible_rows()
+        if visible and visible[-1] in self._flat:
+            pos = self._flat.index(visible[-1]) + 1
+        else:
+            idx = self._anchor_index()
+            pos = (idx + 1) if idx is not None else min(len(self._flat), self._review_hint + 1)
+        return f"回看 {pos}/{len(self._flat)} · 点此回最新"
+
+    def _bottom_reserve(self) -> int:
+        """回看提示占掉的底部高度：内容别被它压住。"""
+        if self._review_anchor is None or getattr(self, "_review_badge", None) is None:
+            return 0
+        return TOOLBAR_BTN_H + 8
+
+    def _place_scrollbar(self) -> None:
+        bar = getattr(self, "_scrollbar", None)
+        if bar is None:
+            return
+        flat = self._flat
+        visible = self._visible_rows()
+        top = 8 + TOOLBAR_BTN_H + 6
+        track_h = self.height() - top - 10
+        if not flat or not visible or len(flat) <= len(visible) or track_h < 20:
+            if bar.isVisible():
+                bar.hide()
+            return
+        first = flat.index(visible[0]) if visible[0] in flat else 0
+        last = flat.index(visible[-1]) if visible[-1] in flat else len(flat) - 1
+        bar.setGeometry(max(4, self.width() - SCROLLBAR_W - 6), top, SCROLLBAR_W, track_h)
+        bar.set_state(len(flat), first, last, self._review_anchor is not None)
+        bar.raise_()
+        if not bar.isVisible():
+            bar.show()
+
+    def _place_review_badge(self) -> None:
+        self._place_scrollbar()
+        badge = getattr(self, "_review_badge", None)
+        if badge is None:
+            return
+        if self._review_anchor is None or not self._flat:
+            if badge.isVisible():
+                badge.hide()
+            return
+        text = self._review_badge_text()
+        if badge.text() != text:
+            badge.setText(text)
+        badge.adjustSize()
+        badge.setFixedHeight(TOOLBAR_BTN_H)
+        bar = getattr(self, "_scrollbar", None)
+        right_margin = (SCROLLBAR_W + 12) if (bar is not None and bar.isVisible()) else 10
+        badge.move(max(4, self.width() - badge.width() - right_margin),
+                   max(4, self.height() - badge.height() - 8))
+        badge.raise_()
+        if not badge.isVisible():
+            badge.show()
 
     # ------------------------------------------------------------------ 交互
     EDGE = 10  # 边缘抓取范围（像素）
@@ -1818,6 +2217,16 @@ class Overlay(QWidget):
             action.setChecked(self._gap_setting() == value)
             action.triggered.connect(lambda checked=False, v=value: self.set_row_gap(v))
         m.addAction(act_auto_h)
+        m.addSeparator()
+        # 回看：滚轮本来就能翻，菜单里再给两个入口（触控板/没滚轮的人）。
+        act_back = QAction("回看上一句（滚轮向上）", self)
+        act_back.setEnabled(bool(self._flat))
+        act_back.triggered.connect(lambda: self.scroll_rows(1))
+        act_latest = QAction("回到最新一句", self)
+        act_latest.setEnabled(self._review_anchor is not None)
+        act_latest.triggered.connect(self.scroll_to_latest)
+        m.addAction(act_back)
+        m.addAction(act_latest)
         m.addSeparator()
         for a in (act_op_up, act_op_dn, act_click):
             m.addAction(a)

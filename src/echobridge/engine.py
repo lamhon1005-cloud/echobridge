@@ -280,6 +280,9 @@ class Engine:
         self._mt_stop_signaled = False
         self._live_caption_cv = threading.Condition()
         self._live_caption_job: _LiveCaption | None = None
+        self._live_caption_backlog: deque[_LiveCaption] = deque()
+        self._live_caption_sent: dict[tuple[int, int], tuple[str, bool, tuple[int, str] | None]] = {}
+        self._live_caption_row_vid: dict[int, int] = {}
         self._live_caption_latest = (0, 0)
         self._live_caption_done = True
         self._live_caption_next_at = 0.0
@@ -732,6 +735,9 @@ class Engine:
             self._mt_stop_signaled = False
             with self._live_caption_cv:
                 self._live_caption_job = None
+                self._live_caption_backlog.clear()
+                self._live_caption_sent.clear()
+                self._live_caption_row_vid.clear()
                 self._live_caption_latest = (0, 0)
                 self._live_caption_done = not (self._translate and caps.uses_live_caption_units(self.cfg))
             # 新一场：入站缓冲与 feeder 停机状态一并重置。旧场残留的 held/inbox
@@ -1422,19 +1428,41 @@ class Engine:
             age = now - self._seg.t_onset
             if self._pol.pause_window_s:
                 # 连续讲话先等真实短停顿，未完的连接词再等下一次机会。
-                tail = self._seg.text.rstrip(".。！？!?，, ")
-                within_window = age < self.max_segment_s + self._pol.pause_window_s
-                required_ms = 420 if self._rows.cjk or age >= 12.0 else 600
-                if not within_window:
-                    required_ms = 200
+                raw_text = self._seg.text.rstrip()
+                tail = raw_text.rstrip(".。！？!?，, ")
+                window = (
+                    self._pol.pause_window_s_cjk
+                    if self._rows.cjk and self._pol.pause_window_s_cjk
+                    else self._pol.pause_window_s
+                )
+                within_window = age < self.max_segment_s + window
+                if self._rows.cjk:
+                    # 中文连续讲话的气口通常只有 180–350ms（快语速辩论里 20 秒内
+                    # 几乎没有 420ms 以上跌落）；且中文句末常以「的/们」收口，不能拿
+                    # 英文/全表 `open_tail` 拦住，否则会拖满 24 秒攒出 200 字不分段。
+                    if within_window:
+                        required_ms = 260 if age < self.max_segment_s + 2.0 else 180
+                    else:
+                        required_ms = 140
+                    # 慢模型（chirp_3）可能尚未给草稿；有字时只在真正未完的连词/介词处再等。
+                    complete = bool(tail) and (
+                        raw_text[-1:] in "。！？!?，；;,"
+                        or tail[-1] not in "和与及或而但因把被从对之于"
+                    )
+                    hard_cap = self.max_segment_s + window + 2.0
+                else:
+                    required_ms = 420 if age >= 12.0 else 600
+                    if not within_window:
+                        required_ms = 200
+                    # 慢模型可能尚未给草稿。较长停顿足以结束上传，让服务返回整句。
+                    complete = bool(tail) and not open_tail(tail + ".")
+                    hard_cap = self.max_segment_s + window + 4.0
                 paused = self._seg.soft_pause_ms >= required_ms
-                # 慢模型可能尚未给草稿。较长停顿足以结束上传，让服务返回整句。
-                complete = bool(tail) and not open_tail(tail + ".")
                 if paused and (complete or self._seg.soft_pause_ms >= 720):
                     self._finalize(now, keep_vad=False, cut=True)
                     self._preroll.clear()
                 # 快语速到达目标时长时，留一段找停顿的余量，避免在发音中关流。
-                elif age >= self.max_segment_s + self._pol.pause_window_s + 4.0 and self._ready_to_cut(now):
+                elif age >= hard_cap and self._ready_to_cut(now):
                     self._roll(now, cut=self._pol.cut_is_boundary)
             elif (self._pol.cut_at_pause and not res.soft_break
                   and age < self.max_segment_s + 1.5
@@ -3278,16 +3306,54 @@ class Engine:
                 self._close_mt_preview(row_id, stream_id, discard=True)
             raise
 
+    def _queue_google_caption_backlog_locked(
+        self, ev: Event, units: list[str], end_exclusive: int, now: float,
+    ) -> bool:
+        """为 Google 多块段补齐已封口或被改写的前序句块（调用方须持有 `_live_caption_cv`）。"""
+        queued = False
+        min_row = max(0, self._live_caption_latest[0] - 1)
+        if self._live_caption_backlog:
+            self._live_caption_backlog = deque(
+                j for j in self._live_caption_backlog if j.row >= min_row
+            )
+        for i in range(end_exclusive):
+            unit = units[i].strip()
+            if not _meaningful(unit):
+                continue
+            previous = ev.meta.get("caption_previous") if i == 0 else None
+            if self._live_caption_sent.get((ev.seg_id, i)) == (unit, True, previous):
+                continue
+            job = _LiveCaption(
+                row=ev.seg_id, seg=ev.meta.get("seg", ev.seg_id),
+                rev=ev.meta.get("rev", 0), index=i,
+                source=unit, full=ev.text, final=True, queued_at=now,
+                previous=previous,
+            )
+            found = False
+            for pos, existing in enumerate(self._live_caption_backlog):
+                if existing.row == ev.seg_id and existing.index == i:
+                    found = True
+                    if (existing.source != unit or existing.rev < job.rev
+                            or existing.previous != previous):
+                        self._live_caption_backlog[pos] = job
+                        queued = True
+                    break
+            if not found:
+                self._live_caption_backlog.append(job)
+                queued = True
+        return queued
+
     def _offer_live_caption(self, ev: Event) -> None:
         units = live_caption_units(ev.text, self.cfg)
         final = ev.kind == "final" and not ev.meta.get("placeholder")
         tail = units[-1] if units else ""
         text = tail if final else stable_prefix(tail)
+        google = self.cfg.asr.provider == "google"
         if not final and self.cfg.mt.source_lang == "en" and (last_word := tail_word(text)):
             if last_word in _EN_COMPOUND_PREFIXES:
                 text = tail.rstrip(".?!")
             elif open_tail(text + "."):
-                if self.cfg.asr.provider == "google":
+                if google:
                     # 稀疏草稿可能只回一次，句尾介词不应拦住已说完的长前缀。
                     while text and open_tail(text + "."):
                         text = text.rpartition(" ")[0].rstrip(" ,;:")
@@ -3298,15 +3364,42 @@ class Engine:
                 else:
                     text = ""
         index = len(units) - 1
-        if (self.cfg.asr.provider == "google" and self.cfg.interim.enabled and not final
-                and index > 0 and len(text) < self.cfg.interim.min_chars):
-            index -= 1
-            text = units[index]
         with self._live_caption_cv:
             key = (ev.seg_id, ev.meta["vid"])
-            if self._live_caption_done or key < self._live_caption_latest:
+            if self._live_caption_done:
                 return
-            self._live_caption_latest = key
+            now = self._clock()
+            if google:
+                if ev.meta["vid"] < self._live_caption_row_vid.get(ev.seg_id, 0):
+                    return
+                self._live_caption_row_vid[ev.seg_id] = ev.meta["vid"]
+                if len(self._live_caption_row_vid) > 256:
+                    for old_row in sorted(self._live_caption_row_vid)[:-128]:
+                        self._live_caption_row_vid.pop(old_row, None)
+                if key < self._live_caption_latest:
+                    # 上一行（仍在悬浮条可见）的多块真定稿如果在新行开口后才到，
+                    # 不能整条丢弃——把其中漏译或被改写的句块补进 backlog，不抢当前行草稿位。
+                    if (final and len(units) > 1
+                            and ev.seg_id >= self._live_caption_latest[0] - 1):
+                        if self._queue_google_caption_backlog_locked(ev, units, len(units), now):
+                            self._live_caption_cv.notify()
+                    return
+                self._live_caption_latest = key
+                if len(units) > 1:
+                    limit = len(units) if final else len(units) - 1
+                    queued_backlog = self._queue_google_caption_backlog_locked(ev, units, limit, now)
+                    if final:
+                        if self._live_caption_job and self._live_caption_job.row == ev.seg_id:
+                            self._live_caption_job = None
+                        if queued_backlog:
+                            self._live_caption_cv.notify()
+                        return
+                    if queued_backlog:
+                        self._live_caption_cv.notify()
+            else:
+                if key < self._live_caption_latest:
+                    return
+                self._live_caption_latest = key
             if not final and (not self.cfg.interim.enabled or len(text) < self.cfg.interim.min_chars):
                 # 句首还短时撤掉上一句等待发送的草稿。
                 old = self._live_caption_job
@@ -3322,12 +3415,13 @@ class Engine:
             self._live_caption_job = _LiveCaption(
                 row=ev.seg_id, seg=ev.meta.get("seg", ev.seg_id),
                 rev=ev.meta.get("rev", 0), index=index,
-                source=text, full=ev.text, final=final, queued_at=self._clock(),
+                source=text, full=ev.text, final=final, queued_at=now,
                 previous=ev.meta.get("caption_previous") if index == 0 else None,
             )
             self._live_caption_cv.notify()
 
     def _read_live_caption(self, job: _LiveCaption, stream_id: int | None) -> None:
+        delivered = False
         try:
             snapshot = self._context_snapshot(job.row)
             context = list(snapshot.pairs) if snapshot else list(self._context.copy())
@@ -3347,9 +3441,14 @@ class Engine:
                     preview_request="caption", caption_index=job.index, caption_source=job.source,
                     caption_only=True, caption_committed=job.final, caption_previous=job.previous,
                 )
+                delivered = True
         except Exception as exc:
             self._emit(Event("error", job.row, str(exc), meta={"scope": "mt", "caption_only": True}))
         finally:
+            if not delivered and self.cfg.asr.provider == "google":
+                with self._live_caption_cv:
+                    if self._live_caption_sent.get((job.row, job.index)) == (job.source, job.final, job.previous):
+                        self._live_caption_sent.pop((job.row, job.index), None)
             if stream_id is not None:
                 self._close_mt_preview(job.row, stream_id)
 
@@ -3358,21 +3457,39 @@ class Engine:
         interval = self.cfg.interim.interval_s
         if self.cfg.mt.provider != "deepseek":
             interval = max(LIVE_CAPTION_INTERVAL_S, interval)
+        google = self.cfg.asr.provider == "google"
         while True:
             with self._live_caption_cv:
                 while True:
                     wait = self._live_caption_next_at - self._clock()
+                    backlog_ready = bool(self._live_caption_backlog)
                     pending = self._live_caption_job
-                    if self._live_caption_done and (pending is None or not pending.final):
+                    if self._live_caption_done and not backlog_ready and (pending is None or not pending.final):
                         return
-                    if pending is not None and wait <= 0:
+                    if (backlog_ready or pending is not None) and wait <= 0:
                         break
-                    self._live_caption_cv.wait(wait if pending is not None else None)
-                job, self._live_caption_job = self._live_caption_job, None
+                    self._live_caption_cv.wait(wait if (backlog_ready or pending is not None) else None)
+                if self._live_caption_backlog:
+                    job = self._live_caption_backlog.popleft()
+                else:
+                    job, self._live_caption_job = self._live_caption_job, None
                 now = self._clock()
-                if now - job.queued_at > self.cfg.interim.stale_s:
+                stale_limit = max(self.cfg.interim.stale_s, 10.0) if (google and job.final) else self.cfg.interim.stale_s
+                if now - job.queued_at > stale_limit:
                     continue
-                if last and (last.row, last.index, last.previous) == (job.row, job.index, job.previous):
+                if google:
+                    if job.row < self._live_caption_latest[0] - 1:
+                        continue
+                    prev_sent = self._live_caption_sent.get((job.row, job.index))
+                    if (prev_sent is not None and prev_sent[2] == job.previous
+                            and is_prefix_version(job.source, prev_sent[0])
+                            and (not job.final or (prev_sent[1] and job.source == prev_sent[0]))):
+                        continue
+                    self._live_caption_sent[(job.row, job.index)] = (job.source, job.final, job.previous)
+                    if len(self._live_caption_sent) > 256:
+                        for old_key in sorted(self._live_caption_sent)[:-128]:
+                            self._live_caption_sent.pop(old_key, None)
+                elif last and (last.row, last.index, last.previous) == (job.row, job.index, job.previous):
                     if is_prefix_version(job.source, last.source) and (
                         not job.final or last.final and job.source == last.source
                     ):

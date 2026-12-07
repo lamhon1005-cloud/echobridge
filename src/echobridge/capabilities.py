@@ -174,6 +174,11 @@ class SubtitlePolicy:
     #: 打开后到点先等一个 200ms 词间停顿再切（最多多等 1.5 秒）。
     cut_at_pause_latin: bool = False
     pause_window_s: float = 0.0  # 硬切前可等自然停顿的时长，适用于中英文。
+    #: **中文/日韩**的停顿等待窗口，覆盖 `pause_window_s`。0 = 沿用 `pause_window_s`。
+    #: 中文连续讲话语速快（5–6 字/秒），沿用英文的 14 秒窗口会在快语速辩论里把
+    #: 24 秒、130–200 字、5–8 句全部攒进同一段；收窄中文窗口可按自然气口及时分段，
+    #: 同时保留英文 14 秒窗口不变（只给 Google 用，其余引擎为 0）。
+    pause_window_s_cjk: float = 0.0
     #: **接受"前缀版本"的译文**（累积型识别器专用，默认关）。
     #:
     #: 火山 / 阿里 / Qwen 一个字幕行会一路长到底，而一次翻译往返要 0.5–2 秒：
@@ -287,6 +292,7 @@ GOOGLE_CHUNK = SubtitlePolicy(
     min_silence_ms=800,
     min_silence_ms_cjk=620,
     pause_window_s=14.0,
+    pause_window_s_cjk=4.0,
     max_segment_s=6.0,
     max_chars=600,
     cut_is_boundary=True,

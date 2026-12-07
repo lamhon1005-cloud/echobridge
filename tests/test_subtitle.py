@@ -252,3 +252,55 @@ def test_phrase_breaks_splits_on_punctuation_but_not_commas():
     # 没有标点的尾巴也返回（留给下一版续写）
     assert phrase_breaks("第一是安全，还在说") == ["第一是安全，还在说"]
     assert phrase_breaks("") == []
+
+
+def test_google_zh_live_caption_units_split_monotonically_without_shrinking():
+    """Google long/chirp_3 中文只给逗号时，前一块单调切出、永不回缩，已翻前缀不失效；short/非 Google 不受影响。"""
+    from echobridge.config import AppConfig
+    from echobridge.subtitle import live_caption_units
+    from echobridge.ui.caption import translation_fits
+
+    cfg = AppConfig()
+    cfg.asr.provider = "google"
+    cfg.google.model = "long"
+    cfg.mt.source_lang, cfg.mt.target_lang = "zh", "en"
+
+    full = (
+        "我让你看尽这个世间所有丑恶的部分，你会想要跳楼，"
+        "如果让你挑选你觉得值得奋斗的部分，你会觉得我要改进，"
+        "而大多数人都在中间挑一半挑一半。"
+    )
+    prev_u0 = ""
+    translated_u0 = ""
+    for n in range(1, len(full) + 1):
+        units = live_caption_units(full[:n], cfg)
+        if not units:
+            continue
+        u0 = units[0]
+        if prev_u0:
+            assert len(u0) >= len(prev_u0), f"前一块在第 {n} 字处回缩：{prev_u0!r} -> {u0!r}"
+            assert u0.startswith(prev_u0)
+        if translated_u0:
+            assert translation_fits(cfg, translated_u0, u0), f"前一块切分后旧译前缀失效：{translated_u0!r} vs {u0!r}"
+        prev_u0 = u0
+        if len(units) == 1:
+            translated_u0 = stable_prefix(u0) or translated_u0
+
+    assert live_caption_units(full, cfg) == [
+        "我让你看尽这个世间所有丑恶的部分，你会想要跳楼，",
+        "如果让你挑选你觉得值得奋斗的部分，你会觉得我要改进，",
+        "而大多数人都在中间挑一半挑一半。",
+    ]
+
+    # 隔离校验：Google short 与非 Google 引擎均维持原有 68/48 阈值逻辑
+    short_cfg = AppConfig()
+    short_cfg.asr.provider = "google"
+    short_cfg.google.model = "short"
+    short_cfg.mt.source_lang, short_cfg.mt.target_lang = "zh", "en"
+    sample_45 = "我让你看尽这个世间所有丑恶的部分，你会想要跳楼，如果让你挑选你觉得值得奋斗的部分"
+    assert len(live_caption_units(sample_45, short_cfg)) == 1
+
+    mai_cfg = AppConfig()
+    mai_cfg.asr.provider = "azure_mai_sdk"
+    mai_cfg.mt.source_lang, mai_cfg.mt.target_lang = "zh", "en"
+    assert len(live_caption_units(sample_45, mai_cfg)) == 1

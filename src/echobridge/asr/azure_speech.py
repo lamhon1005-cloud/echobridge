@@ -22,9 +22,78 @@ import numpy as np
 
 from ..config import MAI_SDK_REGIONS, AppConfig, AzureConfig
 from .base import end_piece, join_text, merge_overlap
-from .link import owner_of
+from .link import PendingAudio, owner_of
 
 MIN_SECONDS = 0.4
+
+#: MAI 偏移倒退超过该毫秒数时，判定 SDK 底层发生重连导致 offset 归零。
+MAI_OFFSET_RESET_DROP_MS = 5000.0
+#: MAI 持续推送有效语音但无任何文本进展/定稿超过该秒数，判定服务端静默停流。
+MAI_STALL_WATCHDOG_S = 10.0
+#: 连续静音达到该毫秒数后清零有声停滞计数（说话已停，不算卡流）。
+MAI_STALL_SILENCE_RESET_MS = 2500.0
+#: 有效语音帧 RMS 门限（约 -46 dBFS），避免静音/保活帧触发停流看门狗。
+MAI_VOICE_RMS_FLOOR = 0.005
+#: 两次自动重建会话之间的最短冷却时间（秒）。
+MAI_RECONNECT_COOLDOWN_S = 8.0
+#: 后台重建期间保留的音频缓冲上限（3 秒 @ 16kHz 16-bit 单声道）。
+MAI_RECONNECT_BUFFER_BYTES = 32000 * 3
+
+#: MAI 中文定稿的句末标点。**服务端不给**，本地补。
+#:
+#: 实测（`test video/quality_samples/zh-fin-120s.wav` 与 `speech_zh.wav`，
+#: 2026-12-07）：中文 `recognized` 的全文**一个标点都没有**，而同一段音频的
+#: 英文 `recognized` 标点齐全。中间结果（`recognizing`）里偶尔带标点，
+#: 定稿反而全丢——所以不能靠"等它自己给"。
+#:
+#: 服务端开关逐个试过，**全部无效**：`OutputFormat.Detailed`、
+#: `RequestPunctuationBoundary`、`RequestSentenceBoundary`、
+#: `Speech_SegmentationStrategy=Semantic/Time`、`enable_dictation()`、
+#: `PostProcessingOption`、词级时间戳、2.5 模型名（服务端报
+#: `Unknown speech.context.model.name`）。换 region 也没用（其它三个区
+#: 401，凭证只对 eastus2 有效）。
+#:
+#: 后果：中文一行 141 字没有句号，`sentence_state()` 恒为 `NONE`——
+#: 字幕永不封口、译文按句对齐凑不齐句数，翻译层拿到的也是一整段没有句界的
+#: 中文。补一个句末标点就能让整条链路重新看见句界（见 `mai_finish`）。
+
+
+#: 多短的 SDK 句段算「没说完的碎片」。实测同一段 75 秒中文里，MAI 切出的
+#: 句段长度是 4 / 12 / 17 / 40 / 71 / 90 / 141 字——前三个是半句
+#: （"所以我刚才我们也讲就是说"），后面才是完整句子。20 字正好卡在两者之间。
+MAI_FRAGMENT_MAX_CHARS = 20
+
+#: 短碎片最多挂这么久（秒）。到了就当一条完整句段交出去，不无限等下一条。
+#: 实测相邻句段的间隔在 0.4–1.5 秒之间，1.2 秒能覆盖绝大多数合并机会，
+#: 又不至于让一句话的落句/译文明显变慢。
+MAI_FRAGMENT_HOLD_S = 1.2
+
+
+def _is_cjk_text(text: str) -> bool:
+    """这段文本是不是中文（含中英混排）。MAI 英文句段一律不合并、不补标点。"""
+    return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
+
+
+def mai_finish(text: str) -> str:
+    """给 MAI 的一条中文定稿补句末标点；英文、已有标点的原样返回。
+
+    不转调 `end_piece`：中英混排或数字结尾（如「目标定在3800」「这个词叫做the」）
+    末字是 ASCII，`end_piece` 会补英文句点 `.`，后续句界判据会按英文假句点处理
+    （`open_tail` 判未完）。已确认含中文时固定补中文 `。`，并穿透收尾引号检查。
+    """
+    t = (text or "").rstrip()
+    if not t:
+        return t
+    # 英文/拉丁文本：MAI 自己给标点，一个字都不动。
+    if not any("\u4e00" <= ch <= "\u9fff" for ch in t):
+        return t
+    tail = t.rstrip("\"'”’」』）)]】》")
+    if not tail:
+        return t
+    # 已有句末标点，或段尾停在逗号/顿号/分号/冒号上：原样保留，不补出 "，。" / "。。"
+    if tail[-1] in "。！？!?….，、；：,;:":
+        return t
+    return t + "。"
 
 
 def _to_pcm16(chunk: np.ndarray) -> bytes:
@@ -59,6 +128,7 @@ class AzureSpeechAsr:
 
         self.az = az
         self._model = model
+        self._phrases = [str(p).strip() for p in (phrases or ()) if str(p).strip()]
         self.on_error = on_error or (lambda m: None)
         self._lock = threading.Lock()
         self._partial = ""
@@ -78,6 +148,16 @@ class AzureSpeechAsr:
         self._closed_segs: set[int] = set()
         self._late: dict[int, str] = {}
         self._sink = None
+        self._auto_lang = not (az.language or "").strip()
+
+        self._stream, self._rec = self._open_recognizer()
+
+    def _open_recognizer(self, *, gen: int | None = None):
+        """构造 PushAudioInputStream + SpeechRecognizer 并启动连续识别。"""
+        speechsdk = self._sdk
+        sp_audio = speechsdk.audio
+        az = self.az
+        model = self._model
 
         cfg = speechsdk.SpeechConfig(subscription=az.api_key, region=az.region)
         if model:
@@ -101,8 +181,8 @@ class AzureSpeechAsr:
                 if hasattr(speechsdk.PropertyId, pid):
                     cfg.set_property(getattr(speechsdk.PropertyId, pid), val)
 
-        self._stream = sp_audio.PushAudioInputStream()
-        audio_cfg = sp_audio.AudioConfig(stream=self._stream)
+        stream = sp_audio.PushAudioInputStream()
+        audio_cfg = sp_audio.AudioConfig(stream=stream)
 
         kwargs = {"speech_config": cfg, "audio_config": audio_cfg}
         if self._auto_lang:
@@ -116,21 +196,29 @@ class AzureSpeechAsr:
                 cfg.speech_recognition_language = "zh-CN"
                 self._auto_lang = False
 
-        self._rec = speechsdk.SpeechRecognizer(**kwargs)
+        rec = speechsdk.SpeechRecognizer(**kwargs)
 
-        if phrases:
+        if self._phrases:
             try:
-                g = speechsdk.PhraseListGrammar.from_recognizer(self._rec)
-                for p in phrases:
-                    if str(p).strip():
-                        g.addPhrase(str(p).strip())
+                g = speechsdk.PhraseListGrammar.from_recognizer(rec)
+                for p in self._phrases:
+                    g.addPhrase(p)
             except Exception as e:
                 self.on_error(f"热词表设置失败（不影响识别）：{e}")
 
-        self._rec.recognizing.connect(self._on_recognizing)
-        self._rec.recognized.connect(self._on_recognized)
-        self._rec.canceled.connect(self._on_canceled)
-        self._rec.start_continuous_recognition()
+        self._bind_recognizer_events(rec, gen=gen)
+        rec.start_continuous_recognition()
+        return stream, rec
+
+    def _bind_recognizer_events(self, rec, *, gen: int | None = None) -> None:
+        rec.recognizing.connect(self._on_recognizing)
+        rec.recognized.connect(self._on_recognized)
+        rec.canceled.connect(self._on_canceled)
+        if hasattr(rec, "session_stopped"):
+            rec.session_stopped.connect(self._on_session_stopped)
+
+    def _on_session_stopped(self, evt) -> None:
+        pass
 
     # ------------------------------------------------------------------ 事件
     @staticmethod
@@ -387,15 +475,85 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
         self._turn_history: dict[int, dict[float, str]] = {}
         self._draft_start_ms = -1.0
         self._draft_result_id = ""
+        self._draft_synthetic = False
         self._retired_draft_ids: deque[str] = deque(maxlen=64)
         self._handoff_ms: float | None = None
+        #: 挂起中的短碎片（起始/结束/原文）与挂起时刻。
+        self._held: tuple[float, float, str] | None = None
+        self._held_at = 0.0
+        # 偏移连续性与断流/静默停流自愈（在 super().__init__ 前初始化，兼容测试 mock）。
+        self._closed = False
+        self._samples = 0
+        self._seg = 0
+        self._offset_base = 0.0
+        self._last_offset_ms = -1.0
+        self._session_gen = 0
+        self._reconnecting = False
+        self._need_reconnect = False
+        self._last_reconnect_t: float | None = None
+        self._stalled_speech_ms = 0.0
+        self._silent_run_ms = 0.0
+        self._last_sdk_text = ""
+        self._pending_reconnect = PendingAudio(max_bytes=MAI_RECONNECT_BUFFER_BYTES)
         super().__init__(az, on_error, model=MAI_SDK_MODEL)
+
+    def _bind_recognizer_events(self, rec, *, gen: int | None = None) -> None:
+        session_gen = self._session_gen if gen is None else gen
+
+        def _guard(fn):
+            def _wrapped(evt):
+                if session_gen != self._session_gen:
+                    return
+                fn(evt)
+            return _wrapped
+
+        rec.recognizing.connect(_guard(self._on_recognizing))
+        rec.recognized.connect(_guard(self._on_recognized))
+        rec.canceled.connect(_guard(self._on_canceled))
+        if hasattr(rec, "session_stopped"):
+            rec.session_stopped.connect(_guard(self._on_session_stopped))
+
+    def _abs_mai_offset_locked(
+        self, raw_ms: float, dur_ms: float = 0.0, *, advance_last: bool = True
+    ) -> float:
+        """把 MAI 的 SDK 偏移换算为本场连续毫秒。
+
+        Azure Speech SDK 底层自动重连后 `result.offset` 会归零重新计数；不补偿就会
+        比当前 `_seg_marks` 小几十秒，导致后续所有定稿被 `_late_owner_locked` 判给
+        早已关闭并移出 `_awaiting` 的历史旧段而静默丢失。
+        """
+        if self._last_offset_ms >= 0 and raw_ms + MAI_OFFSET_RESET_DROP_MS < self._last_offset_ms:
+            cur_mark = self._seg_marks.get(self._seg, 0.0)
+            # `recognized` 到达时 `_sent_ms` 在句尾附近，减去句长后反推新流起点，
+            # 并夹住不低于当前段起点，避免把刚重连的新句再判回旧段。
+            est_base = max(0.0, self._sent_ms - raw_ms - dur_ms)
+            min_base = max(0.0, cur_mark - raw_ms)
+            new_base = max(self._offset_base, est_base, min_base)
+            print(
+                f"[azure_mai_sdk] 检测到 SDK 偏移归零（{self._last_offset_ms:.0f}→{raw_ms:.0f}ms），"
+                f"基点对齐 {self._offset_base:.0f}→{new_base:.0f}ms",
+                flush=True,
+            )
+            self._offset_base = new_base
+        if advance_last:
+            self._last_offset_ms = raw_ms
+        return raw_ms + self._offset_base
 
     def set_segment(self, seg_id: int) -> None:
         with self._lock:
             self._seg = seg_id
-            self._seg_marks[seg_id] = self._sent_ms if self._handoff_ms is None else self._handoff_ms
+            mark = self._sent_ms if self._handoff_ms is None else self._handoff_ms
+            self._seg_marks[seg_id] = mark
             self._handoff_ms = None
+            # 无时间戳的活跃下一句草稿若先于上一段 take_final 到达，它的合成起点可能
+            # 略早于交接点；前移对齐到新段起点，避免整句后续草稿被 _late_owner_locked 反锁。
+            if (
+                self._partial
+                and self._draft_synthetic
+                and not (self._draft_result_id and self._draft_result_id in self._retired_draft_ids)
+                and self._draft_start_ms < mark
+            ):
+                self._draft_start_ms = mark
             if len(self._seg_marks) > 12:
                 oldest = next(iter(self._seg_marks))
                 del self._seg_marks[oldest]
@@ -415,19 +573,35 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
     def _on_recognizing(self, evt) -> None:
         result = evt.result
         text = (result.text or "").strip()
-        start_ms = result.offset / 10000.0
+        raw_start_ms = float(getattr(result, "offset", 0) or 0) / 10000.0
+        dur_ms = float(getattr(result, "duration", 0) or 0) / 10000.0
         result_id = getattr(result, "result_id", "")
         with self._lock:
+            if text and text != self._last_sdk_text:
+                self._last_sdk_text = text
+                self._stalled_speech_ms = 0.0
             if result_id and result_id in self._retired_draft_ids:
                 return
-            if not start_ms and not result.duration:
-                # MAI 的 recognizing 可以全段都没有时间戳。按结果 ID 保持草稿归属，
-                # 首次出现时记录音频位置，避免 offset=0 把后续草稿都归到第一段。
-                start_ms = (self._draft_start_ms if self._partial and self._draft_result_id == result_id
-                            else self._sent_ms)
+            if raw_start_ms <= 0.0:
+                # MAI 的 recognizing 可以全段都没有 offset（即使 duration 非零）。按结果 ID
+                # 保持草稿归属，且不让未退休草稿的合成起点落到当前活跃段起点之前。
+                synthetic = True
+                start_ms = (
+                    self._draft_start_ms
+                    if self._partial and self._draft_result_id == result_id
+                    else self._sent_ms
+                )
+                cur_mark = self._seg_marks.get(self._seg)
+                if cur_mark is not None and self._seg not in self._closed_segs and start_ms < cur_mark:
+                    start_ms = cur_mark
+            else:
+                synthetic = False
+                start_ms = self._abs_mai_offset_locked(raw_start_ms, dur_ms, advance_last=False)
             if text and self._late_owner_locked(start_ms) is None:
                 self._draft_result_id = result_id
-                self._draft_start_ms, self._partial = start_ms, text
+                self._draft_start_ms = start_ms
+                self._draft_synthetic = synthetic
+                self._partial = text
 
     def _on_recognized(self, evt) -> None:
         result = evt.result
@@ -436,10 +610,14 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
         text = (result.text or "").strip()
         if not text:
             return
-        start_ms = result.offset / 10000.0
-        end_ms = start_ms + result.duration / 10000.0
+        raw_start_ms = float(getattr(result, "offset", 0) or 0) / 10000.0
+        dur_ms = float(getattr(result, "duration", 0) or 0) / 10000.0
         result_id = getattr(result, "result_id", "")
         with self._lock:
+            self._stalled_speech_ms = 0.0
+            self._last_sdk_text = ""
+            start_ms = self._abs_mai_offset_locked(raw_start_ms, dur_ms, advance_last=True)
+            end_ms = start_ms + dur_ms
             late_owner = self._late_owner_locked(start_ms)
             if result_id:
                 self._retired_draft_ids.append(result_id)
@@ -447,29 +625,253 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
                           else self._draft_start_ms <= start_ms or self._draft_start_ms < end_ms)
             if same_draft:
                 self._partial = ""
+                self._draft_synthetic = False
             if late_owner is None:
-                self._turns.append((start_ms, end_ms, text))
+                self._absorb_turn_locked(start_ms, end_ms, text)
                 return
             confirmed = self._turn_history.setdefault(late_owner, {})
             confirmed[start_ms] = text
             full = join_text([confirmed[offset] for offset in sorted(confirmed)])
         if self._sink is not None:
-            self._sink(late_owner, full, "")
+            self._sink(late_owner, mai_finish(full), "")
+
+    def _on_canceled(self, evt) -> None:
+        super()._on_canceled(evt)
+        cancellation = getattr(evt, "cancellation_details", None)
+        if cancellation is None:
+            return
+        detail = f"{getattr(cancellation, 'code', '')} {getattr(cancellation, 'error_details', '')}"
+        # 鉴权/区域/模型名错误是配置硬错误，不能无意义反复重连；瞬态断连/超时则触发自动重建。
+        hard_error = any(
+            k in detail
+            for k in ("401", "Unauthorized", "AuthenticationFailure", "Forbidden", "Unknown speech.context.model.name")
+        )
+        with self._lock:
+            if not self._closed and not hard_error:
+                self._need_reconnect = True
+
+    def _on_session_stopped(self, evt) -> None:
+        with self._lock:
+            if self._closed or self._reconnecting:
+                return
+            self._need_reconnect = True
+        print("[azure_mai_sdk] 收到 session_stopped，准备后台重建会话", flush=True)
+
+    def _start_reconnect(self, reason: str) -> None:
+        threading.Thread(
+            target=self._reconnect_worker, args=(reason,), name="mai-reconnect", daemon=True
+        ).start()
+
+    def _reconnect_worker(self, reason: str) -> None:
+        print(f"[azure_mai_sdk] 检测到{reason}，正在后台重建识别会话...", flush=True)
+        with self._lock:
+            if self._closed:
+                self._reconnecting = False
+                return
+            old_rec = getattr(self, "_rec", None)
+            old_stream = getattr(self, "_stream", None)
+            self._rec = None
+            self._stream = None
+            self._session_gen += 1
+            gen = self._session_gen
+
+        for obj, method in ((old_rec, "stop_continuous_recognition"), (old_stream, "close")):
+            if obj is not None:
+                try:
+                    getattr(obj, method)()
+                except Exception:
+                    pass
+
+        if self._closed:
+            with self._lock:
+                self._reconnecting = False
+            return
+
+        new_stream = new_rec = None
+        try:
+            new_stream, new_rec = self._open_recognizer(gen=gen)
+            # 先按 FIFO 补发重建期间已缓存的音频，再在锁内补齐尾巴并切换活跃流，避免帧乱序。
+            buffered = self._pending_reconnect.take()
+            total_bytes = 0
+            for chunk in buffered:
+                new_stream.write(chunk)
+                total_bytes += len(chunk)
+
+            with self._lock:
+                if self._closed:
+                    self._reconnecting = False
+                    aborted = True
+                else:
+                    aborted = False
+                    tail = self._pending_reconnect.take()
+                    for chunk in tail:
+                        new_stream.write(chunk)
+                        total_bytes += len(chunk)
+                    buf_ms = total_bytes / 32.0
+                    self._stream = new_stream
+                    self._rec = new_rec
+                    self._offset_base = max(0.0, self._sent_ms - buf_ms)
+                    self._last_offset_ms = -1.0
+                    self._stalled_speech_ms = 0.0
+                    self._silent_run_ms = 0.0
+                    self._last_sdk_text = ""
+                    self._reconnecting = False
+            if aborted:
+                for obj, method in ((new_rec, "stop_continuous_recognition"), (new_stream, "close")):
+                    try:
+                        getattr(obj, method)()
+                    except Exception:
+                        pass
+                return
+            print(
+                f"[azure_mai_sdk] 会话重建完成（补发 {total_bytes / 32.0:.0f}ms 音频，"
+                f"基点 {self._offset_base:.0f}ms）",
+                flush=True,
+            )
+        except Exception as e:
+            for obj, method in ((new_rec, "stop_continuous_recognition"), (new_stream, "close")):
+                if obj is not None:
+                    try:
+                        getattr(obj, method)()
+                    except Exception:
+                        pass
+            with self._lock:
+                self._reconnecting = False
+                if not self._closed:
+                    self._need_reconnect = True
+            self.on_error(f"Azure MAI SDK 自动重连失败：{type(e).__name__}: {e}")
+
+    def accept(self, samples: np.ndarray) -> str:
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        dur_ms = arr.size / 16.0
+        rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64)))) if arr.size else 0.0
+        pcm = _to_pcm16(arr)
+        now = time.perf_counter()
+        spawn_reason = ""
+        with self._lock:
+            self._samples += arr.size
+            self._sent_ms += dur_ms
+            if rms >= MAI_VOICE_RMS_FLOOR:
+                self._silent_run_ms = 0.0
+                self._stalled_speech_ms += dur_ms
+            else:
+                self._silent_run_ms += dur_ms
+                if self._silent_run_ms >= MAI_STALL_SILENCE_RESET_MS:
+                    self._stalled_speech_ms = 0.0
+
+            if not self._closed and not self._reconnecting:
+                reason = ""
+                if self._need_reconnect:
+                    reason = "会话中断"
+                elif self._stalled_speech_ms >= MAI_STALL_WATCHDOG_S * 1000.0:
+                    reason = f"连续有声 {self._stalled_speech_ms / 1000.0:.1f}s 无识别输出"
+                if reason and (
+                    self._last_reconnect_t is None
+                    or now - self._last_reconnect_t >= MAI_RECONNECT_COOLDOWN_S
+                ):
+                    self._reconnecting = True
+                    self._need_reconnect = False
+                    self._last_reconnect_t = now
+                    self._stalled_speech_ms = 0.0
+                    spawn_reason = reason
+
+            if self._reconnecting:
+                self._pending_reconnect.push(pcm)
+                stream = None
+            else:
+                stream = getattr(self, "_stream", None)
+
+        if spawn_reason:
+            self._start_reconnect(spawn_reason)
+        if stream is not None:
+            try:
+                stream.write(pcm)
+            except Exception as e:
+                self.on_error(f"推送音频失败：{type(e).__name__}: {e}")
+                with self._lock:
+                    if not self._closed:
+                        self._need_reconnect = True
+        with self._lock:
+            return self._display_locked()
+
+    # ------------------------------------------------------------ 短碎片合并
+    @staticmethod
+    def _is_fragment(text: str) -> bool:
+        """这条 SDK 句段是不是「明显没说完的短碎片」。
+
+        只看两件事，都很保守：
+        1. **够短**（`MAI_FRAGMENT_MAX_CHARS` 以内）。实测 MAI 把中文切成
+           4 / 12 / 17 字的半句（"所以我刚才我们也讲就是说"、
+           "我们在这个点我相信看这种市场评论的"），而正常一句是 40–141 字。
+        2. **末尾不是句末标点**。MAI 中文定稿本来就不给标点，所以这一条几乎
+           恒真；留着是为了不误伤 `朋友他。` 这种服务端自己给了句号的短句。
+        """
+        t = (text or "").strip()
+        if not t or len(t) > MAI_FRAGMENT_MAX_CHARS:
+            return False
+        return t[-1] not in "。！？!?…"
+
+    def _absorb_turn_locked(self, start_ms: float, end_ms: float, text: str) -> None:
+        """收下一条 SDK 句段：短碎片先挂起，等下一条来了并成一条再交。
+
+        **只挂中文短碎片**（英文 MAI 自带标点、句界可靠，一个字都不动）。
+        挂起期间 `take_sentence_flag()` 不报句段，引擎继续等——屏幕上照常显示
+        草稿，只有落句/送译被推迟；`_flush_held_locked` 保证最多多等
+        `MAI_FRAGMENT_HOLD_S` 秒。
+        """
+        # 已超时的旧碎片先放行，避免相隔很久后的下一句被硬粘到一起。
+        self._flush_held_locked()
+        if not _is_cjk_text(text):
+            if self._held is not None:
+                self._turns.append(self._held)
+                self._held = None
+            self._turns.append((start_ms, end_ms, text))
+            return
+        held_since = self._held_at if self._held is not None else 0.0
+        if self._held is not None:
+            h_start, h_end, h_text = self._held
+            text = join_text([h_text, text])
+            start_ms, end_ms = h_start, max(h_end, end_ms)
+            self._held = None
+        if self._is_fragment(text):
+            self._held = (start_ms, end_ms, text)
+            # 连续短碎片合并时保留首次挂起时刻，保证总等待不超过 MAI_FRAGMENT_HOLD_S。
+            self._held_at = held_since or time.perf_counter()
+            return
+        self._turns.append((start_ms, end_ms, text))
+
+    def _flush_held_locked(self, *, force: bool = False) -> bool:
+        """挂起的短碎片到点（或被强制）就当一条完整句段交出去。"""
+        if self._held is None:
+            return False
+        if not force and time.perf_counter() - self._held_at < MAI_FRAGMENT_HOLD_S:
+            return False
+        self._turns.append(self._held)
+        self._held = None
+        return True
 
     def _display_locked(self) -> str:
         if self._turns:
             return self._turns[0][2]
-        if self._late_owner_locked(self._draft_start_ms) is not None:
-            return ""
-        return self._partial
+        # `_late_owner_locked` 只过滤属于旧段的残余草稿，绝不屏蔽已挂起的当前碎片。
+        partial = "" if self._late_owner_locked(self._draft_start_ms) is not None else self._partial
+        # 挂起中的碎片是**已定稿**的文本：屏幕上必须继续显示它，
+        # 否则等下一条句段的这 1.2 秒里，这半句会凭空消失。
+        if self._held is not None:
+            return join_text([self._held[2], partial])
+        return partial
 
     def take_sentence_flag(self) -> bool:
         with self._lock:
+            self._flush_held_locked()
             return bool(self._turns)
 
     def take_final(self, seg_id: int) -> tuple[str, str] | None:
         with self._lock:
             self._closed_segs.add(seg_id)
+            # 仅在没有待取完整句段时才强制放行挂起碎片，避免取上一句时误刷下一句的新碎片。
+            if not self._turns:
+                self._flush_held_locked(force=True)
             if not self._turns:
                 if self._partial and self._draft_result_id:
                     self._retired_draft_ids.append(self._draft_result_id)
@@ -477,11 +879,31 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
             start_ms, end_ms, text = self._turns.popleft()
             self._turn_history[seg_id] = {start_ms: text}
             self._handoff_ms = end_ms if end_ms > start_ms else self._sent_ms
-            return text, ""
+            return mai_finish(text), ""
 
     def result(self) -> str:
         with self._lock:
+            self._flush_held_locked(force=True)
             return join_text([turn[2] for turn in self._turns] + [self._partial])
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._held = None
+            self._need_reconnect = False
+            self._session_gen += 1
+            rec = getattr(self, "_rec", None)
+            stream = getattr(self, "_stream", None)
+            self._rec = None
+            self._stream = None
+        for obj, method in ((rec, "stop_continuous_recognition"), (stream, "close")):
+            if obj is not None:
+                try:
+                    getattr(obj, method)()
+                except Exception:
+                    pass
 
 
 def build_mai_sdk(cfg: AppConfig, on_error=None) -> AzureMaiSdkAsr:
