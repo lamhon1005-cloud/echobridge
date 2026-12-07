@@ -934,10 +934,31 @@ class Overlay(QWidget):
             covered = ev.meta.get("cover_text")
             current = self._src_raw[ev.seg_id][0]
             if covered and not self._translation_fits(covered, current):
-                # 同一 ASR 定稿版本下，实际 partial 也可能已经回改（例如 50→500）。
-                # 先检查送译正文再替换，保留屏上仍有效的旧译文。
-                return
-            if covered and self.cfg.mt.provider in ("tencent_mt", "deepseek"):
+                if (uses_local_mt(self.cfg) or self.cfg.asr.provider == "azure_translate"
+                        or uses_live_caption_units(self.cfg)):
+                    # 本地 MT / Azure / 按句块送译（腾讯、DeepSeek）：主面板这几条
+                    # 链路同样不认"送译正文已不是当前正文前缀"的整行译文
+                    # （`_caption_blocks` 的 `covered_units` 直接置空），两个视图
+                    # 必须是同一判据。逐块句块译文不受影响，照常上屏。
+                    return
+                # 其余云端 MT（百度等）**主面板没有这道闸**，`align_blocks` 会按当前
+                # 正文把整行译文摊开。屏上已有译文时不拿对不上的译文去顶它（同一
+                # ASR 定稿版本下 partial 可能已经回改，50→500，保留仍有效的旧译）；
+                # 屏上什么都没有就必须收下——否则整行只剩 `…` 而主面板有译文。
+                # Google 识别器改写正文（人名、数字补齐）之后译文才到，就是这一条：
+                # `_reflow` 里 `cover_ok=False` 本来就准备了"照常摊开"，可事件在
+                # 这一步就被丢掉，那段逻辑根本走不到。
+                if self._has_shown_translation(ev.seg_id):
+                    return
+            # 拆不动的整行译文（模型合句 / 句数对不上）：**只有收下它会把屏上
+            # 已对齐的整行译文抹掉时才拦**——`caption_target` 只保得住句块译文
+            # （`_dst_parts`）和流式预览，保不住上一版整行译文拆出来的块。
+            # 屏上空着、或屏上只有句块译文时一律收下，缺的块由 `_reflow` 的整行
+            # 兜底块补上（主面板 `_caption_blocks` 就是这么兜的）。原来在这里
+            # 无条件按句数硬拦，Google + DeepSeek/腾讯 只要译文句数和原文对不上
+            # 就整条丢掉，字幕条一行 `…`、主面板却有译文。
+            if (covered and self.cfg.mt.provider in ("tencent_mt", "deepseek")
+                    and self._dst_raw.get(ev.seg_id)):
                 source_units = (live_caption_units(covered, self.cfg) if uses_live_caption_units(self.cfg)
                                 else display_units(covered, self.cfg))
                 if len(source_units) > 1:
@@ -1025,9 +1046,8 @@ class Overlay(QWidget):
         if stream_id <= self._closed_stream or ev.seg_id not in self._src_raw:
             return
         if ev.seg_id != self.active_id:
-            rows = self._blocks.get(ev.seg_id, ())
             i = caption_index if caption_index is not None else 0
-            if not 0 <= i < len(rows) or id(rows[i]) not in self._visible_ids:
+            if not self._block_may_show(ev.seg_id, i):
                 return
         if previous is not None and stream_id < previous.meta["stream_preview"]:
             return
@@ -1175,6 +1195,14 @@ class Overlay(QWidget):
                     self._dst_parts.get(seg_id, {}).get(i), preview,
                 )
             captions.append(RowCaption(source, src_draft, target, target_draft))
+        if (not segment and self.cfg.mode != "asr" and dst.strip() and covered_chunks
+                and self.cfg.asr.provider != "azure_translate"
+                and not any(dst_chunks) and any(not c[2].strip() for c in captions)):
+            # 整行译文拆不动（模型合句 / 句数对不上，`align_sentences` 给了空表）：
+            # 主面板这时把整行译文单独挂一块（`_caption_blocks` 的兜底），字幕条
+            # 原来什么都不挂——整行只剩 `…`，用户看到的正是"主页有、悬浮条没有"。
+            # 已经逐块有可读译文（句块草稿/终稿）时不重复挂，免得白占一格。
+            captions.append(RowCaption("", src_draft, dst, dst_draft))
         if caption_unit_sentences(self.cfg) == 2 and len(captions) == 1:
             paired = self._pairs.project(seg_id, captions[0])
             if paired:
@@ -1207,6 +1235,31 @@ class Overlay(QWidget):
 
     def _translation_fits(self, covered: str, source: str) -> bool:
         return translation_fits(self.cfg, covered, source)
+
+    def _has_shown_translation(self, seg_id: int) -> bool:
+        """这一行屏幕上是否已经有可读译文（整行译文 / 句块译文 / 流式预览）。"""
+        if self._dst_raw.get(seg_id):
+            return True
+        if self._dst_parts.get(seg_id):
+            return True
+        preview = self._stream_preview
+        return preview is not None and preview.seg_id == seg_id
+
+    def _block_may_show(self, seg_id: int, index: int) -> bool:
+        """这一行的第 `index` 块现在（或马上）会不会上屏。
+
+        字幕条只留一个流式预览位，非当前行的预览只在它真能上屏时才接，免得把
+        预览位白让给早就滚出屏幕的旧行。但 `_visible_ids` 只在 `_flush_layout`
+        里更新（16ms 定时器）：刚建出来的行还没登记，这时判"不可见"会把上一行
+        的预览**整条丢掉**——Google 一句一行的节奏下，上一行的流式预览经常在新行
+        开口后几十毫秒才到，正好撞上这个窗口（主面板没有这道闸，照收不误）。
+        布局/重排还在排队就按"可能上屏"放行，排完由 `_reflow` 决定显示与否。
+        """
+        rows = self._blocks.get(seg_id, ())
+        if 0 <= index < len(rows) and id(rows[index]) in self._visible_ids:
+            return True
+        return (not rows or self._wipe_busy or bool(self._dirty)
+                or self._layout_timer.isActive())
 
     def _short_caption(self, text: str) -> bool:
         return short_caption(self.cfg, text)
