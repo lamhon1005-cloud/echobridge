@@ -1757,7 +1757,7 @@ class ControlPanel(QWidget):
         src = self.cfg.mt.source_lang
         error = ""
         if provider == "aliyun" and not self.cfg.aliyun.resolved_app_key():
-            language = "英文" if src.startswith("en") else "中文"
+            language = self.cfg.aliyun.project_label()
             error = f"请在设置中填写阿里云{language}项目的 AppKey。"
         elif self.cfg.mode == "interp":
             if src == self.cfg.mt.target_lang:

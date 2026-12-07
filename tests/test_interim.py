@@ -275,3 +275,32 @@ def test_google_sends_two_stable_words_before_an_unfinished_tail():
     eng._offer_live_caption(Event("partial", 1, "Let's talk about the", meta={"vid": 2}))
     assert eng._live_caption_job.source == "Let's talk"
     assert not eng._live_caption_job.final
+
+
+# ------------------------------------------------------------------ 流式预览不回缩
+def test_new_draft_request_does_not_shrink_the_visible_translation():
+    """每条翻译请求都从整段原文的第一个字重新流一遍，新一轮的头几个切片必然比
+    屏上那版短。直接发出去，译文就「缩回去再长出来」（实测千问 3.1 一行里每秒一次）。"""
+    eng = _engine()
+    assert not eng._preview_regressed(7, "胆固醇沉积或斑块几乎总是")
+    # 新一轮：头几个切片都是上一版的前缀 → 压住
+    assert eng._preview_regressed(7, "胆")
+    assert eng._preview_regressed(7, "胆固醇沉积")
+    # 流过上一版就不再是前缀 → 放行，并把它记成新基线
+    assert not eng._preview_regressed(7, "胆固醇沉积或斑块几乎总是罪魁祸首")
+    # 下一轮再从头流，仍比基线短 → 又压住
+    assert eng._preview_regressed(7, "胆固醇")
+
+
+def test_rewritten_translation_is_not_blocked():
+    """新译文和屏上那版不是前缀关系（模型换了措辞）时必须立刻放行，
+    否则改写永远上不了屏。"""
+    eng = _engine()
+    assert not eng._preview_regressed(7, "胆固醇沉积或斑块几乎总是")
+    assert not eng._preview_regressed(7, "油脂与斑块")
+
+
+def test_preview_baseline_is_per_row():
+    eng = _engine()
+    assert not eng._preview_regressed(7, "压力正在上升")
+    assert not eng._preview_regressed(8, "气压")

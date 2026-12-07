@@ -81,13 +81,19 @@ def cmd_doctor(_args) -> int:
     elif cfg.asr.provider == "aliyun":
         if cfg.aliyun.ready():
             via = "手填 Token" if cfg.aliyun.token else "AccessKey 自动换 Token"
-            _p(f"      ✓ 阿里云 NLS  区域 {cfg.aliyun.area}  AppKey={cfg.aliyun.app_key[:6]}…  {via}")
+            _p(f"      ✓ 阿里云 NLS  区域 {cfg.aliyun.area}  {cfg.aliyun.project_label()}项目 AppKey 已配置  {via}")
             if cfg.aliyun.vocabulary_id:
                 _p(f"        热词表 {cfg.aliyun.vocabulary_id}")
             else:
                 _p("        · 未设热词表（阿里只能引用词表 ID）")
         else:
             _p("      ✗ 阿里云需要 AccessKeyId + AccessKeySecret + AppKey")
+            ok = False
+    elif cfg.asr.provider == "qwen_cloud_asr":
+        if cfg.dashscope.ready():
+            _p("      ✓ 千问 3.1 流式识别：百炼 API Key 已配置")
+        else:
+            _p("      ✗ 千问 3.1 流式识别需要百炼 API Key")
             ok = False
     elif cfg.asr.provider == "volc":
         if cfg.volc.api_key:
@@ -128,11 +134,11 @@ def cmd_doctor(_args) -> int:
             _p("      ✗ Speech SDK 需要 API Key + 区域（region，不是端点）")
             _p("        区域看门户「Keys and endpoint」页的「位置」，例如 swedencentral")
             ok = False
-    elif cfg.asr.provider == "azure_mai":
-        if cfg.azure.ready():
-            _p(f"      ✓ Azure 端点已填  {cfg.azure.endpoint}  部署名={cfg.azure.deployment}")
+    elif cfg.asr.provider == "azure_mai_sdk":
+        if cfg.azure_mai.ready():
+            _p(f"      ✓ Azure MAI Speech SDK  区域 {cfg.azure_mai.sdk_region}")
         else:
-            _p("      ✗ Azure 三项未填全（端点 / API Key / 部署名）")
+            _p("      ✗ 需要 MAI 资源的 API Key 与受支持的 Speech 区域")
             ok = False
     elif cfg.asr.provider == "baidu":
         if cfg.baidu.ready():
@@ -338,10 +344,15 @@ def cmd_probe_engine(args) -> int:
             cfg.google.access_token = args.key
         elif provider.startswith("baidu"):
             cfg.baidu.api_key = args.key
-        elif provider == "qwen_translate":
+        elif provider in ("qwen_translate", "qwen_cloud_asr"):
             cfg.dashscope.api_key = args.key
+        elif provider == "azure_mai_sdk":
+            cfg.azure_mai.api_key = args.key
     if args.region:
-        cfg.azure.region = args.region
+        if provider == "azure_mai_sdk":
+            cfg.azure_mai.sdk_region = args.region
+        else:
+            cfg.azure.region = args.region
     if args.appkey:
         cfg.aliyun.app_key = args.appkey
     if args.endpoint:
@@ -375,7 +386,8 @@ def cmd_probe_engine(args) -> int:
             cfg.asr.dev_pid = caps.BAIDU_PID.get(args.language, caps.BAIDU_PID["zh"])
         elif provider == "aliyun":
             cfg.aliyun.language = args.language
-        elif provider == "qwen_translate":
+        elif provider in ("qwen_translate", "qwen_cloud_asr"):
+            # 本地管线和百炼语种提示使用主面板源语言。
             # 源语言由服务端自动检测，这里设的只影响本地 VAD 断句节奏；
             # 真正决定输出语种的是下面的 --target。
             cfg.azure.language = args.language
@@ -660,78 +672,6 @@ def cmd_probe_speech(args) -> int:
     return 2
 
 
-def cmd_probe_azure(args) -> int:
-    """只做握手与会话配置，不发送音频（不产生时长计费）。"""
-    import json
-    import time
-
-    import websocket
-
-    cfg = AppConfig.load()
-    ep = (args.endpoint or cfg.azure.endpoint).strip()
-    key = args.key or cfg.azure.api_key
-    dep = args.deployment or cfg.azure.deployment
-    lang = args.language if args.language is not None else cfg.azure.language
-    if not (ep and key and dep):
-        _p("需要三项：--endpoint / --key / --deployment，或在设置页填好")
-        return 2
-
-    host = ep.replace("https://", "").replace("wss://", "").rstrip("/")
-    url = f"wss://{host}/mai/v1/realtime?intent=transcription"
-    _p(f"端点 {url}\n部署名 {dep}  key {key[:4]}***{key[-4:]}  语言 {lang or '(自动)'}")
-
-    try:
-        ws = websocket.create_connection(url, header=[f"api-key: {key}"], timeout=10, enable_multithread=True)
-    except Exception as e:
-        _p(f"✗ 连接失败：{type(e).__name__}: {e}")
-        _p("  401/403 → Key 不对或资源类型不是 Foundry；DNS 失败 → 端点域名写错")
-        return 2
-
-    def wait_for(name: str, timeout: float = 8.0) -> dict | None:
-        end = time.time() + timeout
-        while time.time() < end:
-            try:
-                ws.settimeout(max(0.2, end - time.time()))
-                raw = ws.recv()
-            except Exception:
-                return None
-            try:
-                ev = json.loads(raw)
-            except Exception:
-                continue
-            if ev.get("type") == name:
-                return ev
-            if ev.get("type") == "error":
-                _p(f"✗ 服务端错误：{ev.get('error') or ev}")
-                return None
-        return None
-
-    created = wait_for("session.created")
-    _p("✓ 连接成功" + ("，已收到 session.created" if created else "，但没等到 session.created"))
-
-    payload = {
-        "type": "session.update",
-        "event_id": "probe-1",
-        "session": {
-            "type": "transcription",
-            "audio": {"input": {
-                "format": {"type": "audio/pcm", "rate": 16000},
-                "transcription": ({"model": dep, "language": lang} if lang else {"model": dep}),
-                "turn_detection": None,
-                "noise_reduction": None,
-            }},
-        },
-    }
-    ws.send(json.dumps(payload))
-    updated = wait_for("session.updated")
-    if updated:
-        _p("✓ 会话配置成功（模型、采样率、语言均已接受）")
-    else:
-        _p("✗ 没等到 session.updated：常见原因是部署名写错，或该模型不在这个区域")
-    ws.close()
-    return 0 if updated else 2
-
-
 def cmd_providers(_args) -> int:
     from . import providers
 
@@ -905,8 +845,8 @@ def main(argv: list[str] | None = None) -> int:
 
     pe = sub.add_parser("probe-engine", help="用一段音频实跑指定引擎，验收凭证")
     pe.add_argument("--provider", required=True,
-                    choices=["aliyun", "volc", "google", "baidu", "qwen_translate",
-                             "azure_translate", "azure_speech"],
+                    choices=["aliyun", "volc", "google", "baidu", "qwen_translate", "qwen_cloud_asr",
+                             "azure_translate", "azure_speech", "azure_mai_sdk"],
                     help="要测的识别引擎")
     pe.add_argument("--wav", default="samples/speech_zh.mp3")
     pe.add_argument("--key", help="临时覆盖凭证（不改配置）")
@@ -937,13 +877,6 @@ def main(argv: list[str] | None = None) -> int:
     pt.add_argument("--target", help="目标语言，如 en（默认取面板的目标语言）")
     pt.add_argument("--phrases")
     pt.set_defaults(func=cmd_probe_translate)
-
-    pz = sub.add_parser("probe-azure", help="测 Azure MAI Streaming 的连接与会话配置")
-    pz.add_argument("--endpoint")
-    pz.add_argument("--key")
-    pz.add_argument("--deployment")
-    pz.add_argument("--language", default=None)
-    pz.set_defaults(func=cmd_probe_azure)
 
     pv = sub.add_parser("providers", help="列出已注册的供应商与插件")
     pv.set_defaults(func=cmd_providers)

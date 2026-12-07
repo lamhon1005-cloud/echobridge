@@ -324,6 +324,11 @@ class Engine:
         self._glossary = None
         self._provisional_on = False
         self._mt_stream_serial = 0
+        #: 行 → 已经发出去的**流式预览**文本（草稿/终译的切片）。
+        #: 每条翻译请求都是从整段原文的第一个字重新流一遍的，新一轮的头几个切片
+        #: 必然比屏上那版短——不记住这个，译文就会「缩回去再长出来」。
+        self._mt_preview_last: dict[int, str] = {}
+        self._mt_preview_lock = threading.Lock()
         self._translate = cfg.mode != "asr"
         # 本地用量：各家都没有公开的额度查询 API，只能自己记实际送出去的音频时长
         self._usage = UsageTracker()
@@ -1389,7 +1394,7 @@ class Engine:
                 self._seg.quiet_since = None
             elif self._seg.quiet_since is None:
                 self._seg.quiet_since = res.end_t if res.ended else now
-            elif now - self._seg.quiet_since >= 2.0:
+            elif now - self._seg.quiet_since >= getattr(self._asr, "server_turn_grace_s", 2.0):
                 # 服务没交付时仍可收尾，显示草稿，迟到定稿回原段补齐。
                 self._finalize(self._seg.quiet_since, keep_vad=False, cut=True)
             return
@@ -1891,6 +1896,11 @@ class Engine:
         # 否则这条记录会一直挂在字典里，下一条强制切段又叠一层
         self._strip_from.pop(seg.id, None)
         asr = self._asr
+        if getattr(asr, "uses_server_turns", False):
+            # SDK 取件一返回就可能回调真定稿，须先让该段可被回调查到。
+            now = time.perf_counter()
+            with self._fin_lock:
+                self._awaiting[seg.id] = (seg, end_t or seg.t_last_audio or now, now)
         source_asr = asr if isinstance(asr, AliyunNlsAsr) else None
         with_audio = self._dedupe_strip and source_asr is not None
         got = asr.take_final(seg.id, with_audio=True) if with_audio else asr.take_final(seg.id)
@@ -1932,14 +1942,14 @@ class Engine:
             # 后面还有碎片要过来——不登记的话它们会被当成"没人认领"直接丢掉，
             # 字幕就永远停在半句上。
             with self._fin_lock:
-                self._awaiting[seg.id] = (seg, end_t or now, now)
+                self._awaiting.setdefault(seg.id, (seg, end_t or now, now))
                 # 本段重新登记 = 正文可能又变了：允许下一轮重新封口
                 self._settled_awaiting.discard(seg.id)
             return
 
         # final 还没回来。先用最后一个 partial 顶上，绝不能等
         with self._fin_lock:
-            self._awaiting[seg.id] = (seg, end_t or seg.t_last_audio or now, now)
+            self._awaiting.setdefault(seg.id, (seg, end_t or seg.t_last_audio or now, now))
             self._settled_awaiting.discard(seg.id)
         # Rumble's live text is already visible under this segment ID. Leave
         # that draft in place during the full-audio decode.
@@ -2569,6 +2579,15 @@ class Engine:
         )
         if not ok:
             return False, reason
+        if preview_request is None:
+            # 正式译文（写进 Line 的那条）到了：**它就是屏上这一版的基线**。
+            # 下一条流式请求的头几个切片比它短就压住，等流过它再换。
+            # （不能在这里清空——清了下一次请求又从第一个字开始缩回去。）
+            with self._mt_preview_lock:
+                self._mt_preview_last[row_id] = (text or "").strip()
+                if len(self._mt_preview_last) > 400:
+                    for k in list(self._mt_preview_last)[:200]:
+                        self._mt_preview_last.pop(k, None)
         if not draft:
             # 对账的第二端：**只有外部 MT** 的发布与 `mt_submit` 配对。
             # 识别器自带终译（`by="asr"`）从来没有 submit，混进 `mt_publish`
@@ -3021,7 +3040,7 @@ class Engine:
         """
         self._cut_mark = -1
         self._finalize(now, keep_vad=True, cut=cut)
-        if self._vad.in_speech:
+        if self._vad.in_speech or getattr(self._asr, "keep_server_turn_open", False):
             self._begin(now, now)
 
     def _strip_repeat(self, seg_id: int, text: str) -> str:
@@ -3068,6 +3087,11 @@ class Engine:
         if seg is None:
             return
         self._tail_grace(seg)
+        if getattr(self._asr, "keep_server_turn_open", False):
+            # 尾部静音可能一次触发多个 SDK 句段，逐条结算后再关闭当前段。
+            while self._asr.take_sentence_flag():
+                self._roll(seg.t_last_audio or now, cut=True)
+            seg = self._seg
         self._finalize(seg.t_last_audio or now, keep_vad=False)
         # 停止时最后一行大概没有句末标点，不主动收口它就永远不封口：
         # 这一行既不会进导出/历史，也不会触发 sealed。
@@ -3194,6 +3218,28 @@ class Engine:
             meta["discard_preview"] = True
         self._emit(Event("draft_translation", row_id, "", meta=meta))
 
+    def _preview_regressed(self, row_id: int, out: str) -> bool:
+        """这一条流式预览切片是不是「比屏上那版还短、而且是它的前缀」。
+
+        每条草稿/终译请求都从**整段原文的第一个字**重新流一遍。上一轮已经流到
+        「胆固醇沉积或斑块几乎总是罪魁祸首」，新一轮的头几个切片只有「胆固醇」
+        「胆固醇沉积」——直接发出去，屏幕上的译文就先缩回去再长出来。实测千问
+        3.1 一行 20 秒里这种回缩每秒都有一次。
+
+        **只压预览切片，不会吞掉任何一条译文**：完整响应到货时 `_mt_loop` 末尾
+        还会发一条不带 `preview_request` 的正式译文（写进 `Line.translation`），
+        预览被压住只是让屏上先留着更长的那一版。
+        """
+        with self._mt_preview_lock:
+            last = self._mt_preview_last.get(row_id, "")
+            if last and len(out) <= len(last) and last.startswith(out):
+                return True
+            self._mt_preview_last[row_id] = out
+            if len(self._mt_preview_last) > 400:
+                for k in list(self._mt_preview_last)[:200]:
+                    self._mt_preview_last.pop(k, None)
+            return False
+
     def _read_mt_stream(
         self, row_id: int, seg_id: int, rev: int, provisional: bool, text: str,
         context: list[tuple[str, str]], terms: list[TermHint] | None, stream_id: int,
@@ -3208,6 +3254,9 @@ class Engine:
             now = self._clock()
             # 首段直接发，后续合并到最多每 80 ms 一次，让 Qt 有时间绘制。
             if paired or out == previous or (last_at is not None and now - last_at < 0.08):
+                return
+            # 按句送译的悬浮条（caption）每句一条，基线不同，别拿行级基线压它
+            if caption is None and self._preview_regressed(row_id, out):
                 return
             previous, last_at = out, now
             self._publish_translation_ex(

@@ -30,9 +30,10 @@ CONSOLE_URL: dict[str, str] = {
     "baidu": "https://console.bce.baidu.com/ai-engine/speech/overview/index",
     "azure_translate": "https://portal.azure.com/",
     "azure_speech": "https://portal.azure.com/",
-    "azure_mai": "https://portal.azure.com/",
+    "azure_mai_sdk": "https://portal.azure.com/",
     "google": "https://console.cloud.google.com/",
     "qwen_translate": "https://bailian.console.aliyun.com/",
+    "qwen_cloud_asr": "https://bailian.console.aliyun.com/",
 }
 
 CONSOLE_HINT: dict[str, str] = {
@@ -41,9 +42,10 @@ CONSOLE_HINT: dict[str, str] = {
     "baidu": "语音能力引擎 → 概览 → 服务列表（数据延迟约 15 分钟）",
     "azure_translate": "Azure 门户 → 成本管理",
     "azure_speech": "Azure 门户 → 成本管理",
-    "azure_mai": "Azure 门户 → 成本管理",
+    "azure_mai_sdk": "Azure 门户 → 成本管理",
     "google": "Google Cloud 控制台 → 结算",
     "qwen_translate": "百炼控制台 → 费用与账单（按 token 计费，音频输入约 7 token/秒）",
+    "qwen_cloud_asr": "百炼控制台 → 费用与账单（按 token 计费）",
 }
 
 

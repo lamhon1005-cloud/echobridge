@@ -93,13 +93,14 @@ def _bootstrap() -> None:
     register_asr("qwen3_asr", "echobridge.asr.local", "build")
     register_asr("rumble2_flash", "echobridge.asr.local", "build")
     register_asr("null", "echobridge.asr.base", "build")
-    register_asr("azure_mai", "echobridge.asr.azure_mai", "build")
     # Speech SDK 连续识别（原版 iTour 用的那条路），需要 region
     register_asr("azure_speech", "echobridge.asr.azure_speech", "build")
+    register_asr("azure_mai_sdk", "echobridge.asr.azure_speech", "build_mai_sdk")
     # 识别+翻译一体（原版 iTour 的做法）
     register_asr("azure_translate", "echobridge.asr.azure_translate", "build")
     # 阿里云百炼 Qwen3.8-LiveTranslate：一条 WS 同时出原文和译文，断句在服务端
     register_asr("qwen_translate", "echobridge.asr.qwen_livetranslate", "build")
+    register_asr("qwen_cloud_asr", "echobridge.asr.qwen_cloud_asr", "build")
     # 阿里云 NLS 实时语音识别（JSON 帧 + Token 鉴权）
     register_asr("aliyun", "echobridge.asr.aliyun_nls", "build")
     # 火山引擎（豆包）v3 双向流式（二进制帧）

@@ -1118,7 +1118,7 @@ def _run_conditions(args, eng: Engine, round_id: int, stub: StubMt | None, env: 
     settings.pop("ui")
     credentials = (
         "api_key", "app_id", "secret_key", "access_token", "token",
-        "access_key_id", "access_key_secret", "app_key", "app_key_en", "service_account_file",
+        "access_key_id", "access_key_secret", "app_key", "app_key_en", "app_key_yue", "service_account_file",
     )
     for section in settings.values():
         if isinstance(section, dict):

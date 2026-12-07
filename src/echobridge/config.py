@@ -104,6 +104,18 @@ class AzureConfig:
         return bool(self.endpoint and self.api_key and self.deployment)
 
 
+MAI_SDK_REGIONS = ("eastus2", "centralus", "swedencentral", "southeastasia")
+
+
+@dataclass
+class AzureMaiConfig:
+    sdk_region: str = ""
+    api_key: str = ""
+
+    def ready(self) -> bool:
+        return bool(self.api_key and self.sdk_region in MAI_SDK_REGIONS)
+
+
 @dataclass
 class AliyunConfig:
     """阿里云智能语音交互（NLS）。
@@ -117,7 +129,8 @@ class AliyunConfig:
     access_key_secret: str = ""
     app_key: str = ""       # 中文普通话项目
     app_key_en: str = ""    # 英文项目（阿里的语种由项目决定，请求参数改不了）
-    language: str = "zh"    # 用哪个项目：zh / en
+    app_key_yue: str = ""   # 粤语项目
+    language: str = "zh"    # 用哪个项目：zh / en / yue
     area: str = "cn-shanghai"
     token: str = ""          # 可选手填；填了就不用 AK/SK
     vocabulary_id: str = ""  # 热词表 ID（阿里只能引用，不能内联传词）
@@ -142,9 +155,16 @@ class AliyunConfig:
         结果是拿中文项目去识别英文，返回一片空白，界面上看不出任何错误——
         宁可明确启动失败，也不要静默跑错项目。
         """
-        if self.language.strip().lower().startswith("en"):
+        lang = self.language.strip().lower().replace("_", "-")
+        if lang.startswith("en"):
             return self.app_key_en
+        if lang.startswith("yue"):
+            return self.app_key_yue
         return self.app_key
+
+    def project_label(self) -> str:
+        lang = self.language.strip().lower()
+        return "粤语" if lang.startswith("yue") else "英文" if lang.startswith("en") else "中文"
 
     def ready(self) -> bool:
         if not self.resolved_app_key():
@@ -242,6 +262,15 @@ class DashScopeConfig:
     silence_ms: int = 500
     # 热词：{源词: 译法}，上限 1000 条。人名、型号、公司名放这里最有效
     phrases: dict[str, str] = field(default_factory=dict)
+    # —— 以下两个只给「千问 3.1 流式识别」（qwen_cloud_asr）用 ——
+    # 服务端 VAD 模型：`near_meeting_16k`（近场）/ `far_field_meeting_16k`（远场）。
+    # **留空 = 不传，走服务端默认**。实测两种语种方向相反（英文 near 略优、
+    # 中文 near 反而更碎），差异在噪声内，所以默认不传，要调再填。
+    asr_vad_model: str = ""
+    # 服务端断句静音阈值（ms，200–6000）。0 = 不传，走服务端默认 800。
+    # **必须小于本地 `vad.min_silence_ms*`**，否则本地先收口、落句交的只能是
+    # 还没定稿的 partial，随后真定稿再到就是一次原地改写（屏幕上跳一下）。
+    asr_sentence_silence_ms: int = 0
 
     def ready(self) -> bool:
         return bool(self.api_key.strip())
@@ -518,8 +547,8 @@ class LocalInferenceConfig:
 CREDENTIAL_FIELDS: tuple[tuple[str, str], ...] = (
     ("baidu", "app_id"), ("baidu", "api_key"), ("baidu", "secret_key"),
     ("fanyi", "app_id"), ("fanyi", "secret_key"),
-    ("azure", "api_key"), ("aliyun", "access_key_id"), ("aliyun", "access_key_secret"),
-    ("aliyun", "app_key"), ("aliyun", "app_key_en"), ("aliyun", "token"),
+    ("azure", "api_key"), ("azure_mai", "api_key"), ("aliyun", "access_key_id"), ("aliyun", "access_key_secret"),
+    ("aliyun", "app_key"), ("aliyun", "app_key_en"), ("aliyun", "app_key_yue"), ("aliyun", "token"),
     ("volc", "api_key"), ("volc", "app_id"), ("volc", "access_token"),
     ("google", "service_account_file"), ("google", "access_token"),
     ("dashscope", "api_key"), ("tencent", "api_key"),
@@ -590,6 +619,7 @@ class AppConfig:
     asr: AsrConfig = field(default_factory=AsrConfig)
     baidu: BaiduConfig = field(default_factory=BaiduConfig)
     azure: AzureConfig = field(default_factory=AzureConfig)
+    azure_mai: AzureMaiConfig = field(default_factory=AzureMaiConfig)
     aliyun: AliyunConfig = field(default_factory=AliyunConfig)
     volc: VolcConfig = field(default_factory=VolcConfig)
     google: GoogleConfig = field(default_factory=GoogleConfig)
@@ -686,12 +716,15 @@ class AppConfig:
             cfg.tencent.model = TencentMtConfig.model
         if cfg.asr.provider == "sherpa_online":
             cfg.asr.provider = AsrConfig.provider
+        if cfg.asr.provider == "azure_mai":
+            cfg.asr.provider = "azure_mai_sdk" if cfg.azure_mai.ready() else AsrConfig.provider
         members = cfg.asr.members or []
         cfg.asr.members = [m for m in members if isinstance(m, dict) and m.get("provider") != "sherpa_online"]
         # Old default ensembles paired a Sherpa draft with a Baidu final.
         if (len(cfg.asr.members) < len(members)
                 and cfg.asr.members == [{"provider": "baidu", "role": "final"}]):
             cfg.asr.members = [{"provider": "baidu", "role": "both"}]
+        cfg.asr.members = [m for m in cfg.asr.members if m.get("provider") != "azure_mai"]
         if cfg.asr.provider == "ensemble" and members and not cfg.asr.members:
             cfg.asr.provider = AsrConfig.provider
         if cfg.mt.provider == "gemini":
@@ -768,10 +801,13 @@ class AppConfig:
             ("baidu", "secret_key"),
             ("fanyi", "secret_key"),
             ("azure", "api_key"),
+            ("azure_mai", "api_key"),
             ("aliyun", "access_key_secret"),
             ("aliyun", "access_key_id"),
             ("aliyun", "token"),
             ("aliyun", "app_key"),
+            ("aliyun", "app_key_en"),
+            ("aliyun", "app_key_yue"),
             ("volc", "api_key"),
             ("volc", "access_token"),
             ("volc", "app_id"),
@@ -781,5 +817,5 @@ class AppConfig:
         ):
             v = d[sec].get(key) or ""
             if v:
-                d[sec][key] = (v[:4] + "***" + v[-4:]) if len(v) > 8 else "***"
+                d[sec][key] = (v[:4] + "***" + v[-4:]) if len(v) > 8 and not (sec == "azure_mai" or (sec == "aliyun" and key.startswith("app_key"))) else "***"
         return d

@@ -211,6 +211,29 @@ VOLC_SENTENCE = SubtitlePolicy(tail_grace_ms=900, mt_accept_prefix=True)
 #: 不要动 `VOLC_SENTENCE`：火山是按 utterance 增量给的，行本来就会自然断开。
 ALIYUN_SENTENCE = SubtitlePolicy(tail_grace_ms=900, mt_accept_prefix=True)
 
+#: 千问 3.1 流式识别（`asr/qwen_cloud_asr.py`）：服务端自己断句 + 云端标点。
+#:
+#: **单独一份，不复用 `ALIYUN_SENTENCE`。** 两家的句子粒度差一个量级：千问按服务端
+#: `max_sentence_silence`（默认 800ms）断，实测一句 8–27 秒、里面包着 1–4 个真句子；
+#: 阿里按 `SentenceEnd` 给的是本段累积全文。共用一个对象等于"改一处、两家一起变"。
+#:
+#: 适配器走 `uses_server_turns`（一段一行、落句即封口），所以：
+#: - `punct_end=False`：断句权完全交给适配器的 `take_sentence_flag()`（服务端
+#:   `sentence_end`）。让引擎再按标点切一刀，会在服务端句中间切开，而按句切出去的
+#:   那片字有 15.9% 会被服务端随后改写（实测），切了就是永久错字。
+#: - `min_silence_ms_cjk=900`：中文必须**晚于**服务端的 800ms 收口。跟着全局 650ms
+#:   走的话本地先判停，只能靠 `server_turn_grace_s` 干等；抬到 900ms 顺序才对。
+#:   英文本来就是 1050ms，不用动。
+#: - `mt_accept_prefix`：一行在封口前会一路变长，草稿翻的是它的稳定前缀，
+#:   译文回来时原文通常又长了一版，旧译文必须受理，否则"边说边译"会被饿死。
+QWEN_CLOUD_SENTENCE = SubtitlePolicy(
+    punct_end=False,
+    min_silence_ms_cjk=900,
+    max_segment_s=20.0,
+    tail_grace_ms=900,
+    mt_accept_prefix=True,
+)
+
 #: 百度：流式接口只回全小写裸文本，没有标点、没有句首大写。
 #: 停顿阈值压到 280ms（快语速英文句子之间常只停 100–300ms），
 #: 再用 6 秒兜底切一次——不然整段 30 秒会攒成 400 多字、屏幕上只有一个块。
@@ -302,6 +325,12 @@ AZURE_TRANSLATE_SENTENCE = SubtitlePolicy(
     punct_end=False,
     phrase_mode=False,
     tail_grace_ms=1200,
+)
+
+# MAI SDK 的中间结果可以改标点和措辞，句界以 recognized 为准。
+AZURE_MAI_SDK_SENTENCE = SubtitlePolicy(
+    punct_end=False,
+    tail_grace_ms=2200,
 )
 
 #: 本地 Rumble-2-Flash（`asr/local.py`，0.5B，CPU **整段**解码）。
@@ -398,9 +427,9 @@ ASR_CAPS: dict[str, AsrCap] = {
     "aliyun": AsrCap(
         key="aliyun",
         short="阿里云实时 NLS",
-        langs=("zh", "en"),
-        # 语种绑在「项目」上：中英两个项目、两个 AppKey
-        needs=("aliyun.app_key", "aliyun.app_key_en"),
+        langs=("zh", "en", "yue"),
+        # 语种绑在项目上：普通话、英语、粤语分别使用各自的 AppKey。
+        needs=("aliyun.app_key", "aliyun.app_key_en", "aliyun.app_key_yue"),
         # 同样有云端标点，但 final 是累积全文 → 行会一直长，策略单独一份
         subtitle=ALIYUN_SENTENCE,
     ),
@@ -419,6 +448,14 @@ ASR_CAPS: dict[str, AsrCap] = {
         translation="builtin",
         needs=("azure.api_key", "azure.region"),
         subtitle=AZURE_TRANSLATE_SENTENCE,
+    ),
+    "qwen_cloud_asr": AsrCap(
+        key="qwen_cloud_asr",
+        short="千问 3.1 流式识别",
+        langs=("zh", "en", "yue", "ja", "ko", "fr", "de", "es", "ru"),
+        needs=("dashscope.api_key",),
+        # 服务端自己断句（一句 8–27 秒），策略单独一份，别和阿里绑在一起
+        subtitle=QWEN_CLOUD_SENTENCE,
     ),
     "qwen_translate": AsrCap(
         key="qwen_translate",
@@ -450,13 +487,14 @@ ASR_CAPS: dict[str, AsrCap] = {
                         langs=LANG_ORDER, streaming=False, subtitle=QWEN_ASR_SENTENCE),
     "rumble2_flash": AsrCap(key="rumble2_flash", short="本地 Rumble-2-Flash",
                             langs=LANG_ORDER, streaming=True, subtitle=RUMBLE_SENTENCE),
-    # ---- 以下不进界面下拉，但注册表里保留，工厂/降级还要用 ----
-    "azure_mai": AsrCap(
-        key="azure_mai",
-        short="Azure MAI 流式（预览）",
+    "azure_mai_sdk": AsrCap(
+        key="azure_mai_sdk",
+        short="Azure MAI 流式 · Speech SDK",
         langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
-        ui=False,
+        needs=("azure_mai.api_key", "azure_mai.sdk_region"),
+        subtitle=AZURE_MAI_SDK_SENTENCE,
     ),
+    # ---- 以下不进界面下拉，但注册表里保留，工厂/降级还要用 ----
     "ensemble": AsrCap(
         key="ensemble",
         short="多引擎并行（实验）",
@@ -615,9 +653,8 @@ def resolve(provider: str, src: str, dst: str | None = None) -> dict[str, Any]:
         # azure.language 是「当前源语言」的规范存放处，Engine._source_lang() 优先读它，
         # 用来决定 VAD 断句阈值（英文 1050ms / 中文 650ms），所以必须跟着变。
         "azure.language": src,
-        # 阿里按项目选语种，只有中英两个项目；别的语言一律落中文项目，
-        # 免得切到阿里时拿一个不存在的项目去连。
-        "aliyun.language": src if src in ("zh", "en") else "zh",
+        # 阿里按项目选语种；不支持的语种保持原有的中文兜底。
+        "aliyun.language": src if src in ASR_CAPS["aliyun"].langs else "zh",
         "google.language": src,
         "volc.language": VOLC_NATIVE.get(src, "zh-CN") if src in ("zh", "en") else "zh-CN",
     }

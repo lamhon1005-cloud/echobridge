@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -121,6 +122,9 @@ class SettingsDialog(QDialog):
         card, layout = self._card("更新")
         self._build_update_card(layout)
         self._add_page("update", card)
+        card, layout = self._card("凭证包")
+        self._build_credentials_card(layout)
+        self._add_page("credentials", card)
         self._build_navigation()
 
         footer = QHBoxLayout()
@@ -226,6 +230,186 @@ class SettingsDialog(QDialog):
         if self._release is not None and self.on_update is not None:
             self.on_update(self._release)
 
+    # ------------------------------------------------------------------ 凭证包
+    #: 预览里的分节中文名。字段名保持英文原样，方便对照「凭证清单」。
+    _PACK_SECTIONS = {
+        "baidu": "百度语音", "fanyi": "百度翻译", "azure": "Azure 语音",
+        "azure_mai": "Azure MAI", "aliyun": "阿里云 NLS", "volc": "火山引擎",
+        "google": "Google", "dashscope": "百炼 Qwen", "tencent": "腾讯混元",
+        "mt": "通用大模型翻译", "deepseek": "DeepSeek",
+    }
+
+    def _build_credentials_card(self, layout) -> None:
+        desc = QLabel(
+            "把本机全部云服务凭证导出成一个加密文件，发给同事；对方在「设置 → 凭证包」里"
+            "导入即可，不用再逐项填写。\n"
+            "包里只有凭证与服务账号文件，不含设备、字幕、模型路径等任何其他设置。"
+        )
+        desc.setObjectName("sub")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        row = QHBoxLayout()
+        self.ed_pack_pw = QLineEdit()
+        self.ed_pack_pw.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_pack_pw.setPlaceholderText("口令（留空 = 明文包，不建议）")
+        row.addWidget(self.ed_pack_pw, 1)
+        self.btn_pack_export = QPushButton(ui_icon("download-package"), "导出凭证包…")
+        self.btn_pack_export.setIconSize(QSize(16, 16))
+        self.btn_pack_export.clicked.connect(self._export_pack)
+        row.addWidget(self.btn_pack_export)
+        self.btn_pack_import = QPushButton(ui_icon("folder-add"), "导入凭证包…")
+        self.btn_pack_import.setIconSize(QSize(16, 16))
+        self.btn_pack_import.clicked.connect(self._import_pack)
+        row.addWidget(self.btn_pack_import)
+        layout.addLayout(row)
+
+        self.lab_pack = QLabel("导出读取的是设置页里当前填写的凭证（没保存的也算）。")
+        self.lab_pack.setObjectName("sub")
+        self.lab_pack.setWordWrap(True)
+        layout.addWidget(self.lab_pack)
+
+    def _export_pack(self) -> None:
+        from pathlib import Path
+
+        from .. import __version__
+        from .. import credential_pack as cp
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出凭证包", str(Path.home() / cp.default_name()), f"凭证包 (*{cp.SUFFIX})"
+        )
+        if not path:
+            return
+        passphrase = self.ed_pack_pw.text()
+        if not passphrase:
+            answer = QMessageBox.question(
+                self,
+                "不设口令？",
+                "不填口令会导出明文凭证包：任何拿到这个文件的人都能直接看到全部密钥。\n\n仍然导出吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        # 读设置页里的当前值而不是磁盘：刚填完还没保存的凭证也要能带走
+        cfg = deepcopy(self.cfg)
+        self._collect(cfg)
+        try:
+            summary = cp.export_pack(cfg.to_dict(), path, passphrase, app_version=__version__)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+        self.lab_pack.setText(
+            f"已导出 {len(summary.fields)} 项凭证"
+            + (f" + {len(summary.secret_files)} 个服务账号文件" if summary.secret_files else "")
+            + ("（已口令加密）" if summary.encrypted else "（明文，未加密）")
+            + f"：{path}"
+        )
+
+    def _import_pack(self) -> None:
+        from .. import credential_pack as cp
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入凭证包", "", f"凭证包 (*{cp.SUFFIX} *.zip);;所有文件 (*)"
+        )
+        if not path:
+            return
+        passphrase = self.ed_pack_pw.text()
+        try:
+            if cp.peek(path).get("encrypted") and not passphrase:
+                typed, ok = QInputDialog.getText(
+                    self, "凭证包口令", "这个凭证包有口令保护，请输入口令：",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not ok:
+                    return
+                passphrase = typed
+            pack = cp.read_pack(path, passphrase)
+        except cp.PackError as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
+            return
+        except Exception as exc:
+            QMessageBox.warning(self, "导入失败", f"读不了这个文件：{exc}")
+            return
+        if not pack.credentials and not pack.secrets:
+            QMessageBox.information(self, "导入凭证包", "这个包里没有任何凭证。")
+            return
+        answer = QMessageBox.question(
+            self,
+            "导入凭证包",
+            self._pack_preview(pack),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            applied = cp.apply_pack(pack, self.cfg)
+            self.cfg.save()
+        except Exception as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
+            return
+        # 不回填控件的话，接着点「保存并应用」会把空输入框再写回去，凭证白导
+        self._sync_credential_widgets()
+        self.saved.emit()
+        QMessageBox.information(
+            self,
+            "导入完成",
+            f"已写入 {len(applied)} 项凭证。正在进行的同传会按新凭证重启。",
+        )
+
+    def _pack_preview(self, pack) -> str:
+        from .. import credential_pack as cp
+
+        head = " · ".join(
+            part for part in (
+                f"导出自 v{pack.summary.app_version}" if pack.summary.app_version else "",
+                pack.summary.exported_at.replace("T", " ") if pack.summary.exported_at else "",
+            ) if part
+        )
+        lines = [head] if head else []
+        lines.append(f"将写入 {len(pack.summary.fields)} 项凭证（已有的同名凭证会被覆盖）：")
+        for section in sorted(pack.credentials):
+            items = "、".join(
+                f"{key}={cp.mask(value)}" for key, value in sorted(pack.credentials[section].items())
+            )
+            lines.append(f"  {self._PACK_SECTIONS.get(section, section)}：{items}")
+        if pack.summary.secret_files:
+            lines.append("服务账号文件（写入 secrets\\）：" + "、".join(pack.summary.secret_files))
+        if pack.unknown:
+            lines.append("包里有本程序不认识的字段，已跳过：" + "、".join(pack.unknown[:6]))
+        lines.append("")
+        lines.append("确认导入吗？")
+        return "\n".join(lines)
+
+    def _sync_credential_widgets(self) -> None:
+        """把导入的凭证回填到输入框，避免下一次「保存并应用」把空值写回去。"""
+        c = self.cfg
+        for value, widget in (
+            (c.baidu.app_id, self.ed_appid),
+            (c.baidu.api_key, self.ed_apikey),
+            (c.baidu.secret_key, self.ed_secret),
+            (c.fanyi.app_id, self.ed_fy_appid),
+            (c.fanyi.secret_key, self.ed_fy_secret),
+            (c.azure.api_key, self.ed_az_key),
+            (c.azure_mai.api_key, self.ed_mai_key),
+            (c.aliyun.access_key_id, self.ed_ali_ak),
+            (c.aliyun.access_key_secret, self.ed_ali_sk),
+            (c.aliyun.app_key, self.ed_ali_app),
+            (c.aliyun.app_key_en, self.ed_ali_app_en),
+            (c.aliyun.app_key_yue, self.ed_ali_app_yue),
+            (c.volc.api_key, self.ed_volc_key),
+            (c.volc.app_id, self.ed_volc_id),
+            (c.volc.access_token, self.ed_volc_tok),
+            (c.google.service_account_file, self.ed_g_sa),
+            (c.google.access_token, self.ed_g_tok),
+            (c.dashscope.api_key, self.ed_qw_key),
+            (c.tencent.api_key, self.ed_tc_key),
+            (c.deepseek.api_key, self.ed_deepseek_key),
+        ):
+            widget.setText(value or "")
+        self._sync_google_hint()
+
     def preview_appearance(self):
         draft = replace(self.cfg.ui)
         self.appearance.collect(draft)
@@ -281,6 +465,7 @@ class SettingsDialog(QDialog):
         self._nav_item(self.navigation, "字幕条", "overlay")
         self._nav_item(self.navigation, "外观", "appearance")
         self._nav_item(self.navigation, "更新", "update")
+        self._nav_item(self.navigation, "凭证包", "credentials")
         for item, name in ((recognition,"local-recognition"), (self._translation_group,"local-translation"),
                            (cloud_asr,"cloud-recognition"), (cloud_mt,"cloud-translation")):
             item.setIcon(0,ui_icon(name, "#78827c"))
@@ -387,29 +572,36 @@ class SettingsDialog(QDialog):
         form.addRow("部署名", self.ed_az_dep)
         form.addRow("语言（只读，方向在主面板选）", self.ed_az_lang)
         form.addRow("热词", self.ed_az_phr)
-        self.az_base_rows = [self.ed_az_ep, self.ed_az_key, self.ed_az_lang, self.ed_az_phr]
-        self.az_region_only = [self.ed_az_region]
-        self.az_stream_only = [self.ed_az_dep]
-        self.az_rows = self.az_base_rows + self.az_region_only + self.az_stream_only
+        self.ed_mai_key = QLineEdit()
+        self.ed_mai_key.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("MAI API Key", self.ed_mai_key)
+        self.ed_mai_region = QLineEdit()
+        self.ed_mai_region.setPlaceholderText("eastus2 / centralus / swedencentral / southeastasia")
+        form.addRow("MAI Speech 区域", self.ed_mai_region)
+        self.mai_rows = [self.ed_mai_key, self.ed_mai_region]
+        self.az_rows = [self.ed_az_ep, self.ed_az_key, self.ed_az_lang, self.ed_az_phr,
+                        self.ed_az_region, self.ed_az_dep]
 
         # ---- 阿里云 NLS ----
         self.ed_ali_ak = QLineEdit()
         self.ed_ali_ak.setPlaceholderText("LTAI…（RAM 控制台创建）")
         self.ed_ali_sk = QLineEdit()
         self.ed_ali_sk.setEchoMode(QLineEdit.EchoMode.Password)
-        # 中英是两个独立项目、两个 AppKey：阿里的识别语种绑在项目上，
-        # 请求参数改不了，所以必须各填一个，由面板的方向自动挑。
+        # 阿里语种绑在项目上，普通话、英文和粤语各用独立 AppKey。
         self.ed_ali_app = QLineEdit()
         self.ed_ali_app.setPlaceholderText("中文项目的 Appkey")
         self.ed_ali_app_en = QLineEdit()
         self.ed_ali_app_en.setPlaceholderText("英文项目的 Appkey（与中文不是同一个）")
+        self.ed_ali_app_yue = QLineEdit()
+        self.ed_ali_app_yue.setPlaceholderText("粤语项目的 AppKey")
+        self.ed_ali_app_yue.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_ali_area = QLineEdit()
         self.ed_ali_area.setPlaceholderText("cn-shanghai（默认）")
         self.ed_ali_vocab = QLineEdit()
         self.ed_ali_vocab.setPlaceholderText("热词表 ID（阿里只能引用，不能内联传词）")
         self.lab_ali_hint = QLabel(
-            "中英是两个项目、两个 Appkey，都在「智能语音交互 → 项目管理」里。"
-            "填哪个不用管，主面板选中文还是英文时程序会自己挑。"
+            "普通话、英文和粤语各用自己的 AppKey，都在「智能语音交互 → 项目管理」里。"
+            "主面板按所选源语言自动使用对应项目。"
         )
         self.lab_ali_hint.setObjectName("sub")
         self.lab_ali_hint.setWordWrap(True)
@@ -417,11 +609,12 @@ class SettingsDialog(QDialog):
         form.addRow("阿里 AccessKeySecret", self.ed_ali_sk)
         form.addRow("阿里 AppKey（中文）", self.ed_ali_app)
         form.addRow("阿里 AppKey（英文）", self.ed_ali_app_en)
+        form.addRow("阿里 AppKey（粤语）", self.ed_ali_app_yue)
         form.addRow("阿里区域", self.ed_ali_area)
         form.addRow("阿里热词表", self.ed_ali_vocab)
         form.addRow("", self.lab_ali_hint)
         self.ali_rows = [
-            self.ed_ali_ak, self.ed_ali_sk, self.ed_ali_app, self.ed_ali_app_en,
+            self.ed_ali_ak, self.ed_ali_sk, self.ed_ali_app, self.ed_ali_app_en, self.ed_ali_app_yue,
             self.ed_ali_area, self.ed_ali_vocab, self.lab_ali_hint,
         ]
 
@@ -482,6 +675,7 @@ class SettingsDialog(QDialog):
         form.addRow("Qwen 断句", self.cmb_qw_td)
         form.addRow("Qwen 热词", self.ed_qw_phr)
         form.addRow("", qw_test)
+        self.qw_asr_rows = [self.ed_qw_key, self.ed_qw_ws, self.cmb_qw_region]
         self.qw_rows = [
             self.ed_qw_key, self.ed_qw_ws, self.ed_qw_url, self.cmb_qw_region,
             self.cmb_qw_td, self.ed_qw_phr, qw_test,
@@ -1030,6 +1224,8 @@ class SettingsDialog(QDialog):
         self.ed_az_ep.setText(az.endpoint)
         self.ed_az_key.setText(az.api_key)
         self.ed_az_dep.setText(az.deployment)
+        self.ed_mai_key.setText(self.cfg.azure_mai.api_key)
+        self.ed_mai_region.setText(self.cfg.azure_mai.sdk_region)
         self.ed_az_region.setText(az.region)
         self.ed_az_lang.setText(az.language)
         self.ed_az_phr.setText("、".join(az.phrases) if az.phrases else "")
@@ -1038,6 +1234,7 @@ class SettingsDialog(QDialog):
         self.ed_ali_sk.setText(self.cfg.aliyun.access_key_secret)
         self.ed_ali_app.setText(self.cfg.aliyun.app_key)
         self.ed_ali_app_en.setText(self.cfg.aliyun.app_key_en)
+        self.ed_ali_app_yue.setText(self.cfg.aliyun.app_key_yue)
         self.ed_ali_area.setText(self.cfg.aliyun.area)
         self.ed_ali_vocab.setText(self.cfg.aliyun.vocabulary_id)
 
@@ -1124,7 +1321,7 @@ class SettingsDialog(QDialog):
             (self.qw_rows, ("qwen_translate",)),
         ):
             for w in rows:
-                want = asr in targets
+                want = asr in targets or (rows is self.qw_rows and asr == "qwen_cloud_asr" and w in self.qw_asr_rows)
                 w.setVisible(want)
                 lab = self.form_asr.labelForField(w)
                 if lab is not None:
@@ -1132,13 +1329,11 @@ class SettingsDialog(QDialog):
         if asr == "google":
             self._sync_google_hint()
 
-        is_azure = asr in ("azure_mai", "azure_speech", "azure_translate")
-        for w in self.az_rows:
-            want = is_azure
-            if w in self.az_region_only:
-                want = asr in ("azure_speech", "azure_translate")
-            elif w in self.az_stream_only:
-                want = asr == "azure_mai"
+        for w in self.az_rows + self.mai_rows:
+            if w in self.mai_rows:
+                want = asr == "azure_mai_sdk"
+            else:
+                want = w is not self.ed_az_dep and asr in ("azure_speech", "azure_translate")
             w.setVisible(want)
             lab = self.form_asr.labelForField(w)
             if lab is not None:
@@ -1315,6 +1510,8 @@ class SettingsDialog(QDialog):
         cfg.azure.endpoint = self.ed_az_ep.text().strip()
         cfg.azure.api_key = self.ed_az_key.text().strip()
         cfg.azure.deployment = self.ed_az_dep.text().strip()
+        cfg.azure_mai.api_key = self.ed_mai_key.text().strip()
+        cfg.azure_mai.sdk_region = self.ed_mai_region.text().strip().lower()
         cfg.ui.overlay_source_font_scale = self.sld_ov_src_font.value()
         cfg.ui.overlay_font_scale = self.sld_ov_font.value()
         cfg.ui.overlay_width = int(self.sld_ov_width.value())
@@ -1328,6 +1525,7 @@ class SettingsDialog(QDialog):
         cfg.aliyun.access_key_secret = self.ed_ali_sk.text().strip()
         cfg.aliyun.app_key = self.ed_ali_app.text().strip()
         cfg.aliyun.app_key_en = self.ed_ali_app_en.text().strip()
+        cfg.aliyun.app_key_yue = self.ed_ali_app_yue.text().strip()
         cfg.aliyun.area = self.ed_ali_area.text().strip() or "cn-shanghai"
         cfg.aliyun.vocabulary_id = self.ed_ali_vocab.text().strip()
         cfg.volc.api_key = self.ed_volc_key.text().strip()
@@ -1398,15 +1596,13 @@ class SettingsDialog(QDialog):
         # 简单自检：选了需要账号的路径却没填账号，直接拦下
         if cfg.asr.provider == "aliyun" and not cfg.aliyun.ready():
             ali = cfg.aliyun
-            en = (ali.language or "").strip().lower().startswith("en")
             if not ali.resolved_app_key():
+                language = ali.project_label()
                 QMessageBox.warning(
                     self,
-                    f"缺{'英文' if en else '中文'}项目的 AppKey",
-                    "阿里云的识别语种绑在「项目」上：中文和英文是两个独立项目、两个 Appkey，\n"
-                    "请求参数改不了。当前主面板方向要用"
-                    f"{'英文' if en else '中文'}项目，但那一栏是空的。\n\n"
-                    "去「智能语音交互 → 项目管理」把两个项目的 Appkey 都填上。",
+                    f"缺{language}项目的 AppKey",
+                    f"当前源语言需要{language}项目的 AppKey。"
+                    "请从「智能语音交互 → 项目管理」复制对应项目的 AppKey。",
                 )
             else:
                 QMessageBox.warning(
@@ -1446,7 +1642,7 @@ class SettingsDialog(QDialog):
                 f"默认模型为 {TencentMtConfig.model}。",
             )
             return
-        if cfg.asr.provider == "qwen_translate" and not cfg.dashscope.ready():
+        if cfg.asr.provider in ("qwen_translate", "qwen_cloud_asr") and not cfg.dashscope.ready():
             QMessageBox.warning(
                 self,
                 "Qwen 配置不完整",
@@ -1485,15 +1681,14 @@ class SettingsDialog(QDialog):
                 "区域就是门户「Keys and endpoint」页里的「位置」，例如 swedencentral。",
             )
             return
-        if cfg.asr.provider == "azure_mai" and not cfg.azure.ready():
-            QMessageBox.warning(
-                self,
-                "Azure 配置不完整",
-                "选 Azure MAI 需要三项：端点、API Key、部署名。\n\n"
-                "端点形如 https://<资源名>.services.ai.azure.com，"
-                "部署名是 Foundry 里部署模型时起的名字。",
-            )
-            return
+        if cfg.asr.provider == "azure_mai_sdk":
+            from ..config import MAI_SDK_REGIONS
+            if not cfg.azure_mai.ready():
+                QMessageBox.warning(
+                    self, "Azure MAI SDK 配置不完整",
+                    "请填该资源的 API Key，并选受支持地区：" + " / ".join(MAI_SDK_REGIONS),
+                )
+                return
         uses_baidu_mt = external_mt and cfg.mt.provider == "baidu"
         fy_secret = cfg.fanyi.secret_key
         if uses_baidu_mt and fy_secret and fy_secret == cfg.fanyi.app_id:

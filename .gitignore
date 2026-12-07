@@ -12,6 +12,11 @@ config.json
 config.json.bak
 *.key.json
 
+# ---- 凭证包（导出给同事的加密包）：绝不入库、绝不打进安装包 ----
+*.ebcred
+*凭证包*
+*credentials*.zip
+
 # ---- 运行时产物 ----
 logs/
 meetings/

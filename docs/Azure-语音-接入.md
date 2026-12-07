@@ -27,22 +27,17 @@ public class MicrosoftAsrService : IAsrTranslate {
 我们保持「识别」和「翻译」分开（翻译用百度/大模型，可控性更好），所以用的是同一 SDK 的
 `SpeechRecognizer`（纯识别），其余部分——流式推送、热词表——完全一致。
 
-## 一、四条路的区别
+## 一、识别引擎的区别
 
 | provider | 技术 | 译文来源 | 中间结果 | 需要填 | 适用 |
 |---|---|---|---|---|---|
 | **`azure_translate`** | **TranslationRecognizer（识别+翻译一体）** | **Azure，同一次调用** | ✅ | **Key + 区域** | **原版同款，中译英/英译中** |
 | `azure_speech` | SpeechRecognizer（只识别） | 由 mt 层翻译 | ✅ | Key + 区域 | 要中文字幕，或想换大模型翻译 |
-| `azure_fast` | Fast Transcription REST | 由 mt 层翻译 | ❌ | 端点 + Key | 视频/录音，要准且省 |
-| `mai_batch` | 同上 + `enhancedMode` | 由 mt 层翻译 | ❌ | 端点 + Key | 同上，MAI 模型 |
-| `azure_mai` | MAI Streaming WebSocket | 由 mt 层翻译 | ✅ | 端点 + Key + 部署名 | 需先部署，一般不必 |
+| `azure_mai_sdk` | SpeechRecognizer（MAI-Transcribe-2-Streaming） | 由 mt 层翻译 | ✅ | MAI API Key + 区域 | [MAI 流式识别](Azure-MAI-接入.md) |
 
 **`azure_translate` 就是原版的形态**：服务端一次完成识别和翻译，客户端只推音频、收两路结果。
 好处是译文和原文在同一事件里到达，天然对齐、不会串句，也少一次链路往返；
 代价是译文质量由 Azure 决定，换不成大模型，而且语言方向必须事先指定。
-
-两条 REST 路（`azure_fast` / `mai_batch`）**共用同一份代码**，只在 `definition` 里差一个
-`enhancedMode` 字段——这就是为什么"标准语音"和"MAI"的接口地址一模一样。
 
 ## 二、要填什么，在哪取
 
@@ -50,9 +45,8 @@ Azure 门户 → 你的 Speech / Foundry 资源 → **Keys and endpoint**（或�
 
 | 字段 | 长什么样 | 给谁用 |
 |---|---|---|
-| KEY 1 | 32 位十六进制 | 全部 |
-| 位置 / Location | `swedencentral`、`eastasia`、`eastus` … | **只有 `azure_speech` 用** |
-| 终结点 / Endpoint | `https://xxx.cognitiveservices.azure.com/` | `azure_fast`、`mai_batch`、`azure_mai` |
+| KEY 1 | 对应资源的 API Key | 全部 |
+| 位置 / Location | 对应资源的区域，例如 `swedencentral` | 全部 |
 
 > 常见误解：以为 SDK 也要 endpoint。**SDK 要的是 region**，它自己拼
 > `wss://{region}.stt.speech.microsoft.com`。填端点进去会连不上。

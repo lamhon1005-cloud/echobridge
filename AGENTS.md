@@ -205,7 +205,9 @@ GITHUB_TOKEN=... PYTHONPATH=src .venv/Scripts/python.exe tools/release_github.py
 | `azure_translate` / `azure_speech` | **本地 VAD** + final 补标点 | 无 | SDK 的 `recognizing`/`recognized` 都不带标点；`RequestPunctuationBoundary` **实测无效**；服务端断句极慢（32s 首条 final 在 20.1s）；`azure_translate` 的 `recognized.translations` 常为空，要按 key 找 |
 | `google` | 本地停顿与有界长句窗口 | 云端标点会修订 | 每段独立流式识别，同包连续结果依序拼接，迟到定稿回原段。普通话 Short 出现缺口时可触发同模型慢速复核，额外音频计入用量。Google + 混元中英互译按可见句块发草稿。 |
 | `qwen_translate` | **服务端**（`server_vad` 500ms） | 服务端 | 源语言自动检测，左栏只影响 VAD 节奏；`session.update` **必须显式传 voice**（默认 Chelsie 不支持）；整句下发要 `reveal_cps=40` 缓释；段号对不上要 `_effective_seg` 回退 |
-| `azure_mai` / `ensemble` / `null` | — | — | `ui=False`，只在 config/命令行可切 |
+| `qwen_cloud_asr` | **服务端 `sentence_end`**（800ms） | 服务端 | 走 `uses_server_turns`：一句 = 一个回合 = 一段一行，**不碰 `RowAssembler`**。`begin_time` 比本地段标记早 480–1610ms，**绝不能拿它判归属**（第 2 段起 partial 全丢）。`punct_end=False`：按真句末切会有 15.9% 的字被服务端随后改写，切了就是永久错字。中文 `min_silence_ms_cjk=900` 必须晚于服务端 800ms |
+| `azure_mai_sdk` | SDK `recognized` | 云端标点会修订 | 中间结果可以改写，以 SDK 定稿确认句段 |
+| `ensemble` / `null` | — | — | `ui=False`，只在 config/命令行可切 |
 
 翻译层：`llamacpp`（本地 HY-MT3，**出厂默认**）/ `passthrough`（不翻）/ `llm`（OpenAI 兼容）/ `baidu` /
 `tencent_mt`（默认 `hy-mt3-pro`，端点只有 `tokenhub.tencentmaas.com/v1`）。
@@ -291,8 +293,10 @@ GITHUB_TOKEN=... PYTHONPATH=src .venv/Scripts/python.exe tools/release_github.py
 |---|---|
 | Qwen 译文块整体错一位 | 服务端会拆句（1 句英文 → 2 句中文），本地无信号。**正解：Qwen 只识别、翻译走本地层** |
 | 百度词中切 | 没有标点模型，只能靠 6s 硬切。出路是随包带 `online-punct-en`（~80MB onnx），接口已留 |
-| 阿里/Qwen 一行到底 | `SentenceEnd` 给累积全文，`extends` 一路续写 |
-| 阿里/Qwen `PendingAudio` 仍 1s | 和火山同样的问题，未调 |
+| 阿里/Qwen 一行到底 | `SentenceEnd` 给累积全文，`extends` 一路续写。**`qwen_cloud_asr` 已改回合制，不再如此** |
+| 阿里 `PendingAudio` 仍 1s | 和火山同样的问题，未调（`qwen_cloud_asr` 是 3s） |
+| 千问 3.1 一行 8–27 秒 | 服务端 `sentence_end` 粒度就这粗。要更细只能等服务端给句级 `sentence_end`：按真句末自行切会有 15.9% 的字被服务端随后改写（实测），切了就是永久错字 |
+| 千问 3.1 中间结果「粘连」 | `Kapetskycardiologist` → 约 1 秒后整句重解码纠正。模型行为，适配器只如实交出纠正后的版本 |
 | 自带译文引擎的「重译开关」 | 未实现 |
 | 火山冷启动偶发丢首句 | 阶段 5 **ASR-only** 英文 TTS 首轮：前 10s 无 partial/final，首条 final 在 13.6s；复测 WER 12.37%。端到端故障轮另有丢 895 帧记录。未定位是建连、`PendingAudio` 还是服务端首包，**不当成稳定结论** |
 | 腾讯 MT RPM 60 | 阶段 5 观测：zh→en 5/60 次 429。是否需要限流、如何同时约束草稿与定稿，留待 P4-07 + V1；不能靠 `interval_s` 或减少草稿保证合规 |

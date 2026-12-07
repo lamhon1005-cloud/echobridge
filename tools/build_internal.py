@@ -12,7 +12,7 @@ import sys
 sys.path.insert(0, str(ROOT / "src"))
 from echobridge import __version__
 from echobridge.asr.local import LlamaServerAsr
-from echobridge.config import AppConfig, clear_credentials
+from echobridge.config import AppConfig, CREDENTIAL_FIELDS, clear_credentials
 from echobridge.llama_runtime import server_bin
 
 REVISIONS = {
@@ -46,6 +46,77 @@ def secret_leftovers(node, prefix: str = "") -> list[str]:
     elif isinstance(node, list):
         for index, value in enumerate(node):
             hits.extend(secret_leftovers(value, f"{prefix}{index}."))
+    return hits
+
+
+#: 服务账号 JSON 里真正算凭证的字段。`type` / `project_id` / `token_uri` /
+#: `auth_provider_x509_cert_url` 是通用标识与公开地址，Google 自己的库源码里就有，
+#: 逐字节搜会满屏误报（第一次加上这道闸就被它们拦下了）。
+SECRET_JSON_KEYS = ("private_key", "private_key_id", "client_email", "client_id")
+
+
+def workstation_secrets() -> dict[str, bytes]:
+    """开发机上的全部凭证**值**（只用来反向扫描，不打印、不落盘）。
+
+    `secret_leftovers()` 只看字段名，挡不住"值被抄到别处"——比如写进文档、写进
+    `local-profile.json`、写进某个模块的默认值。这里把值收集起来，出包后逐文件搜一遍。
+    """
+    values: dict[str, bytes] = {}
+    raw = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    for section, key in CREDENTIAL_FIELDS:
+        value = (raw.get(section) or {}).get(key)
+        if isinstance(value, str) and len(value.strip()) >= 8:
+            values[f"{section}.{key}"] = value.strip().encode("utf-8")
+    secrets = ROOT / "secrets"
+    if secrets.is_dir():
+        for path in sorted(secrets.rglob("*")):
+            if not path.is_file():
+                continue
+            try:
+                node = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for key in SECRET_JSON_KEYS:
+                value = (node or {}).get(key)
+                if isinstance(value, str) and len(value.strip()) >= 8:
+                    values[f"{path.name}:{key}"] = value.strip().encode("utf-8")
+    return values
+
+
+def credential_hits(app, values: dict[str, bytes]) -> list[str]:
+    """payload 里任何文件出现凭证值就报出来。
+
+    `runtime/`（Python + 第三方依赖）只查 16 位以上的值：短数字串在二进制里撞车的
+    概率不为零，而第三方代码本来也不该有我们的密钥。
+    """
+    hits: list[str] = []
+    for path in sorted(app.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        in_runtime = "runtime" in path.relative_to(app).parts
+        for label, needle in values.items():
+            if in_runtime and len(needle) < 16:
+                continue
+            if needle in data:
+                hits.append(f"{path.relative_to(app)} ← {label}")
+    return hits
+
+
+def credential_pack_files(app) -> list[str]:
+    """凭证包（导出给同事的加密包）绝不能进安装包。"""
+    hits: list[str] = []
+    for path in sorted(app.rglob("*")):
+        if not path.is_file():
+            continue
+        name = path.name.lower()
+        if name.endswith(".ebcred") or "凭证包" in path.name or (
+            "credential" in name and name.endswith(".zip")
+        ):
+            hits.append(str(path.relative_to(app)))
     return hits
 
 
@@ -101,6 +172,16 @@ def prepare(app):
                     f"/win32icon:{ROOT / 'src/echobridge/ui/echobridge.ico'}",
                     "/reference:System.Windows.Forms.dll", f"/out:{app / 'EchoBridge.exe'}",
                     str(ROOT / "tools/EchoBridgeLauncher.cs")], check=True)
+
+    # 最后一道闸：payload 全部落盘之后，把开发机的凭证值逐文件搜一遍。
+    # 字段名扫描挡不住"值被抄到别处"，2026-12-05 的事故就是这么漏出去的。
+    packs = credential_pack_files(app)
+    if packs:
+        raise SystemExit(f"拒绝打包：payload 里有凭证包 {packs}")
+    hits = credential_hits(app, workstation_secrets())
+    if hits:
+        raise SystemExit(f"拒绝打包：payload 里出现了开发机凭证 {hits}")
+    print(f"复核：payload 内 {len(workstation_secrets())} 项凭证值零命中")
     return removed
 
 

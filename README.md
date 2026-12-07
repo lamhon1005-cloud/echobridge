@@ -207,11 +207,10 @@ def build(cfg, on_error=None):
 | `volc` | 火山 v3 双向流式（二进制帧） | 中 / 英 | API Key 或 AppID+Token | 豆包 2.0；阶段 5 两个方向 L1/L4 中位数在候选门槛内，P95/冷启动待验证 |
 | `google` | **v2** gRPC StreamingRecognize | 中英日韩粤法德西俄（9） | 服务账号 JSON 或 token | 当前配置常用 `long`（快、专名弱）；`chirp_3` 更准但首条约 4s；国内需代理 |
 | `qwen_translate` | Qwen3.8 Realtime（WebSocket） | 中英日韩法德西俄（8） | DashScope Key | 识别+翻译一体；**源语言由服务端自动检测**；行数/首字不过关，阶段 5 只作诊断 |
-| `azure_mai` | MAI Streaming WebSocket | 同 azure_speech | 端点 + Key + 部署名 | 预览版，**界面已收起** |
+| `azure_mai_sdk` | Speech SDK，MAI-Transcribe-2-Streaming | 同 azure_speech | MAI API Key + 区域 | 只识别，译文走 mt 层 |
 | `ensemble` | 多引擎并行 | 取成员交集 | — | draft 出草稿，final 出定稿（**界面已收起**） |
 
-设置目录按本地和云端列出可配置的模型。`azure_mai` / `ensemble` / `null` 仍可从
-config.json 或命令行切，但不摆在界面上——它们要么需要额外部署，要么只是调试开关。
+设置目录按本地和云端列出可配置的模型。`ensemble` 和 `null` 是调试选项，可从配置文件或命令行选择。
 
 **每家要什么、去哪拿，见 [docs/凭证清单.md](docs/凭证清单.md)。**
 **原版怎么给这些引擎分档、哪个适合同传，见 [docs/原版分级分类.md](docs/原版分级分类.md)。**
@@ -260,10 +259,9 @@ Qwen3-ASR 与 Rumble-2-Flash 都可独立设置 CPU 线程；Rumble 另有英文
 |---|---|---|---|---|
 | **`azure_translate`** | **TranslationRecognizer（原版同款）** | **Azure 同一次调用** | ✅ | **Key + 区域** |
 | `azure_speech` | SpeechRecognizer（只识别） | mt 层翻译 | ✅ | Key + 区域 |
-| `azure_mai` | MAI Streaming WebSocket | mt 层翻译 | ✅ | 端点 + Key + 部署名 |
+| `azure_mai_sdk` | SpeechRecognizer（MAI-Transcribe-2-Streaming） | mt 层翻译 | ✅ | MAI API Key + 区域 |
 
-**要点：SDK 要的是「区域」（如 `swedencentral`），MAI 要的是「端点」**
-（`https://xxx.services.ai.azure.com`）。填错就 401 / 连不上。
+在设置里填写对应 Azure 资源的 API Key 和区域。MAI 接入步骤见 [Azure MAI 接入指南](docs/Azure-MAI-接入.md)。
 
 **语言方向**：一体模式下，源语言由主面板选（`zh`），目标语言由面板的第二个下拉选。
 两者相同时 Azure 不会翻译，代码会直接拦下并提示。只想要中文字幕就用 `azure_speech`。

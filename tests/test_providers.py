@@ -298,37 +298,10 @@ def test_ensemble_survives_broken_member(monkeypatch):
     assert any("已跳过" in m for m in errs)
 
 
-# ---------------------------------------------------------------- Azure MAI
-def test_azure_requires_three_fields():
-    from echobridge.asr.azure_mai import AzureMaiAsr
-
-    cfg = AppConfig()
-    with pytest.raises(RuntimeError) as ei:
-        AzureMaiAsr(cfg)
-    assert "部署名" in str(ei.value)
-
-
-def test_azure_endpoint_to_ws_url():
-    from echobridge.asr.azure_mai import AzureMaiAsr
-
-    cfg = AppConfig()
-    cfg.azure.endpoint = "https://demo.services.ai.azure.com/"
-    cfg.azure.api_key = "k" * 32
-    cfg.azure.deployment = "mai-transcribe-2"
-    a = AzureMaiAsr(cfg)
-    assert a._url() == "wss://demo.services.ai.azure.com/mai/v1/realtime?intent=transcription"
-
-
 def test_azure_config_masked():
     cfg = AppConfig()
     cfg.azure.api_key = "0123456789abcdef0123456789abcdef"
     assert cfg.redacted()["azure"]["api_key"] != cfg.azure.api_key
-
-
-def test_registry_has_azure():
-    from echobridge import providers
-
-    assert "azure_mai" in providers.list_asr()
 
 
 # ------------------------------------------------ Speech SDK 流式（原版同款）
@@ -374,7 +347,8 @@ def test_registry_has_azure_streaming_only():
     from echobridge import providers
 
     names = set(providers.list_asr())
-    assert {"azure_speech", "azure_translate", "azure_mai"} <= names
+    assert {"azure_speech", "azure_translate", "azure_mai_sdk"} <= names
+    assert "azure_mai" not in names
 
 
 # ------------------------------------------------ 识别+翻译一体（原版 TranslationRecognizer）
@@ -478,19 +452,39 @@ def test_engine_choices_hide_non_ui_providers():
 
     vals = {v for _, v in ENGINE_CHOICES}
     assert "baidu" in vals and "google" in vals
-    assert "azure_mai" not in vals and "ensemble" not in vals and "null" not in vals
+    assert "azure_mai_sdk" in vals
+    assert not {"azure_mai", "ensemble", "null"} & vals
     # 只剩流式，下拉里不该再出现任何分段标记
     assert all("分段" not in label for label, _ in ENGINE_CHOICES)
 
 
 def test_resolve_clamps_unsupported_language():
-    """阿里只听中英：传日文进来要落回中文项目，不能拿中文项目识别日文。"""
+    """阿里不支持日文：传日文进来时仍应选中文项目。"""
     from echobridge import capabilities as caps
 
     cfg = AppConfig()
     caps.apply_to(cfg, "aliyun", "ja")
     assert cfg.mt.source_lang == "zh"
     assert cfg.aliyun.language == "zh"
+
+
+def test_aliyun_selects_cantonese_project_and_never_falls_back(tmp_path):
+    from echobridge import capabilities as caps
+    cfg = AppConfig()
+    ali = cfg.aliyun
+    ali.app_key, ali.app_key_en, ali.token = "zh-test", "en-test", "offline-test"
+    assert caps.supports("aliyun", "yue")
+    caps.apply_to(cfg, "aliyun", "yue")
+    assert (cfg.mt.source_lang, ali.language, ali.project_label()) == ("yue", "yue", "粤语")
+    assert ali.resolved_app_key() == "" and not ali.ready()
+    ali.app_key_yue = "yue-test-key-long"
+    p = tmp_path / "config.json"
+    cfg.save(p)
+    loaded = AppConfig.load(p)
+    for lang in ("zh", "en", "yue"):
+        caps.apply_to(loaded, "aliyun", lang)
+        assert loaded.aliyun.ready() and loaded.aliyun.resolved_app_key() == ("yue-test-key-long" if lang == "yue" else lang + "-test")
+    assert loaded.redacted()["aliyun"]["app_key_yue"] == "***"
 
 
 def test_resolve_writes_baidu_dev_pid():

@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 
 import numpy as np
 
-from ..config import AppConfig, AzureConfig
+from ..config import MAI_SDK_REGIONS, AppConfig, AzureConfig
 from .base import end_piece, join_text, merge_overlap
 from .link import owner_of
 
@@ -37,7 +38,7 @@ class AzureSpeechAsr:
     name = "azure_speech"
     preferred_max_segment_s = 20.0  # 流式不需要强制切句，SDK 自己会断
 
-    def __init__(self, az: AzureConfig, on_error=None, phrases=None) -> None:
+    def __init__(self, az: AzureConfig, on_error=None, phrases=None, *, model: str = "") -> None:
         try:
             import azure.cognitiveservices.speech as speechsdk
             from azure.cognitiveservices.speech import audio as sp_audio
@@ -57,6 +58,7 @@ class AzureSpeechAsr:
             )
 
         self.az = az
+        self._model = model
         self.on_error = on_error or (lambda m: None)
         self._lock = threading.Lock()
         self._partial = ""
@@ -78,6 +80,10 @@ class AzureSpeechAsr:
         self._sink = None
 
         cfg = speechsdk.SpeechConfig(subscription=az.api_key, region=az.region)
+        if model:
+            if not hasattr(type(cfg), "model"):
+                raise RuntimeError("MAI 流式识别需要 Azure Speech SDK 1.52.0 或更新版本")
+            cfg.model = model
         lang = (az.language or "").strip()
         self._auto_lang = not lang
         if lang:
@@ -85,15 +91,15 @@ class AzureSpeechAsr:
         # 字幕要原文，不要 SDK 帮忙加的口语修饰
         # Detailed 才带标点。用 Simple 时 result.text 是纯文本、标点全丢，
         # 实测同一段话出来是"各位同事今天上午我们讨论三件事"——字幕没法看。
-        cfg.output_format = speechsdk.OutputFormat.Detailed
-        cfg.request_word_level_timestamps = False
-        # 显式要求服务端做标点与 ITN（数字转阿拉伯），不依赖默认值
-        for pid, val in (
-            ("SpeechServiceResponse_RequestPunctuation", "true"),
-            ("SpeechServiceResponse_RequestWordLevelTimestamps", "false"),
-        ):
-            if hasattr(speechsdk.PropertyId, pid):
-                cfg.set_property(getattr(speechsdk.PropertyId, pid), val)
+        if not model:
+            cfg.output_format = speechsdk.OutputFormat.Detailed
+            cfg.request_word_level_timestamps = False
+            for pid, val in (
+                ("SpeechServiceResponse_RequestPunctuation", "true"),
+                ("SpeechServiceResponse_RequestWordLevelTimestamps", "false"),
+            ):
+                if hasattr(speechsdk.PropertyId, pid):
+                    cfg.set_property(getattr(speechsdk.PropertyId, pid), val)
 
         self._stream = sp_audio.PushAudioInputStream()
         audio_cfg = sp_audio.AudioConfig(stream=self._stream)
@@ -170,7 +176,9 @@ class AzureSpeechAsr:
                 with self._lock:
                     if text:
                         # 定稿后会话就哑了，交给 accept() 重启
-                        self._rearm_at = time.perf_counter()
+                        # MAI 已实测同一会话连续返回多个句子，不套用旧模型重启逻辑。
+                        if not getattr(self, "_model", ""):
+                            self._rearm_at = time.perf_counter()
                         owner = self._seg
                         if self._seg_marks:
                             owner = owner_of(dict(self._seg_marks), self._abs_offset(evt.result))
@@ -195,19 +203,21 @@ class AzureSpeechAsr:
                 pass
 
     def _on_canceled(self, evt) -> None:
-        sdk = self._sdk
-        try:
-            if evt.reason == sdk.CancellationReason.Error:
-                detail = evt.error_details or ""
-                hint = ""
-                if "401" in detail or "Unauthorized" in detail:
-                    hint = "｜Key 或 region 与该资源不匹配"
-                elif "1006" in detail or "Connection" in detail:
-                    hint = "｜网络无法到达 Speech 服务，检查代理或区域"
-                self.on_error(f"Azure 识别中断：{detail}{hint}")
-            # EndOfStream 属正常收尾，不报错
-        except Exception:
-            pass
+        cancellation = evt.cancellation_details
+        if cancellation.reason != self._sdk.CancellationReason.Error:
+            return
+        detail = cancellation.error_details or ""
+        if self.az.api_key:
+            detail = detail.replace(self.az.api_key, "***")
+        hint = ""
+        if "401" in detail or "Unauthorized" in detail:
+            hint = "｜Key 或 region 与该资源不匹配"
+        elif "1006" in detail or "Connection" in detail:
+            hint = "｜网络无法到达 Speech 服务，检查代理或区域"
+        if self._model:
+            self.on_error(f"Azure MAI SDK 识别中断：{cancellation.code}{hint}")
+        else:
+            self.on_error(f"Azure 识别中断：{detail}{hint}")
 
     # ------------------------------------------------------------------ 接口
     def bind_final_sink(self, cb) -> None:
@@ -361,3 +371,126 @@ class AzureSpeechAsr:
 
 def build(cfg: AppConfig, on_error=None) -> AzureSpeechAsr:
     return AzureSpeechAsr(cfg.azure, on_error, phrases=cfg.azure.phrases)
+
+
+MAI_SDK_MODEL = "mai-transcribe-2-streaming"
+
+
+class AzureMaiSdkAsr(AzureSpeechAsr):
+    name = "azure_mai_sdk"
+    uses_server_turns = True
+    keep_server_turn_open = True
+    server_turn_grace_s = 3.0
+
+    def __init__(self, az: AzureConfig, on_error=None) -> None:
+        self._turns: deque[tuple[float, float, str]] = deque()
+        self._turn_history: dict[int, dict[float, str]] = {}
+        self._draft_start_ms = -1.0
+        self._draft_result_id = ""
+        self._retired_draft_ids: deque[str] = deque(maxlen=64)
+        self._handoff_ms: float | None = None
+        super().__init__(az, on_error, model=MAI_SDK_MODEL)
+
+    def set_segment(self, seg_id: int) -> None:
+        with self._lock:
+            self._seg = seg_id
+            self._seg_marks[seg_id] = self._sent_ms if self._handoff_ms is None else self._handoff_ms
+            self._handoff_ms = None
+            if len(self._seg_marks) > 12:
+                oldest = next(iter(self._seg_marks))
+                del self._seg_marks[oldest]
+                self._closed_segs.discard(oldest)
+                self._turn_history.pop(oldest, None)
+
+    def reset(self) -> None:
+        # 下一句的草稿可能已经到了，本地换段时保留 SDK 的结果。
+        self._samples = 0
+
+    def _late_owner_locked(self, start_ms: float) -> int | None:
+        owner = owner_of(self._seg_marks, start_ms)
+        if owner == self._seg and self._handoff_ms is not None and start_ms >= self._handoff_ms:
+            return None
+        return owner if owner in self._closed_segs else None
+
+    def _on_recognizing(self, evt) -> None:
+        result = evt.result
+        text = (result.text or "").strip()
+        start_ms = result.offset / 10000.0
+        result_id = getattr(result, "result_id", "")
+        with self._lock:
+            if result_id and result_id in self._retired_draft_ids:
+                return
+            if not start_ms and not result.duration:
+                # MAI 的 recognizing 可以全段都没有时间戳。按结果 ID 保持草稿归属，
+                # 首次出现时记录音频位置，避免 offset=0 把后续草稿都归到第一段。
+                start_ms = (self._draft_start_ms if self._partial and self._draft_result_id == result_id
+                            else self._sent_ms)
+            if text and self._late_owner_locked(start_ms) is None:
+                self._draft_result_id = result_id
+                self._draft_start_ms, self._partial = start_ms, text
+
+    def _on_recognized(self, evt) -> None:
+        result = evt.result
+        if result.reason != self._sdk.ResultReason.RecognizedSpeech:
+            return
+        text = (result.text or "").strip()
+        if not text:
+            return
+        start_ms = result.offset / 10000.0
+        end_ms = start_ms + result.duration / 10000.0
+        result_id = getattr(result, "result_id", "")
+        with self._lock:
+            late_owner = self._late_owner_locked(start_ms)
+            if result_id:
+                self._retired_draft_ids.append(result_id)
+            same_draft = (self._draft_result_id == result_id if result_id and self._draft_result_id
+                          else self._draft_start_ms <= start_ms or self._draft_start_ms < end_ms)
+            if same_draft:
+                self._partial = ""
+            if late_owner is None:
+                self._turns.append((start_ms, end_ms, text))
+                return
+            confirmed = self._turn_history.setdefault(late_owner, {})
+            confirmed[start_ms] = text
+            full = join_text([confirmed[offset] for offset in sorted(confirmed)])
+        if self._sink is not None:
+            self._sink(late_owner, full, "")
+
+    def _display_locked(self) -> str:
+        if self._turns:
+            return self._turns[0][2]
+        if self._late_owner_locked(self._draft_start_ms) is not None:
+            return ""
+        return self._partial
+
+    def take_sentence_flag(self) -> bool:
+        with self._lock:
+            return bool(self._turns)
+
+    def take_final(self, seg_id: int) -> tuple[str, str] | None:
+        with self._lock:
+            self._closed_segs.add(seg_id)
+            if not self._turns:
+                if self._partial and self._draft_result_id:
+                    self._retired_draft_ids.append(self._draft_result_id)
+                return None
+            start_ms, end_ms, text = self._turns.popleft()
+            self._turn_history[seg_id] = {start_ms: text}
+            self._handoff_ms = end_ms if end_ms > start_ms else self._sent_ms
+            return text, ""
+
+    def result(self) -> str:
+        with self._lock:
+            return join_text([turn[2] for turn in self._turns] + [self._partial])
+
+
+def build_mai_sdk(cfg: AppConfig, on_error=None) -> AzureMaiSdkAsr:
+    region = cfg.azure_mai.sdk_region.strip().lower()
+    if region not in MAI_SDK_REGIONS:
+        raise ValueError("请填写受支持的 Azure MAI SDK 区域：" + " / ".join(MAI_SDK_REGIONS))
+    az = AzureConfig(
+        api_key=cfg.azure_mai.api_key.strip(),
+        region=region,
+        language=cfg.azure.language or cfg.mt.source_lang or "zh",
+    )
+    return AzureMaiSdkAsr(az, on_error)

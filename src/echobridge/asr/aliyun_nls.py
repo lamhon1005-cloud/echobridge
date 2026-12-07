@@ -124,12 +124,10 @@ class AliyunNlsAsr:
         self, asr: AsrConfig, cfg: AliyunConfig, on_error=None, phrases=None
     ) -> None:
         if not cfg.ready():
-            en = (cfg.language or "").strip().lower().startswith("en")
             if not cfg.resolved_app_key():
                 raise RuntimeError(
-                    f"缺{'英文' if en else '中文'}项目的 AppKey。\n\n"
-                    "阿里的识别语种绑在项目上：中文、英文是两个独立项目、两个 Appkey，\n"
-                    "在「智能语音交互 → 项目管理」里各建一个，两个都填进设置页。"
+                    f"缺{cfg.project_label()}项目的 AppKey。\n\n"
+                    "阿里的识别语种绑在项目上，请在「智能语音交互 → 项目管理」中复制对应项目的 AppKey。"
                 )
             raise RuntimeError(
                 "阿里云语音还需要 AccessKeyId + AccessKeySecret（RAM 控制台创建），\n"
@@ -142,6 +140,9 @@ class AliyunNlsAsr:
         self.on_error = on_error or (lambda m: None)
         self.phrases = [p for p in (phrases or []) if p]
         self._auth = AliyunToken(cfg)
+        self._init_stream_state()
+
+    def _init_stream_state(self) -> None:
         self._ws = None
         self._alive = False
         self._ready = threading.Event()
@@ -404,6 +405,9 @@ class AliyunNlsAsr:
             return self._cur_seg
         return owner_of(dict(self._seg_marks), key)
 
+    def _append_final(self, head: str, tail: str, current: bool) -> str:
+        return head + tail if current else merge_overlap(head, tail)
+
     def _route_sentence(
         self, begin_ms, text: str, audio_key: tuple[int, int, int] | None, stream: object | None,
     ) -> None:
@@ -411,7 +415,7 @@ class AliyunNlsAsr:
             owner = self._owner_of(begin_ms)
             current = owner == self._cur_seg and owner not in self._closed_segs
             prior = self._text if current else self._late.get(owner, "")
-            merged = prior + text if current else merge_overlap(prior, text)
+            merged = self._append_final(prior, text, current)
             audio = None
             if self._sink_with_audio:
                 merged, audio = self._merge_final_audio(owner, prior, text, merged, audio_key, stream)
