@@ -53,6 +53,7 @@ from .background import run_background
 from .event_order import RowOrderGuard
 from .icon_library import ui_icon
 from .engines import ENGINE_CHOICES, engine_label
+from .pricing import PricingDelegate
 from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_caption_units
 from .motion import MOTION_MS, enabled
 from .textflow import BLOCK_SENTENCES, AzureSentenceEvidence, align_blocks, align_sentences, azure_sentence_pairs, split_sentences, wrap_lines
@@ -728,10 +729,19 @@ class ControlPanel(QWidget):
         self.local_mt_light = QLabel()
         self.local_mt_light.hide()
         card, lay = self._card("引擎", action=self.local_mt_light)
-        local_asr = [(caps.label_of(key), key) for key in caps.LOCAL_ASR]
-        cloud_asr = [(caps.ASR_CAPS[key].short, key) for _, key in ENGINE_CHOICES if key not in caps.LOCAL_ASR]
+        local_asr = [(label, key) for label, key in ENGINE_CHOICES if key in caps.LOCAL_ASR]
+        cloud_asr = [(label, key) for label, key in ENGINE_CHOICES if key not in caps.LOCAL_ASR]
         self.cmb_engine = self._model_choice(lay, "识别引擎",
-            [("本地", local_asr), ("云端", cloud_asr)], self._on_engine)
+            [("云端", cloud_asr), ("本地", local_asr)], self._on_engine)
+        self.cmb_engine.setItemDelegate(PricingDelegate(self.cmb_engine))
+        for index in range(self.cmb_engine.count()):
+            cap = caps.cap_of(self.cmb_engine.itemData(index))
+            if cap:
+                self.cmb_engine.setItemData(index, cap.pricing, Qt.ItemDataRole.AccessibleDescriptionRole)
+                self.cmb_engine.setItemData(index, cap.pricing_tooltip(), Qt.ItemDataRole.ToolTipRole)
+        # 弹层可比侧栏宽，保证最长的官方名称和费用图标能同时看全。
+        view = self.cmb_engine.view()
+        view.setMinimumWidth(view.sizeHintForColumn(0) + 48)
         local_mt = [(label, "local/" + tag) for label, tag in LOCAL_MT_CHOICES]
         cloud_mt = [(caps.MT_CAPS[key].short, key) for _, key in caps.mt_choices()
                     if key not in ("llamacpp", "passthrough")]
@@ -1461,6 +1471,8 @@ class ControlPanel(QWidget):
         self.lab_lines.setText(f"{self.block_lines} 行")
 
     def _sync_engine_choices(self) -> None:
+        cap = caps.cap_of(self.cfg.asr.provider)
+        self.cmb_engine.setToolTip(cap.pricing_tooltip() if cap else "")
         self.cmb_mt.blockSignals(True)
         for tag in dict.fromkeys((*self.cfg.local_mt.profiles, self.cfg.local_mt.model)):
             key = "local/" + tag

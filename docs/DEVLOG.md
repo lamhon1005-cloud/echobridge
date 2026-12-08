@@ -1,5 +1,12 @@
 # DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-08）
 
+## 2026-12-08 · 识别引擎排序与费用提示
+
+- 首页过去先列本地模型，云端选项按注册顺序排列。主面板和设置目录现共用引擎名称、顺序、分组标记和费用说明。每个识别选项右侧的圆圈感叹号可悬停查看费用，原有配置仍按引擎 ID 恢复选中项。
+- 两个 Azure 免费选项注明 F0 每月额度，千问试用注明北京地域、额度和期限，本地模型注明无识别 API 调用费。[Azure Speech 定价](https://azure.microsoft.com/en-us/pricing/details/speech/) · [阿里云百炼定价](https://help.aliyun.com/zh/model-studio/model-pricing)
+- Gemini 使用官方的音频输入和文本输出合计估价，Google Cloud 使用 Speech-to-Text V2 标准实时价，MAI 注明限时推广价。[Gemini API 定价](https://ai.google.dev/gemini-api/docs/pricing/) · [Google Cloud Speech-to-Text 定价](https://cloud.google.com/speech-to-text/pricing) · [Microsoft AI 模型公告](https://microsoft.ai/news-categories/models/)
+- Windows Qt 验证了主面板和设置目录各 12 个识别选项的行尾图标与悬停提示。快速回归 38 项通过，1 项按快速模式跳过。
+
 ## 2026-12-08 · Gemini 重复收口与 DeepSeek 握手超时
 
 - 11:27–11:28 的延迟日志有英文原文，同期应用日志连续记录 DeepSeek 草稿和整行翻译的 TLS 握手超时。在同一官方端点上重试默认握手仍可连续失败。使用同一代理和信任库、分别指定 X25519 或 P-256 时，两种握手都成功收到了 HTTP 响应。

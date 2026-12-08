@@ -407,6 +407,8 @@ class AsrCap:
     #: 这个引擎的字幕怎么拼。默认 = 云端断句那套（火山/阿里）。
     subtitle: SubtitlePolicy = CLOUD_SENTENCE
     extra: dict[str, Any] = field(default_factory=dict)
+    badge: str = ""
+    pricing: str = ""
 
     @property
     def builtin_translation(self) -> bool:
@@ -419,63 +421,78 @@ class AsrCap:
         return "zh" if "zh" in self.langs else self.langs[0]
 
     def choice_label(self) -> str:
-        """主面板下拉项：名称 + 括号里的能力摘要。
+        return f"（{self.badge}）{self.short}" if self.badge else self.short
 
-        「自带译文」比语种列表更值得占位——它决定了同传要不要再接翻译层。
-        """
-        if self.builtin_translation:
-            return f"{self.short}（自带译文）"
-        return f"{self.short}（{short_summary(self.langs)}）"
+    def pricing_tooltip(self) -> str:
+        lines = self.pricing.replace("。", "。\n").rstrip()
+        return f"{self.short}\n{lines}"
 
 
 # 顺序 = 界面里的排列顺序。config.asr.provider 的取值就是这里的 key。
 LOCAL_ASR = ("rumble2_flash", "qwen3_asr")
 
 ASR_CAPS: dict[str, AsrCap] = {
-    "volc": AsrCap(
-        key="volc",
-        short="火山引擎 · 豆包实时",
-        langs=("zh", "en"),
-        needs=("volc.api_key",),
-        # 云端自带标点（enable_punc=true），句界跟着它的标点走
-        subtitle=VOLC_SENTENCE,
-    ),
-    "aliyun": AsrCap(
-        key="aliyun",
-        short="阿里云实时 NLS",
-        langs=("zh", "en", "yue"),
-        # 语种绑在项目上：普通话、英语、粤语分别使用各自的 AppKey。
-        needs=("aliyun.app_key", "aliyun.app_key_en", "aliyun.app_key_yue"),
-        # 同样有云端标点，但 final 是累积全文 → 行会一直长，策略单独一份
-        subtitle=ALIYUN_SENTENCE,
-    ),
-    "baidu": AsrCap(
-        key="baidu",
-        short="百度实时",
-        langs=("zh", "en", "yue"),
-        needs=("baidu.app_id", "baidu.api_key"),
-        # 百度流式接口只回全小写裸文本，标点和句首大写都得本地补
-        subtitle=LOCAL_SENTENCE,
-    ),
-    "azure_translate": AsrCap(
-        key="azure_translate",
-        short="Azure 识别+翻译一体",
+    "gemini_transcribe": AsrCap(
+        key="gemini_transcribe",
+        short="Gemini 3.5 Transcribe Live",
+        badge="推荐",
+        pricing="免费层可在账户配额内使用。付费层按音频输入和文本输出计费，官方估算约 0.009 美元/分钟。",
         langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
-        translation="builtin",
-        needs=("azure.api_key", "azure.region"),
-        subtitle=AZURE_TRANSLATE_SENTENCE,
+        needs=("gemini_transcribe.api_key",),
+        subtitle=GEMINI_TRANSCRIBE_SENTENCE,
+    ),
+    "azure_mai_sdk": AsrCap(
+        key="azure_mai_sdk",
+        short="MAI-Transcribe-2-Streaming",
+        badge="推荐",
+        pricing="按输入音频时长计费。微软公布的推广价为 0.54 美元/小时，至 2026 年底。实际费率请查看 Azure 资源账单。",
+        langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
+        needs=("azure_mai.api_key", "azure_mai.sdk_region"),
+        subtitle=AZURE_MAI_SDK_SENTENCE,
     ),
     "qwen_cloud_asr": AsrCap(
         key="qwen_cloud_asr",
-        short="千问 3.1 流式识别",
+        short="Qwen-Audio-3.1-ASR-Flash-Streaming",
+        badge="推荐",
+        pricing="北京地域有 100 万 Token 试用额度，有效期 90 天。北京标准价为每百万 Token 音频输入 6 元、文本输出 4.5 元。",
         langs=("zh", "en", "yue", "ja", "ko", "fr", "de", "es", "ru"),
         needs=("dashscope.api_key",),
         # 服务端自己断句（一句 8–27 秒），策略单独一份，别和阿里绑在一起
         subtitle=QWEN_CLOUD_SENTENCE,
     ),
+    "google": AsrCap(
+        key="google",
+        short="Google Cloud Speech-to-Text V2",
+        badge="推荐",
+        pricing="按各声道处理的音频时长计费。V2 标准识别首档为 0.016 美元/分钟，按月累计用量分档。",
+        langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
+        needs=("google.service_account_file",),
+        subtitle=GOOGLE_CHUNK,
+    ),
+    "azure_translate": AsrCap(
+        key="azure_translate",
+        short="Azure Speech Translation",
+        badge="免费",
+        pricing="F0 免费层每月可翻译 5 小时音频。S0 付费层按音频时长计费，价格随资源区域而异。",
+        langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
+        translation="builtin",
+        needs=("azure.api_key", "azure.region"),
+        subtitle=AZURE_TRANSLATE_SENTENCE,
+    ),
+    "azure_speech": AsrCap(
+        key="azure_speech",
+        short="Azure Speech to Text（实时转录）",
+        badge="免费",
+        pricing="F0 免费层每月可实时转录 5 小时音频，标准和自定义转录共享额度。S0 付费层按音频时长计费。",
+        langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
+        needs=("azure.api_key", "azure.region"),
+        subtitle=AZURE_SENTENCE,
+    ),
     "qwen_translate": AsrCap(
         key="qwen_translate",
-        short="Qwen3.8 实时翻译",
+        short="Qwen3.8-LiveTranslate-Flash-Realtime",
+        badge="测试免费",
+        pricing="仅北京地域有 100 万 Token 试用额度，有效期 90 天。北京标准价为每百万 Token 音频输入 40 元、译文输出 100 元。",
         # 模型能吃 60 种、能说 29 种；这里只放开常用的 9 种（粤语尚未实测）。
         # 断句权在服务端（3.8 不收客户端 commit），适配器按音频偏移归属回本地段。
         langs=("zh", "en", "ja", "ko", "fr", "de", "es", "ru"),
@@ -485,37 +502,54 @@ ASR_CAPS: dict[str, AsrCap] = {
         # 服务端自己断句（server_vad），本地别跟着切
         subtitle=SERVER_SENTENCE,
     ),
-    "azure_speech": AsrCap(
-        key="azure_speech",
-        short="Azure 语音 · 只识别",
-        langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
-        needs=("azure.api_key", "azure.region"),
-        subtitle=AZURE_SENTENCE,
+    "volc": AsrCap(
+        key="volc",
+        short="豆包流式语音识别模型",
+        badge="测试免费",
+        pricing="可在豆包语音控制台领取试用时长。默认 2.0 小时版试用额度为 20 小时，有效期半年。付费时可用时长包或按量结算。",
+        langs=("zh", "en"),
+        needs=("volc.api_key",),
+        # 云端自带标点（enable_punc=true），句界跟着它的标点走
+        subtitle=VOLC_SENTENCE,
     ),
-    "google": AsrCap(
-        key="google",
-        short="Google 实时",
-        langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
-        needs=("google.service_account_file",),
-        subtitle=GOOGLE_CHUNK,
+    "aliyun": AsrCap(
+        key="aliyun",
+        short="阿里云智能语音交互 · 实时语音识别",
+        badge="测试免费",
+        pricing="新用户开通后可免费试用 3 个月，有并发限制。商用版按音频时长付费，可用资源包抵扣。",
+        langs=("zh", "en", "yue"),
+        # 语种绑在项目上：普通话、英语、粤语分别使用各自的 AppKey。
+        needs=("aliyun.app_key", "aliyun.app_key_en", "aliyun.app_key_yue"),
+        # 同样有云端标点，但 final 是累积全文 → 行会一直长，策略单独一份
+        subtitle=ALIYUN_SENTENCE,
     ),
-    "gemini_transcribe": AsrCap(
-        key="gemini_transcribe",
-        short="Gemini 3.5 Transcribe Live",
-        langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
-        needs=("gemini_transcribe.api_key",),
-        subtitle=GEMINI_TRANSCRIBE_SENTENCE,
+    "baidu": AsrCap(
+        key="baidu",
+        short="百度智能云 · 实时语音识别",
+        badge="测试免费",
+        pricing="开通后可使用控制台发放的免费时长。付费使用时优先抵扣小时包，超出部分按时长结算。",
+        langs=("zh", "en", "yue"),
+        needs=("baidu.app_id", "baidu.api_key"),
+        # 百度流式接口只回全小写裸文本，标点和句首大写都得本地补
+        subtitle=LOCAL_SENTENCE,
     ),
-    "qwen3_asr": AsrCap(key="qwen3_asr", short="本地 Qwen3-ASR 1.7B",
-                        langs=LANG_ORDER, streaming=False, subtitle=QWEN_ASR_SENTENCE),
-    "rumble2_flash": AsrCap(key="rumble2_flash", short="本地 Rumble-2-Flash",
-                            langs=LANG_ORDER, streaming=True, subtitle=RUMBLE_SENTENCE),
-    "azure_mai_sdk": AsrCap(
-        key="azure_mai_sdk",
-        short="Azure MAI 流式 · Speech SDK",
-        langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
-        needs=("azure_mai.api_key", "azure_mai.sdk_region"),
-        subtitle=AZURE_MAI_SDK_SENTENCE,
+    "rumble2_flash": AsrCap(
+        key="rumble2_flash",
+        short="Rumble-2-Flash",
+        badge="测试免费",
+        pricing="在本机运行，语音识别无 API 调用费。",
+        langs=LANG_ORDER,
+        streaming=True,
+        subtitle=RUMBLE_SENTENCE,
+    ),
+    "qwen3_asr": AsrCap(
+        key="qwen3_asr",
+        short="Qwen3-ASR-1.7B",
+        badge="测试免费",
+        pricing="在本机运行，语音识别无 API 调用费。",
+        langs=LANG_ORDER,
+        streaming=False,
+        subtitle=QWEN_ASR_SENTENCE,
     ),
     # ---- 以下不进界面下拉，但注册表里保留，工厂/降级还要用 ----
     "ensemble": AsrCap(

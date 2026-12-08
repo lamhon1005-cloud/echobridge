@@ -1063,7 +1063,7 @@ def t_ui_settings(ctx):
     a.app.processEvents()
     try:
         titles = [label.text() for label in d.findChildren(QLabel, "cardTitle") if label.isVisible()]
-        eq(titles, ["百度实时"], "仅显示当前模型")
+        eq(titles, ["百度智能云 · 实时语音识别"], "仅显示当前模型")
         truth(d.ed_apikey.isVisibleTo(d), "选择百度识别时显示百度密钥")
         eq(d.ed_apikey.text(), "test-key", "回显已保存的百度密钥")
         eq(d.ed_apikey.echoMode(), QLineEdit.EchoMode.Password, "识别密钥默认遮蔽")

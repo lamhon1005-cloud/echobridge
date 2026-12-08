@@ -44,6 +44,7 @@ from .appearance import AppearanceControls, Choices, apply, colors
 from .icon_library import ui_icon
 from .background import run_background
 from .engines import ENGINE_CHOICES
+from .pricing import PricingDelegate
 from .google_options import (
     DEFAULT_LOCATION,
     DEFAULT_MODEL,
@@ -96,14 +97,16 @@ class SettingsDialog(QDialog):
         self.navigation = QTreeWidget()
         self.navigation.setAccessibleName("设置栏目")
         self.navigation.setHeaderHidden(True)
+        self.navigation.setItemDelegate(PricingDelegate(self.navigation))
         self.navigation.setExpandsOnDoubleClick(False)
         self.navigation.itemClicked.connect(self._toggle_group)
         self.navigation.setIndentation(14)
-        self.navigation.setFixedWidth(196)
+        self.navigation.setMinimumWidth(196)
+        self.navigation.setMaximumWidth(370)
         self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        columns.addWidget(self.navigation)
+        columns.addWidget(self.navigation, 2)
         self.pages = QStackedWidget()
-        columns.addWidget(self.pages, 1)
+        columns.addWidget(self.pages, 3)
         self._page_widgets = {}
         self._nav_items = {}
         self._asr_editor = ""
@@ -448,17 +451,20 @@ class SettingsDialog(QDialog):
             head.setExpanded(expanded)
             return head
 
+        cloud_asr = group("云端识别")
         recognition = group("本地识别", True)
-        for key in ("qwen3_asr", "rumble2_flash"):
-            self._nav_item(recognition, caps.label_of(key).removeprefix("本地 ").removeprefix("本机离线 "), key)
+        for label, key in ENGINE_CHOICES:
+            cap = caps.ASR_CAPS[key]
+            if key in caps.LOCAL_ASR:
+                item = self._nav_item(recognition, label, key)
+            else:
+                item = self._nav_item(cloud_asr, label, "asr", key)
+            item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, cap.pricing)
+            item.setToolTip(0, cap.pricing_tooltip())
         self._translation_group = group("本地翻译", True)
         for tag in dict.fromkeys((*LOCAL_MT_MODELS, *self.cfg.local_mt.profiles, self.cfg.local_mt.model)):
             if tag:
                 self._add_translation_tag(tag)
-        cloud_asr = group("云端识别")
-        for _, key in ENGINE_CHOICES:
-            if key not in caps.LOCAL_ASR:
-                self._nav_item(cloud_asr, caps.ASR_CAPS[key].short, "asr", key)
         cloud_mt = group("云端翻译")
         for _, key in MT_CHOICES:
             if key not in ("llamacpp", "passthrough"):
@@ -493,7 +499,8 @@ class SettingsDialog(QDialog):
         elif page == "local_mt":
             self._edit_profile(model)
         if model:
-            view.findChild(QLabel, "cardTitle").setText(item.text(0))
+            title = caps.label_of(model) if page == "asr" else item.text(0)
+            view.findChild(QLabel, "cardTitle").setText(title)
         self.pages.setCurrentWidget(view)
         view.verticalScrollBar().setValue(0)
 

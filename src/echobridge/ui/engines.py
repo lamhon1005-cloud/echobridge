@@ -64,7 +64,7 @@ def engine_label(provider: str) -> str:
 
 
 def engine_short_label(provider: str) -> str:
-    """下拉项用：名称 + 能力摘要。"""
+    """下拉项用的分组标签与官方名称。"""
     cap = caps.cap_of(provider)
     return cap.choice_label() if cap else provider
 
