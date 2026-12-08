@@ -1,5 +1,11 @@
 # DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-08）
 
+## 2026-12-08 · 翻译模型标注与语音小时单价
+
+- 主窗口和设置页的翻译选项显示官方名称、分组标记和行尾费用图标。预置本地档显示量化规格，自定义档保留原名。选项仍按原有标识保存。百度按鉴权方式和翻译模式显示每月免费量或一次性测试量，腾讯自定义端点提示以服务方报价为准。[DeepSeek 定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [腾讯云 TokenHub 定价](https://cloud.tencent.com/document/product/1823/130055) · [百度通用翻译定价](https://fanyi-api.baidu.com/product/112) · [百度大模型翻译定价](https://api.fanyi.baidu.com/product/132)
+- 语音按时长计费的项目显示每小时单价。Azure S0 采用美国东部标准价，Google V2 注明首档及声道，Gemini 按典型 Token 用量换算为每小时估价。国内语音服务注明后付费或阶梯首档。[Azure](https://azure.microsoft.com/en-us/pricing/details/speech/) · [Google Cloud](https://cloud.google.com/speech-to-text/pricing) · [Gemini](https://ai.google.dev/gemini-api/docs/pricing/) · [豆包语音](https://docs.volcengine.com/docs/doubao-voice/billing-instructions?lang=zh) · [阿里云](https://help.aliyun.com/zh/isi/getting-started/billing-10) · [百度智能云](https://cloud.baidu.com/product-price/speech.html)
+- 全量测试 1144 项通过、2 项预期失败。快速回归通过 38 项、跳过在线端到端测试 1 项。Windows Qt 验证了设置页和主面板的费用图标、悬停事件及自定义模型标识保存。
+
 ## 2026-12-08 · 识别引擎排序与费用提示
 
 - 首页过去先列本地模型，云端选项按注册顺序排列。主面板和设置目录现共用引擎名称、顺序、分组标记和费用说明。每个识别选项右侧的圆圈感叹号可悬停查看费用，原有配置仍按引擎 ID 恢复选中项。

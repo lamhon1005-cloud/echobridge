@@ -36,7 +36,6 @@ from PySide6.QtWidgets import (
     QStyleOptionButton,
     QStyleOptionComboBox,
     QStylePainter,
-    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -53,7 +52,7 @@ from .background import run_background
 from .event_order import RowOrderGuard
 from .icon_library import ui_icon
 from .engines import ENGINE_CHOICES, engine_label
-from .pricing import PricingDelegate
+from .pricing import PricingDelegate, set_model_item
 from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_caption_units
 from .motion import MOTION_MS, enabled
 from .textflow import BLOCK_SENTENCES, AzureSentenceEvidence, align_blocks, align_sentences, azure_sentence_pairs, split_sentences, wrap_lines
@@ -61,19 +60,6 @@ from .theme import PANEL_QSS, TEXT_SUB, style_all_combos
 
 MODES = [("语音识别", "asr"), ("同声传译", "interp")]
 PANEL_TITLE = f"EchoBridge 同传台 v{__version__}"
-
-#: 本地翻译下拉：**标签 → 说明**。档位表在 `config.LOCAL_MT_MODELS`，
-#: 这里只负责把标签翻成人话——两边各写一份列表就会漏（旧的写法把
-#: `LOCAL_MT_MODELS[1]` 当 7B，加一档量化就直接错位）。
-LOCAL_MT_LABELS = {
-    "hy-mt3:1.8b-q4": "HY-MT3 1.8B · Q4 极速（推荐）",
-    "hy-mt3:1.8b": "HY-MT3 1.8B · Q8 对照",
-    "hy-mt3:7b": "HY-MT3 7B",
-}
-LOCAL_MT_CHOICES = [
-    (LOCAL_MT_LABELS.get(tag, tag), tag) for tag in LOCAL_MT_MODELS
-]
-
 
 def _line_spot(text: str, offset: int) -> tuple[int, int] | None:
     """字符在块内的 `(行号, 行内列号)`；越界或落在换行上返回 None。"""
@@ -706,7 +692,7 @@ class ControlPanel(QWidget):
         combo = QComboBox()
         combo.setAccessibleName(title)
         combo.setObjectName("modelChoice")
-        combo.setItemDelegate(QStyledItemDelegate(combo))
+        combo.setItemDelegate(PricingDelegate(combo))
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         for name, choices in groups:
             combo.addItem(name)
@@ -719,8 +705,11 @@ class ControlPanel(QWidget):
             if icon:
                 heading.setIcon(ui_icon(icon))
                 heading.setData(icon, Qt.UserRole + 1)
-            for label, key in choices:
-                combo.addItem(label, key)
+            for key, cap in choices:
+                combo.addItem("", key)
+                set_model_item(combo, combo.count() - 1, cap)
+        view = combo.view()
+        view.setMinimumWidth(view.sizeHintForColumn(0) + 48)
         combo.currentIndexChanged.connect(lambda _: handler(combo.currentData()))
         layout.addWidget(combo)
         return combo
@@ -729,24 +718,15 @@ class ControlPanel(QWidget):
         self.local_mt_light = QLabel()
         self.local_mt_light.hide()
         card, lay = self._card("引擎", action=self.local_mt_light)
-        local_asr = [(label, key) for label, key in ENGINE_CHOICES if key in caps.LOCAL_ASR]
-        cloud_asr = [(label, key) for label, key in ENGINE_CHOICES if key not in caps.LOCAL_ASR]
+        local_asr = [(key, caps.ASR_CAPS[key]) for _, key in ENGINE_CHOICES if key in caps.LOCAL_ASR]
+        cloud_asr = [(key, caps.ASR_CAPS[key]) for _, key in ENGINE_CHOICES if key not in caps.LOCAL_ASR]
         self.cmb_engine = self._model_choice(lay, "识别引擎",
             [("云端", cloud_asr), ("本地", local_asr)], self._on_engine)
-        self.cmb_engine.setItemDelegate(PricingDelegate(self.cmb_engine))
-        for index in range(self.cmb_engine.count()):
-            cap = caps.cap_of(self.cmb_engine.itemData(index))
-            if cap:
-                self.cmb_engine.setItemData(index, cap.pricing, Qt.ItemDataRole.AccessibleDescriptionRole)
-                self.cmb_engine.setItemData(index, cap.pricing_tooltip(), Qt.ItemDataRole.ToolTipRole)
-        # 弹层可比侧栏宽，保证最长的官方名称和费用图标能同时看全。
-        view = self.cmb_engine.view()
-        view.setMinimumWidth(view.sizeHintForColumn(0) + 48)
-        local_mt = [(label, "local/" + tag) for label, tag in LOCAL_MT_CHOICES]
-        cloud_mt = [(caps.MT_CAPS[key].short, key) for _, key in caps.mt_choices()
+        local_mt = [("local/" + tag, caps.mt_choice("local/" + tag, self.cfg)) for tag in LOCAL_MT_MODELS]
+        cloud_mt = [(key, caps.mt_choice(key, self.cfg)) for _, key in caps.mt_choices()
                     if key not in ("llamacpp", "passthrough")]
         self.cmb_mt = self._model_choice(lay, "翻译引擎",
-            [("本地", local_mt), ("云端", cloud_mt), ("其他", [("不翻译", "passthrough")])], self._choose_mt)
+            [("本地", local_mt), ("云端", cloud_mt), ("其他", [("passthrough", caps.MT_CAPS["passthrough"])])], self._choose_mt)
         # 用量：官方没有额度查询接口，这里显示的是本地累计的送检音频时长
         self.cloud_usage = QWidget()
         usage_row = QHBoxLayout(self.cloud_usage)
@@ -1477,7 +1457,13 @@ class ControlPanel(QWidget):
         for tag in dict.fromkeys((*self.cfg.local_mt.profiles, self.cfg.local_mt.model)):
             key = "local/" + tag
             if tag and self.cmb_mt.findData(key) < 0:
-                self.cmb_mt.insertItem(self.cmb_mt.findText("云端"),tag,key)
+                row = self.cmb_mt.findText("云端")
+                self.cmb_mt.insertItem(row, "", key)
+                set_model_item(self.cmb_mt, row, caps.mt_choice(key, self.cfg))
+        for key in ("baidu", "tencent_mt"):
+            set_model_item(self.cmb_mt, self.cmb_mt.findData(key), caps.mt_choice(key, self.cfg))
+        view = self.cmb_mt.view()
+        view.setMinimumWidth(view.sizeHintForColumn(0) + 48)
         mt = ("local/" + self.cfg.local_mt.model
               if self.cfg.mt.provider == "llamacpp" else self.cfg.mt.provider)
         for combo, provider in ((self.cmb_engine,self.cfg.asr.provider), (self.cmb_mt,mt)):
@@ -1598,7 +1584,10 @@ class ControlPanel(QWidget):
         self.cmb_mt.setToolTip(
             "当前识别引擎自带译文，翻译引擎不生效"
             if builtin
-            else ("翻译模型将在同传模式下使用" if self.cfg.mode == "asr" else "")
+            else "\n".join(filter(None, (
+                "翻译模型将在同传模式下使用" if self.cfg.mode == "asr" else "",
+                self.cmb_mt.currentData(Qt.ItemDataRole.ToolTipRole),
+            )))
         )
         # 设置页把翻译层改成"不翻译"时，上面可能已经把模式掰回识别，
         # 按钮文案要跟着变，否则会显示"开始同传"却只做识别。

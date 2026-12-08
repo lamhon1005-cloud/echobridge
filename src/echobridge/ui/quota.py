@@ -27,12 +27,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .. import capabilities as caps
 from ..config import AppConfig
 from ..usage import UsageTracker, _fmt
 from .engines import console_hint, console_url, engine_label
 from .theme import PANEL_QSS, style_combo
-
-MT_LABEL = {"baidu": "百度翻译", "llm": "大模型翻译", "passthrough": ""}
 
 # 翻译和识别是两个控制台，别把语音那个地址给翻译用
 MT_CONSOLE = {
@@ -64,7 +63,9 @@ class QuotaDialog(QDialog):
         targets.append((f"asr:{asr_p}", f"识别 · {engine_label(asr_p)}"))
         mt_p = cfg.mt.provider
         if mt_p and mt_p != "passthrough":
-            targets.append((f"mt:{mt_p}", f"翻译 · {MT_LABEL.get(mt_p, mt_p)}"))
+            key = f"local/{cfg.local_mt.model}" if mt_p == "llamacpp" else mt_p
+            label = caps.mt_choice(key, cfg).short if mt_p in caps.MT_CAPS else mt_p
+            targets.append((f"mt:{mt_p}", f"翻译 · {label}"))
         self._targets = targets
 
         self.cmb_target = QComboBox()

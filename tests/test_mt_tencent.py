@@ -53,7 +53,7 @@ def test_capability_targets_exclude_yue() -> None:
 
 def test_short_summary_fits_dropdown() -> None:
     label = caps.MT_CAPS["tencent_mt"].choice_label()
-    assert "腾讯混元翻译" in label
+    assert label == "（推荐）Hy-MT3-Pro"
     assert len(label) < 24
 
 

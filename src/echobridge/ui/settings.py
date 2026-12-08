@@ -44,7 +44,7 @@ from .appearance import AppearanceControls, Choices, apply, colors
 from .icon_library import ui_icon
 from .background import run_background
 from .engines import ENGINE_CHOICES
-from .pricing import PricingDelegate
+from .pricing import PricingDelegate, set_model_item
 from .google_options import (
     DEFAULT_LOCATION,
     DEFAULT_MODEL,
@@ -433,10 +433,12 @@ class SettingsDialog(QDialog):
         self.pages.addWidget(scroll)
         self._page_widgets[key] = scroll
 
-    def _nav_item(self, parent, label, page, model=""):
+    def _nav_item(self, parent, label, page, model="", *, cap=None):
         item = QTreeWidgetItem(parent, [label])
         item.setData(0, Qt.ItemDataRole.UserRole, (page, model))
-        item.setToolTip(0, label)
+        item.setToolTip(0, cap.pricing_tooltip() if cap else label)
+        if cap:
+            item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, cap.pricing)
         self._nav_items[page, model] = item
         return item
 
@@ -456,11 +458,9 @@ class SettingsDialog(QDialog):
         for label, key in ENGINE_CHOICES:
             cap = caps.ASR_CAPS[key]
             if key in caps.LOCAL_ASR:
-                item = self._nav_item(recognition, label, key)
+                self._nav_item(recognition, label, key, cap=cap)
             else:
-                item = self._nav_item(cloud_asr, label, "asr", key)
-            item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, cap.pricing)
-            item.setToolTip(0, cap.pricing_tooltip())
+                self._nav_item(cloud_asr, label, "asr", key, cap=cap)
         self._translation_group = group("本地翻译", True)
         for tag in dict.fromkeys((*LOCAL_MT_MODELS, *self.cfg.local_mt.profiles, self.cfg.local_mt.model)):
             if tag:
@@ -468,7 +468,8 @@ class SettingsDialog(QDialog):
         cloud_mt = group("云端翻译")
         for _, key in MT_CHOICES:
             if key not in ("llamacpp", "passthrough"):
-                self._nav_item(cloud_mt, caps.MT_CAPS[key].short, "mt", key)
+                cap = caps.mt_choice(key, self.cfg)
+                self._nav_item(cloud_mt, cap.choice_label(), "mt", key, cap=cap)
         self._nav_item(self.navigation, "本地运行设置", "shared")
         self._nav_item(self.navigation, "字幕条", "overlay")
         self._nav_item(self.navigation, "外观", "appearance")
@@ -479,9 +480,12 @@ class SettingsDialog(QDialog):
             item.setIcon(0,ui_icon(name, "#78827c"))
 
     def _add_translation_tag(self, tag):
-        self._nav_item(self._translation_group, tag, "local_mt", tag)
-        if self.cmb_local_mt_model.findText(tag) < 0:
-            self.cmb_local_mt_model.addItem(tag)
+        cap = caps.mt_choice("local/" + tag, self.cfg)
+        self._nav_item(self._translation_group, cap.choice_label(), "local_mt", tag, cap=cap)
+        combo = self.cmb_local_mt_model
+        combo.addItem(cap.choice_label(), tag)
+        set_model_item(combo, combo.count() - 1, cap)
+        combo.view().setMinimumWidth(combo.view().sizeHintForColumn(0) + 48)
 
     def _open_page(self, item, previous=None):
         route = item.data(0, Qt.ItemDataRole.UserRole) if item else None
@@ -499,7 +503,7 @@ class SettingsDialog(QDialog):
         elif page == "local_mt":
             self._edit_profile(model)
         if model:
-            title = caps.label_of(model) if page == "asr" else item.text(0)
+            title = item.toolTip(0).split("\n", 1)[0]
             view.findChild(QLabel, "cardTitle").setText(title)
         self.pages.setCurrentWidget(view)
         view.verticalScrollBar().setValue(0)
@@ -967,7 +971,7 @@ class SettingsDialog(QDialog):
         self.cmb_local_mt_model = QComboBox()
         self.cmb_local_mt_model.setEditable(True)
         self.cmb_local_mt_model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.cmb_local_mt_model.addItems(LOCAL_MT_MODELS)
+        self.cmb_local_mt_model.setItemDelegate(PricingDelegate(self.cmb_local_mt_model))
         form.addRow("首页本地翻译模型", self.cmb_local_mt_model)
         return card
 
@@ -1039,10 +1043,18 @@ class SettingsDialog(QDialog):
         else:
             self.profile_note.setText("自定义标签。模型文件与参数由本页决定。")
 
+    def _active_profile_tag(self):
+        combo = self.cmb_local_mt_model
+        text = combo.currentText().strip()
+        row = combo.findText(text)
+        return combo.itemData(row) if row >= 0 else text
+
     def _select_active_profile(self):
-        tag = self.cmb_local_mt_model.currentText().strip()
+        tag = self._active_profile_tag()
         if tag and ("local_mt", tag) not in self._nav_items:
             self._add_translation_tag(tag)
+        if tag:
+            self.cmb_local_mt_model.setCurrentIndex(self.cmb_local_mt_model.findData(tag))
 
     def _make_slider(
         self,
@@ -1338,7 +1350,7 @@ class SettingsDialog(QDialog):
         self._profile_boxes = dict(threads=self.mt_threads, ctx=self.mt_ctx,
                                    temperature=self.mt_temperature, num_predict=self.mt_predict,
                                    top_k=self.mt_k, top_p=self.mt_p, repeat_penalty=self.mt_penalty)
-        self.cmb_local_mt_model.setCurrentText(self.cfg.local_mt.model)
+        self.cmb_local_mt_model.setCurrentIndex(self.cmb_local_mt_model.findData(self.cfg.local_mt.model))
         self.cmb_local_mt_model.activated.connect(self._select_active_profile)
         self.cmb_local_mt_model.lineEdit().editingFinished.connect(self._select_active_profile)
 
@@ -1698,7 +1710,7 @@ class SettingsDialog(QDialog):
         self._store_profile()
         cfg.local_mt.profiles = deepcopy(self._draft_local_mt.profiles)
         cfg.local_mt.files = deepcopy(self._draft_local_mt.files)
-        cfg.local_mt.model = self.cmb_local_mt_model.currentText().strip() or LocalMtConfig.model
+        cfg.local_mt.model = self._active_profile_tag() or LocalMtConfig.model
         cfg.tencent.api_key = self.ed_tc_key.text().strip()
         cfg.tencent.model = self.ed_tc_model.text().strip() or TencentMtConfig.model
         cfg.tencent.streaming = self.chk_tc_stream.isChecked()

@@ -1,10 +1,17 @@
-"""在识别选项右侧显示费用提示图标，保留 Qt 原生行选择和悬停行为。"""
+"""识别和翻译模型共用的费用图标和悬停提示。"""
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
 
 from .icon_library import ui_icon
+
+
+def set_model_item(combo, row, cap):
+    combo.setItemText(row, cap.choice_label())
+    if cap.pricing:
+        combo.setItemData(row, cap.pricing, Qt.ItemDataRole.AccessibleDescriptionRole)
+        combo.setItemData(row, cap.pricing_tooltip(), Qt.ItemDataRole.ToolTipRole)
 
 
 class PricingDelegate(QStyledItemDelegate):

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 # ---------------------------------------------------------------- 语言
@@ -391,8 +391,21 @@ QWEN_ASR_SENTENCE = SubtitlePolicy(max_segment_s=7.5, max_segment_s_cjk=float("i
 
 
 # ---------------------------------------------------------------- 能力记录
+class _PricedChoice:
+    short: str
+    badge: str
+    pricing: str
+
+    def choice_label(self) -> str:
+        return f"（{self.badge}）{self.short}" if self.badge else self.short
+
+    def pricing_tooltip(self) -> str:
+        lines = self.pricing.replace("。", "。\n").rstrip()
+        return f"{self.short}\n{lines}"
+
+
 @dataclass(frozen=True)
-class AsrCap:
+class AsrCap(_PricedChoice):
     key: str
     short: str                     # 状态行里的短名
     langs: tuple[str, ...]         # 能听的语言，顺序即下拉顺序
@@ -420,14 +433,6 @@ class AsrCap:
     def default_lang(self) -> str:
         return "zh" if "zh" in self.langs else self.langs[0]
 
-    def choice_label(self) -> str:
-        return f"（{self.badge}）{self.short}" if self.badge else self.short
-
-    def pricing_tooltip(self) -> str:
-        lines = self.pricing.replace("。", "。\n").rstrip()
-        return f"{self.short}\n{lines}"
-
-
 # 顺序 = 界面里的排列顺序。config.asr.provider 的取值就是这里的 key。
 LOCAL_ASR = ("rumble2_flash", "qwen3_asr")
 
@@ -436,7 +441,7 @@ ASR_CAPS: dict[str, AsrCap] = {
         key="gemini_transcribe",
         short="Gemini 3.5 Transcribe Live",
         badge="推荐",
-        pricing="免费层可在账户配额内使用。付费层按音频输入和文本输出计费，官方估算约 0.009 美元/分钟。",
+        pricing="免费层可在账户配额内使用。付费层按输入和输出 Token 结算，按官方典型用量估算约 0.54 美元/小时。",
         langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
         needs=("gemini_transcribe.api_key",),
         subtitle=GEMINI_TRANSCRIBE_SENTENCE,
@@ -464,7 +469,7 @@ ASR_CAPS: dict[str, AsrCap] = {
         key="google",
         short="Google Cloud Speech-to-Text V2",
         badge="推荐",
-        pricing="按各声道处理的音频时长计费。V2 标准识别首档为 0.016 美元/分钟，按月累计用量分档。",
+        pricing="V2 标准识别首档为每声道 0.96 美元/小时。按各声道处理的音频时长累计，月用量较大时享阶梯价。",
         langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
         needs=("google.service_account_file",),
         subtitle=GOOGLE_CHUNK,
@@ -473,7 +478,7 @@ ASR_CAPS: dict[str, AsrCap] = {
         key="azure_translate",
         short="Azure Speech Translation",
         badge="免费",
-        pricing="F0 免费层每月可翻译 5 小时音频。S0 付费层按音频时长计费，价格随资源区域而异。",
+        pricing="F0 免费层每月可翻译 5 小时音频。S0 标准实时语音翻译在美国东部为 2.50 美元/小时，其他区域以资源定价为准。",
         langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
         translation="builtin",
         needs=("azure.api_key", "azure.region"),
@@ -483,7 +488,7 @@ ASR_CAPS: dict[str, AsrCap] = {
         key="azure_speech",
         short="Azure Speech to Text（实时转录）",
         badge="免费",
-        pricing="F0 免费层每月可实时转录 5 小时音频，标准和自定义转录共享额度。S0 付费层按音频时长计费。",
+        pricing="F0 免费层每月可实时转录 5 小时音频，标准和自定义转录共享额度。S0 标准实时转录在美国东部为 1.00 美元/小时，其他区域以资源定价为准。",
         langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
         needs=("azure.api_key", "azure.region"),
         subtitle=AZURE_SENTENCE,
@@ -506,7 +511,7 @@ ASR_CAPS: dict[str, AsrCap] = {
         key="volc",
         short="豆包流式语音识别模型",
         badge="测试免费",
-        pricing="可在豆包语音控制台领取试用时长。默认 2.0 小时版试用额度为 20 小时，有效期半年。付费时可用时长包或按量结算。",
+        pricing="默认 2.0 小时版可领取 20 小时试用额度，有效期半年。按量后付费为 1.00 元/小时，也可用预付时长包抵扣。",
         langs=("zh", "en"),
         needs=("volc.api_key",),
         # 云端自带标点（enable_punc=true），句界跟着它的标点走
@@ -516,7 +521,7 @@ ASR_CAPS: dict[str, AsrCap] = {
         key="aliyun",
         short="阿里云智能语音交互 · 实时语音识别",
         badge="测试免费",
-        pricing="新用户开通后可免费试用 3 个月，有并发限制。商用版按音频时长付费，可用资源包抵扣。",
+        pricing="新用户开通后可免费试用 3 个月，有并发限制。商用后付费首档为 3.50 元/小时，日用量达到 300 小时起享阶梯价。",
         langs=("zh", "en", "yue"),
         # 语种绑在项目上：普通话、英语、粤语分别使用各自的 AppKey。
         needs=("aliyun.app_key", "aliyun.app_key_en", "aliyun.app_key_yue"),
@@ -527,7 +532,7 @@ ASR_CAPS: dict[str, AsrCap] = {
         key="baidu",
         short="百度智能云 · 实时语音识别",
         badge="测试免费",
-        pricing="开通后可使用控制台发放的免费时长。付费使用时优先抵扣小时包，超出部分按时长结算。",
+        pricing="开通后可使用控制台发放的免费时长。标准版优先抵扣预付小时包，后付费为 3.00 元/小时。",
         langs=("zh", "en", "yue"),
         needs=("baidu.app_id", "baidu.api_key"),
         # 百度流式接口只回全小写裸文本，标点和句首大写都得本地补
@@ -568,16 +573,14 @@ ASR_CAPS: dict[str, AsrCap] = {
 
 
 @dataclass(frozen=True)
-class MtCap:
+class MtCap(_PricedChoice):
     key: str
     short: str
     targets: tuple[str, ...]       # 能译成哪些语言
     ui: bool = True
 
-    def choice_label(self) -> str:
-        if not self.targets:
-            return self.short
-        return f"{self.short}（{short_summary(self.targets)}）"
+    badge: str = ""
+    pricing: str = ""
 
 
 MT_CAPS: dict[str, MtCap] = {
@@ -590,23 +593,58 @@ MT_CAPS: dict[str, MtCap] = {
     ),
     "tencent_mt": MtCap(
         key="tencent_mt",
-        short="腾讯混元翻译",
+        short="Hy-MT3-Pro",
+        badge="推荐",
+        pricing="腾讯云 TokenHub 广州地域按 Token 计费。每百万 Token 输入 0.50 元、输出 2.00 元。",
         # 模型本身支持 33 种，这里只放开项目里有的短码（粤语未实测）
         targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru"),
     ),
-    "deepseek": MtCap(key="deepseek", short="DeepSeek Flash 文字翻译",
+    "deepseek": MtCap(key="deepseek", short="DeepSeek-V4.1-Flash-1017", badge="推荐",
+                      pricing="按每百万 Token 计费。闲时输入缓存命中 0.02 元、未命中 1 元，输出 4 元。高峰期三项单价均翻倍。",
                       targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru")),
-    "llamacpp": MtCap(key="llamacpp", short="本地混元翻译（llama.cpp）",
+    "llamacpp": MtCap(key="llamacpp", short="本地翻译（llama.cpp）", badge="免费",
+                      pricing="模型在本机运行，翻译无 API 调用费。",
                       targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru")),
     "baidu": MtCap(
         key="baidu",
-        short="百度翻译",
+        short="百度通用文本翻译 API",
+        badge="免费",
+        pricing="标准版、个人认证和企业认证每月免费额度分别为 5 万、100 万、200 万个原文字符。超额按 49 元/百万原文字符计费。",
         targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru"),
     ),
 }
 
 
 # ---------------------------------------------------------------- 查询
+LOCAL_MT_NAMES = {
+    "hy-mt3:1.8b-q4": "Hy-MT3-1.8B · Q4_K_M",
+    "hy-mt3:1.8b": "Hy-MT3-1.8B · Q8_0",
+    "hy-mt3:7b": "Hy-MT3-7B · Q4_K_M",
+}
+
+
+def mt_choice(key: str, cfg) -> MtCap:
+    """按所选本地档案、请求端点和百度鉴权方式显示实际模型的价格。"""
+    if key.startswith("local/"):
+        tag = key.removeprefix("local/")
+        return replace(MT_CAPS["llamacpp"], short=LOCAL_MT_NAMES.get(tag, tag),
+                       badge="推荐" if tag == "hy-mt3:1.8b-q4" else "免费")
+    cap = MT_CAPS[key]
+    if key == "baidu" and cfg.fanyi.effective_mode() == "bearer":
+        if cfg.fanyi.model == "llm":
+            return replace(cap, short="百度大模型文本翻译 API", badge="测试免费",
+                           pricing="个人或企业认证后可获一次性 100 万原文字符测试额度。用完后按 49 元/百万原文字符计费。")
+        return replace(cap, short="百度大模型文本翻译 API（机器翻译）",
+                       pricing="个人认证每月免费 100 万原文字符，企业认证每月免费 200 万。超额按 49 元/百万原文字符计费。")
+    if key == "tencent_mt":
+        model = (cfg.tencent.model or "").strip() or "hy-mt3-pro"
+        endpoint = (cfg.tencent.base_url or "https://tokenhub.tencentmaas.com/v1").strip().rstrip("/")
+        if model not in ("hy-mt3-pro", "hy-mt2-pro") or endpoint != "https://tokenhub.tencentmaas.com/v1":
+            return replace(cap, short=model, badge="自定义",
+                           pricing="使用自定义模型或端点，实际单价和免费额度请查看该服务的计费说明。")
+    return cap
+
+
 def cap_of(provider: str) -> AsrCap | None:
     return ASR_CAPS.get(provider)
 

@@ -45,7 +45,7 @@ CONSOLE_HINT: dict[str, str] = {
     "azure_speech": "Azure 门户 → 成本管理",
     "azure_mai_sdk": "Azure 门户 → 成本管理",
     "google": "Google Cloud 控制台 → 结算",
-    "gemini_transcribe": "Google AI Studio → Usage / API Keys（Live Transcribe 约 $0.009/分钟）",
+    "gemini_transcribe": "Google AI Studio → Usage / API Keys（典型用量估算约 0.54 美元/小时）",
     "qwen_translate": "百炼控制台 → 费用与账单（按 token 计费，音频输入约 7 token/秒）",
     "qwen_cloud_asr": "百炼控制台 → 费用与账单（按 token 计费）",
 }
