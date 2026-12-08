@@ -79,11 +79,11 @@ class LlmTranslator:
     supports_context = True
     glossary_mode = "prompt"
 
-    def __init__(self, cfg: MtConfig) -> None:
+    def __init__(self, cfg: MtConfig, *, client_factory=httpx.Client) -> None:
         if not cfg.api_key:
             raise TranslationError("未配置 mt.api_key，无法启用 LLM 翻译")
         self.cfg = cfg
-        self._client = httpx.Client(
+        self._client = client_factory(
             base_url=cfg.base_url.rstrip("/"),
             timeout=httpx.Timeout(cfg.timeout_s, connect=5.0),
             headers={"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"},
