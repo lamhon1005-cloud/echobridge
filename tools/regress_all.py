@@ -119,7 +119,7 @@ def t_build_asr(_ctx):
 
     # 全部为流式引擎（分段三条已从工程移除）
     names = ["baidu", "aliyun", "volc",
-             "google", "azure_speech", "azure_mai_sdk", "azure_translate"]
+             "google", "gemini_transcribe", "azure_speech", "azure_mai_sdk", "azure_translate"]
     ok, need_cfg = [], []
     for n in names:
         cfg = copy.deepcopy(AppConfig.load())

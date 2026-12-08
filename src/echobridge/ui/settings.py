@@ -235,7 +235,8 @@ class SettingsDialog(QDialog):
     _PACK_SECTIONS = {
         "baidu": "百度语音", "fanyi": "百度翻译", "azure": "Azure 语音",
         "azure_mai": "Azure MAI", "aliyun": "阿里云 NLS", "volc": "火山引擎",
-        "google": "Google", "dashscope": "百炼 Qwen", "tencent": "腾讯混元",
+        "google": "Google", "gemini_transcribe": "Gemini Transcribe",
+        "dashscope": "百炼 Qwen", "tencent": "腾讯混元",
         "mt": "通用大模型翻译", "deepseek": "DeepSeek",
     }
 
@@ -403,6 +404,7 @@ class SettingsDialog(QDialog):
             (c.volc.access_token, self.ed_volc_tok),
             (c.google.service_account_file, self.ed_g_sa),
             (c.google.access_token, self.ed_g_tok),
+            (c.gemini_transcribe.api_key, self.ed_gem_key),
             (c.dashscope.api_key, self.ed_qw_key),
             (c.tencent.api_key, self.ed_tc_key),
             (c.deepseek.api_key, self.ed_deepseek_key),
@@ -720,6 +722,47 @@ class SettingsDialog(QDialog):
         self.g_rows = [
             google_file, self.ed_g_tok,
             self.cmb_g_model, area_box, self.lab_google,
+        ]
+
+        # ---- Gemini 3.5 Transcribe Live ----
+        self.ed_gem_key = QLineEdit()
+        self.ed_gem_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_gem_key.setPlaceholderText("AIza…（aistudio.google.com/apikey，留空则读 GEMINI_API_KEY）")
+        self.cmb_gem_mode = QComboBox()
+        self.cmb_gem_mode.addItem("逐字模式 VERBATIM（实时同传推荐）", "VERBATIM")
+        self.cmb_gem_mode.addItem("智能整理 SMART（去口水词、自动整理）", "SMART")
+        self.chk_gem_auto_lang = QCheckBox("自动识别多语种与混说（忽略主面板源语言提示）")
+        self.ed_gem_phr = QLineEdit()
+        self.ed_gem_phr.setPlaceholderText("热词/专有名词，逗号分隔（最多 1000 条）")
+        self.ed_gem_url = QLineEdit()
+        self.ed_gem_url.setPlaceholderText("可选：自定义 WebSocket 端点（留空走官方 Live API）")
+        self.btn_gem_test = QPushButton("测试连接")
+        self.btn_gem_test.clicked.connect(self._test_gemini_transcribe)
+        self.lab_gem = QLabel("未测试")
+        self.lab_gem.setObjectName("sub")
+        self.lab_gem.setWordWrap(True)
+        gem_test = QWidget()
+        gem_lay = QHBoxLayout(gem_test)
+        gem_lay.setContentsMargins(0, 0, 0, 0)
+        gem_lay.setSpacing(6)
+        gem_lay.addWidget(self.btn_gem_test)
+        gem_lay.addWidget(self.lab_gem, 1)
+        self.lab_gem_hint = QLabel(
+            "使用 gemini-3.5-transcribe-live 实时转写（支持 Hybrid VAD 与热词偏置；"
+            "单次会话 10 分钟限制将自动轮换，国内网络通常需代理）。"
+        )
+        self.lab_gem_hint.setObjectName("sub")
+        self.lab_gem_hint.setWordWrap(True)
+        form.addRow("Gemini API Key", self.ed_gem_key)
+        form.addRow("转写模式", self.cmb_gem_mode)
+        form.addRow("语言检测", self.chk_gem_auto_lang)
+        form.addRow("Gemini 热词", self.ed_gem_phr)
+        form.addRow("自定义端点", self.ed_gem_url)
+        form.addRow("", gem_test)
+        form.addRow("", self.lab_gem_hint)
+        self.gem_rows = [
+            self.ed_gem_key, self.cmb_gem_mode, self.chk_gem_auto_lang,
+            self.ed_gem_phr, self.ed_gem_url, gem_test, self.lab_gem_hint,
         ]
 
         self.lab_ensemble = QLabel("")
@@ -1251,6 +1294,13 @@ class SettingsDialog(QDialog):
         self._select(self.cmb_g_area, self.cfg.google.area or DEFAULT_LOCATION)
         self._sync_google_hint()
 
+        gem = self.cfg.gemini_transcribe
+        self.ed_gem_key.setText(gem.api_key)
+        self._select(self.cmb_gem_mode, (gem.mode or "VERBATIM").strip().upper())
+        self.chk_gem_auto_lang.setChecked(bool(gem.auto_language))
+        self.ed_gem_phr.setText("、".join(gem.phrases) if gem.phrases else "")
+        self.ed_gem_url.setText(gem.url)
+
         self.ed_qw_key.setText(self.cfg.dashscope.api_key)
         self.ed_qw_ws.setText(self.cfg.dashscope.workspace_id)
         self.ed_qw_url.setText(self.cfg.dashscope.url)
@@ -1318,6 +1368,7 @@ class SettingsDialog(QDialog):
             (self.ali_rows, ("aliyun",)),
             (self.volc_rows, ("volc",)),
             (self.g_rows, ("google",)),
+            (self.gem_rows, ("gemini_transcribe",)),
             (self.qw_rows, ("qwen_translate",)),
         ):
             for w in rows:
@@ -1455,6 +1506,72 @@ class SettingsDialog(QDialog):
 
         self._run_service_check(self.btn_qw_test, self.lab_qw, check)
 
+    def _test_gemini_transcribe(self) -> None:
+        draft = deepcopy(self.cfg)
+        self._collect(draft)
+        gem = draft.gemini_transcribe
+        if not gem.ready():
+            self.lab_gem.setText("请先填写 Gemini API Key（或设置 GEMINI_API_KEY）。")
+            return
+
+        def check() -> str:
+            import json
+            import time
+
+            import websocket
+
+            from ..asr.gemini_transcribe import (
+                GeminiTranscribeAsr,
+                _parse_close_payload,
+                _sanitize_error,
+            )
+            from ..netprobe import ws_proxy_options
+
+            adapter = GeminiTranscribeAsr(draft.asr, gem, source_lang=draft.mt.source_lang)
+            url = adapter.url()
+            secret = gem.resolved_key()
+            ws = websocket.create_connection(
+                url,
+                header=adapter.headers(),
+                timeout=8,
+                **ws_proxy_options(url),
+            )
+            try:
+                ws.send(json.dumps(adapter.setup_frame(), ensure_ascii=False))
+                deadline = time.monotonic() + 8.0
+                while (remaining := deadline - time.monotonic()) > 0:
+                    if hasattr(ws, "settimeout"):
+                        ws.settimeout(remaining)
+                    if hasattr(ws, "recv_data"):
+                        opcode, raw = ws.recv_data(control_frame=True)
+                        if opcode == 8:
+                            code, reason = _parse_close_payload(raw)
+                            detail = f"：{reason}" if reason else ""
+                            return _sanitize_error(f"连接被关闭（{code}{detail}）", secret)
+                        if opcode in (9, 10):
+                            continue
+                    else:
+                        raw = ws.recv()
+                        if not raw:
+                            break
+                    if isinstance(raw, (bytes, bytearray)):
+                        raw = raw.decode("utf-8", "replace")
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict) and "setupComplete" in obj:
+                        return "连接成功，gemini-3.5-transcribe-live 会话已就绪。"
+                    if isinstance(obj, dict) and "error" in obj:
+                        err = obj.get("error") or {}
+                        msg = err.get("message") if isinstance(err, dict) else str(err)
+                        return _sanitize_error(f"服务端错误：{msg}", secret)
+                return "已连接，但未收到 setupComplete 确认。"
+            finally:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+
+        self._run_service_check(self.btn_gem_test, self.lab_gem, check)
+
     def _test_mt(self, *, local=False) -> None:
         button = self.btn_local_mt_test if local else self.btn_mt_test
         label = self.lab_local_mt if local else self.lab_mt
@@ -1536,6 +1653,15 @@ class SettingsDialog(QDialog):
         cfg.google.access_token = self.ed_g_tok.text().strip()
         cfg.google.model = self.cmb_g_model.currentData() or DEFAULT_MODEL
         cfg.google.area = self.cmb_g_area.currentData() or DEFAULT_LOCATION
+        cfg.gemini_transcribe.api_key = self.ed_gem_key.text().strip()
+        cfg.gemini_transcribe.mode = self.cmb_gem_mode.currentData() or "VERBATIM"
+        cfg.gemini_transcribe.auto_language = self.chk_gem_auto_lang.isChecked()
+        cfg.gemini_transcribe.phrases = [
+            x.strip()
+            for x in self.ed_gem_phr.text().replace("，", ",").replace("、", ",").split(",")
+            if x.strip()
+        ]
+        cfg.gemini_transcribe.url = self.ed_gem_url.text().strip()
         cfg.dashscope.api_key = self.ed_qw_key.text().strip()
         cfg.dashscope.workspace_id = self.ed_qw_ws.text().strip()
         cfg.dashscope.url = self.ed_qw_url.text().strip()
@@ -1628,6 +1754,14 @@ class SettingsDialog(QDialog):
                 "Google 配置不完整",
                 "需要服务账号 JSON 路径，或一个 access token。\\n\\n"
                 "服务账号：GCP 控制台 → IAM 与管理 → 服务账号 → 密钥 → 添加密钥（JSON）。",
+            )
+            return
+        if cfg.asr.provider == "gemini_transcribe" and not cfg.gemini_transcribe.ready():
+            QMessageBox.warning(
+                self,
+                "Gemini Transcribe 配置不完整",
+                "需要 Gemini API Key（AIza…）。\n\n"
+                "请到 aistudio.google.com/apikey 创建，或设置环境变量 GEMINI_API_KEY。",
             )
             return
         if external_mt and cfg.mt.provider == "deepseek" and not cfg.deepseek.resolved_key():

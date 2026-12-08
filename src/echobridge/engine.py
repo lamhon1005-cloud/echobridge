@@ -1403,6 +1403,8 @@ class Engine:
             elif now - self._seg.quiet_since >= getattr(self._asr, "server_turn_grace_s", 2.0):
                 # 服务没交付时仍可收尾，显示草稿，迟到定稿回原段补齐。
                 self._finalize(self._seg.quiet_since, keep_vad=False, cut=True)
+            if res.ended and hasattr(self._asr, "notify_speech_end"):
+                self._asr.notify_speech_end()
             return
         if self._pol.pause_window_s:
             ms = self.cfg.audio.block_ms
@@ -3101,6 +3103,8 @@ class Engine:
             return
         limit = max(1.2, self.cfg.vad.min_silence_ms / 1000 * 1.3)
         if time.perf_counter() - seg.t_last_audio > limit:
+            if hasattr(self._asr, "notify_speech_end"):
+                self._asr.notify_speech_end()
             self._tail_grace(seg)
             self._finalize(seg.t_last_audio, keep_vad=False)
 
@@ -3114,6 +3118,8 @@ class Engine:
         seg = self._seg
         if seg is None:
             return
+        if hasattr(self._asr, "notify_speech_end"):
+            self._asr.notify_speech_end()
         self._tail_grace(seg)
         if getattr(self._asr, "keep_server_turn_open", False):
             # 尾部静音可能一次触发多个 SDK 句段，逐条结算后再关闭当前段。
@@ -3298,7 +3304,8 @@ class Engine:
         try:
             options = {"terms": terms, "on_progress": on_progress}
             if caption is not None:
-                limit = 6.0 if self.cfg.asr.provider == "google" else LIVE_CAPTION_READ_TIMEOUT_S
+                limit = (6.0 if self.cfg.asr.provider in ("google", "gemini_transcribe")
+                         else LIVE_CAPTION_READ_TIMEOUT_S)
                 options["read_timeout_s"] = min(self.cfg.mt.timeout_s, limit)
             return self._mt.translate_stream(text, context, **options)
         except Exception:
@@ -3348,12 +3355,12 @@ class Engine:
         final = ev.kind == "final" and not ev.meta.get("placeholder")
         tail = units[-1] if units else ""
         text = tail if final else stable_prefix(tail)
-        google = self.cfg.asr.provider == "google"
+        backfill = self.cfg.asr.provider in ("google", "gemini_transcribe")
         if not final and self.cfg.mt.source_lang == "en" and (last_word := tail_word(text)):
             if last_word in _EN_COMPOUND_PREFIXES:
                 text = tail.rstrip(".?!")
             elif open_tail(text + "."):
-                if google:
+                if backfill:
                     # 稀疏草稿可能只回一次，句尾介词不应拦住已说完的长前缀。
                     while text and open_tail(text + "."):
                         text = text.rpartition(" ")[0].rstrip(" ,;:")
@@ -3369,7 +3376,7 @@ class Engine:
             if self._live_caption_done:
                 return
             now = self._clock()
-            if google:
+            if backfill:
                 if ev.meta["vid"] < self._live_caption_row_vid.get(ev.seg_id, 0):
                     return
                 self._live_caption_row_vid[ev.seg_id] = ev.meta["vid"]
@@ -3445,7 +3452,7 @@ class Engine:
         except Exception as exc:
             self._emit(Event("error", job.row, str(exc), meta={"scope": "mt", "caption_only": True}))
         finally:
-            if not delivered and self.cfg.asr.provider == "google":
+            if not delivered and self.cfg.asr.provider in ("google", "gemini_transcribe"):
                 with self._live_caption_cv:
                     if self._live_caption_sent.get((job.row, job.index)) == (job.source, job.final, job.previous):
                         self._live_caption_sent.pop((job.row, job.index), None)
@@ -3457,7 +3464,7 @@ class Engine:
         interval = self.cfg.interim.interval_s
         if self.cfg.mt.provider != "deepseek":
             interval = max(LIVE_CAPTION_INTERVAL_S, interval)
-        google = self.cfg.asr.provider == "google"
+        backfill = self.cfg.asr.provider in ("google", "gemini_transcribe")
         while True:
             with self._live_caption_cv:
                 while True:
@@ -3474,10 +3481,10 @@ class Engine:
                 else:
                     job, self._live_caption_job = self._live_caption_job, None
                 now = self._clock()
-                stale_limit = max(self.cfg.interim.stale_s, 10.0) if (google and job.final) else self.cfg.interim.stale_s
+                stale_limit = max(self.cfg.interim.stale_s, 10.0) if (backfill and job.final) else self.cfg.interim.stale_s
                 if now - job.queued_at > stale_limit:
                     continue
-                if google:
+                if backfill:
                     if job.row < self._live_caption_latest[0] - 1:
                         continue
                     prev_sent = self._live_caption_sent.get((job.row, job.index))

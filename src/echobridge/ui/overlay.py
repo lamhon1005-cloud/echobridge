@@ -35,8 +35,9 @@ from ..config import AppConfig, UiConfig
 from ..events import Event
 from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_caption_units, open_tail
 from .caption import (
-    CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target, local_caption_groups, short_caption,
-    store_caption, translation_fits, uses_local_mt,
+    CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target,
+    exact_caption_targets, local_caption_groups, short_caption, store_caption, translation_fits,
+    uses_local_mt,
 )
 from .event_order import RowOrderGuard
 from .icon_library import ui_icon
@@ -1320,10 +1321,13 @@ class Overlay(QWidget):
                 # 按当前正文重新分块摊开就行——不能让整行只剩 `…` 等下一次译文，
                 # 主面板同一个块是有的（用户报的"字幕条空了、主页有"就是这一条）。
                 covered_chunks = src_chunks
-            dst_chunks = align_sentences(
-                covered_chunks, dst, strict=self.cfg.mt.provider in ("tencent_mt", "deepseek"),
-                partial=dst_draft,
-            )
+            if captioned:
+                dst_chunks = exact_caption_targets(self.cfg, covered_chunks, dst, partial=dst_draft)
+            else:
+                dst_chunks = align_sentences(
+                    covered_chunks, dst, strict=self.cfg.mt.provider in ("tencent_mt", "deepseek"),
+                    partial=dst_draft,
+                )
         preview = self._stream_preview
         if (
             self.cfg.mode == "asr" or preview is None or preview.seg_id != seg_id

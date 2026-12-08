@@ -1,5 +1,43 @@
 # DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-08）
 
+## 2026-12-08 · Gemini 重复收口与 DeepSeek 握手超时
+
+- 11:27–11:28 的延迟日志有英文原文，同期应用日志连续记录 DeepSeek 草稿和整行翻译的 TLS 握手超时。在同一官方端点上重试默认握手仍可连续失败。使用同一代理和信任库、分别指定 X25519 或 P-256 时，两种握手都成功收到了 HTTP 响应。
+- Windows OpenSSL 3.5 及以上的 DeepSeek 客户端优先使用 X25519，建连失败后用 P-256 再试一次，并复用成功的连接池。预热、流式草稿和整句终译共用此策略。证书错误、HTTP 错误、读响应超时和已开始的输出均不重发。
+- 英文回放中，服务端已经定稿，本地换行又发送 `audioStreamEnd`，导致下一句的 “In this” 单独落句。去掉了换行引起的重复结束信号，保留本地停顿与停机收尾。握手期间的停顿标记现在随缓存音频按顺序补发。
+- 在线回放使用当前配置的 Gemini + DeepSeek。英文医学音频前 18 秒收到 1/1 行终译，前 60 秒收到 4/4 行终译，中文辩论 15–29 秒收到 4/4 行终译。三轮回放均无错误事件，主面板和悬浮字幕条的可见字幕块均有译文。全量测试 1142 通过、2 项预期失败，离屏快速回归 38 通过、1 跳过。
+
+## 2026-12-08 · Gemini 3.5 Transcribe Live 字幕错位与悬浮条漏译修复
+
+**现象**：使用 `gemini_transcribe + deepseek`（`en -> zh`）实时同传时出现两个问题：
+1. 主面板实时字幕原文与译文逐块错位（前一块的译文跑到后一块原文下）。
+2. 主面板有译文时，悬浮字幕条长期卡在早期译文或最新可见块显示 `…`（无译文）。
+
+**根因（仅在 `gemini_transcribe` 路径）**：
+1. `setup_frame()` 未启用 `realtimeInputConfig.automaticActivityDetection`，Gemini 服务端默认长回合在连续演讲时 20–30 秒才落句（实测单行累计达 532 字 / 8 句）。
+2. `gemini_transcribe` 搭配 DeepSeek/腾讯混元未接入 `uses_live_caption_units` 逐块独立送译通道，退回整行草稿流式翻译：一旦前部两句被 DeepSeek 合译成 1 句，主面板 `align_blocks()` 按句数顺延造成拉链错齿，悬浮条 `overlay.py` 因 `align_sentences(..., strict=True)` 返回空表丢弃后续全部流式草稿，且超过 360 字后整行草稿截断停发。
+3. 多块场景下整行终译若发生合句/分句，`align_sentences()` 对英文 2 句一块走比例硬切会用错位切片覆盖精确的句块终译；此外中文中间结果偶尔在汉字间输出 ASCII 空格。
+
+**隔离改法（零影响其他识别/翻译引擎）**：
+1. `asr/gemini_transcribe.py`：在 `setup_frame()` 启用 `automaticActivityDetection`（`END_SENSITIVITY_HIGH`、`silenceDurationMs=500`），并新增 `_clean_cjk_spaces()` 清理 CJK 字符及中文标点间多余空格（保留英文与中英边界空格）。
+2. `capabilities.py` / `subtitle.py` / `engine.py`：在 `uses_live_caption_units()` 为 `gemini_transcribe + deepseek/tencent_mt` 开启逐块送译通道，中文启用单调逗号切分（`monotonic_zh`），并在 `_offer_live_caption()` / `_live_caption_loop()` / `_read_live_caption()` / `_read_mt_stream()` 同步启用多块句块补译队列（`backfill`）。
+3. `ui/caption.py` / `ui/panel.py` / `ui/overlay.py`：新增 `exact_caption_targets()`，Gemini 多块整行终译句数不匹配时不做比例硬切以保留逐块精准终译；主面板全部句块已有可读译文时与悬浮条同口径不再追加重复无原文兜底块。
+
+**验证**：新增 `tests/test_gemini_transcribe.py` 4 项单元与离屏主面板/悬浮条对比回归测试；定向单测 `167 passed`；全量 pytest **`1130 passed, 2 xfailed`**；`tools/regress_all.py --quick` **39 项：通过 38，失败 0，跳过 1**；真实 `gemini_transcribe + deepseek` 离屏回放 `test video/eng 医学.mp4`（前 26s，`en -> zh`）与 `test video/zh-jiebian test.wav`（15–37s，`zh -> en`），主面板与悬浮条均自然分段且逐块原文/译文一致对齐，零错位与 `…` 卡死。
+
+## 2026-12-08 · 接入 Gemini 3.5 Transcribe Live（Gemini Live API）
+
+**需求与方案**：通过 Gemini Live API（`aistudio.google.com/docs/live-api/live-transcribe`）新增实时语音转写引擎 `gemini_transcribe`（模型 `gemini-3.5-transcribe-live`），复用现有 `websocket-client` 依赖不引入额外 SDK，按独立 `SubtitlePolicy`（`GEMINI_TRANSCRIBE_SENTENCE`）与 `uses_server_turns=True` 回合制接入管线，避免影响其它云端/本地引擎。
+
+**改动**：
+1. `netprobe.py`：新增 `ws_proxy_options(url)` 适配 Windows 系统代理（补足 `websocket-client` 不读系统代理的问题）。
+2. `config.py` / `config.example.json`：新增 `GeminiTranscribeConfig`（字段含 `api_key`/`model`/`mode`/`auto_language`/`phrases`/`url`，支持 `GEMINI_API_KEY` / `GOOGLE_API_KEY` 环境变量回退）与 `AppConfig.gemini_transcribe` 独立分节（避开已退役的 `gemini` MT 键名）；纳入 `CREDENTIAL_FIELDS` 与 `redacted()` 脱敏链路。
+3. `capabilities.py` / `providers.py`：注册 `gemini_transcribe` 能力（支持 9 种语言、独立策略 `GEMINI_TRANSCRIBE_SENTENCE`：`punct_end=False`、`min_silence_ms_cjk=650`、`max_segment_s=20.0`、`tail_grace_ms=1200`、`mt_accept_prefix=True`）及工厂入口。
+4. `asr/gemini_transcribe.py`：实现 `GeminiTranscribeAsr`（`x-goog-api-key` 请求头鉴权、100ms/3200B PCM16 攒包、Hybrid VAD `audioStreamEnd`、二进制 UTF-8 JSON 与 Close 错误码解析、VERBATIM 与 SMART 模式增量提取、9 分钟/`goAway` 主动会话轮换与 3s `PendingAudio` 顺序补发）。
+5. `engine.py`：在 `uses_server_turns` 的 `res.ended` 与 `_flush_on_stop()` 增加可选 `notify_speech_end()` 钩子，仅在适配器声明该方法时触发。
+6. `ui/engines.py` / `ui/settings.py` / `cli.py` / `tools/regress_all.py`：补全设置页表单（含异步「测试连接」）、凭证包映射、`doctor` / `probe-engine` 与回归清单。
+7. `tests/test_gemini_transcribe.py`：覆盖注册、配置与凭证包往返、代理解析、协议帧、VERBATIM/SMART 状态机、`goAway` 轮换、Mock WebSocket E2E、Engine 钩子与离屏 SettingsDialog 测试。
+
 ## 2026-12-08 · v0.3.7
 
 EchoBridge：实时语音识别 + 同声传译，桌面悬浮字幕条。开会、看视频、听讲座，

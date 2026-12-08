@@ -291,6 +291,28 @@ class DashScopeConfig:
 
 
 @dataclass
+class GeminiTranscribeConfig:
+    """Gemini 3.5 Transcribe Live（Gemini Live API 实时转写）。"""
+
+    api_key: str = field(default="", repr=False)
+    model: str = "gemini-3.5-transcribe-live"
+    mode: str = "VERBATIM"           # VERBATIM | SMART
+    auto_language: bool = False      # True 时留空 languageCodes，自动识别多语种与混说
+    phrases: list[str] = field(default_factory=list)
+    url: str = ""                    # 可选：自定义 WebSocket 端点或代理网关
+
+    def resolved_key(self) -> str:
+        return (
+            self.api_key
+            or os.environ.get("GEMINI_API_KEY", "")
+            or os.environ.get("GOOGLE_API_KEY", "")
+        ).strip()
+
+    def ready(self) -> bool:
+        return bool(self.resolved_key())
+
+
+@dataclass
 class TencentMtConfig:
     """腾讯云 TokenHub 专用翻译模型的独立配置。"""
 
@@ -551,6 +573,7 @@ CREDENTIAL_FIELDS: tuple[tuple[str, str], ...] = (
     ("aliyun", "app_key"), ("aliyun", "app_key_en"), ("aliyun", "app_key_yue"), ("aliyun", "token"),
     ("volc", "api_key"), ("volc", "app_id"), ("volc", "access_token"),
     ("google", "service_account_file"), ("google", "access_token"),
+    ("gemini_transcribe", "api_key"),
     ("dashscope", "api_key"), ("tencent", "api_key"),
     ("mt", "api_key"), ("deepseek", "api_key"),
 )
@@ -623,6 +646,7 @@ class AppConfig:
     aliyun: AliyunConfig = field(default_factory=AliyunConfig)
     volc: VolcConfig = field(default_factory=VolcConfig)
     google: GoogleConfig = field(default_factory=GoogleConfig)
+    gemini_transcribe: GeminiTranscribeConfig = field(default_factory=GeminiTranscribeConfig)
     dashscope: DashScopeConfig = field(default_factory=DashScopeConfig)
     tencent: TencentMtConfig = field(default_factory=TencentMtConfig)
     deepseek: DeepSeekConfig = field(default_factory=DeepSeekConfig)
@@ -812,6 +836,7 @@ class AppConfig:
             ("volc", "access_token"),
             ("volc", "app_id"),
             ("google", "access_token"),
+            ("gemini_transcribe", "api_key"),
             ("dashscope", "api_key"),
             ("tencent", "api_key"),
         ):

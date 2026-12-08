@@ -337,3 +337,16 @@ def caption_target(cfg: AppConfig, index: int, source: str, target: str, draft: 
             ))):
         return preview.text, True
     return target, draft
+
+
+def exact_caption_targets(
+    cfg: AppConfig, covered_units: list[str], dst: str, *, partial: bool = False
+) -> list[str]:
+    """按句块通道对齐整行译文；Gemini 多块合句时宁可保留逐块终译，不做比例硬切。"""
+    if not covered_units or not dst.strip():
+        return []
+    if len(covered_units) > 1 and cfg.asr.provider == "gemini_transcribe":
+        counts = [max(1, len(split_sentences(unit))) for unit in covered_units]
+        if len(split_sentences(dst)) != sum(counts):
+            return []
+    return align_sentences(covered_units, dst, strict=True, partial=partial)

@@ -151,14 +151,15 @@ def live_caption_units(text: str, cfg=None) -> list[str]:
     units: list[str] = []
     short_zh = (cfg is not None and cfg.asr.provider == "google"
                 and cfg.google.model == "short" and cfg.mt.source_lang == "zh")
-    google_zh = (cfg is not None and cfg.asr.provider == "google"
-                 and not short_zh and cfg.mt.source_lang == "zh")
+    monotonic_zh = (cfg is not None and cfg.mt.source_lang == "zh"
+                    and ((cfg.asr.provider == "google" and not short_zh)
+                         or cfg.asr.provider == "gemini_transcribe"))
     # Short 经常把两三个字的临时猜测也标成句号，第二块须留给上一句及其迟译。
     clause_limit = 68 if short_zh else 48
 
     def append_clause(clause: str) -> None:
         clause = clause.strip()
-        if google_zh and _CJK.search(clause):
+        if monotonic_zh and _CJK.search(clause):
             # Google long/chirp_3 中文长段常只给逗号、不给句号。等超过 48 字再回退到
             # 前一个逗号切块会让前一块突然变短（如 45→38 字），导致已上屏的句块译文
             # 不再是前缀而瞬间清成 `…`。改为在 >=24 字的逗号后只要出现新字就单调切分：

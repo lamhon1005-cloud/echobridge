@@ -32,6 +32,7 @@ CONSOLE_URL: dict[str, str] = {
     "azure_speech": "https://portal.azure.com/",
     "azure_mai_sdk": "https://portal.azure.com/",
     "google": "https://console.cloud.google.com/",
+    "gemini_transcribe": "https://aistudio.google.com/usage",
     "qwen_translate": "https://bailian.console.aliyun.com/",
     "qwen_cloud_asr": "https://bailian.console.aliyun.com/",
 }
@@ -44,6 +45,7 @@ CONSOLE_HINT: dict[str, str] = {
     "azure_speech": "Azure 门户 → 成本管理",
     "azure_mai_sdk": "Azure 门户 → 成本管理",
     "google": "Google Cloud 控制台 → 结算",
+    "gemini_transcribe": "Google AI Studio → Usage / API Keys（Live Transcribe 约 $0.009/分钟）",
     "qwen_translate": "百炼控制台 → 费用与账单（按 token 计费，音频输入约 7 token/秒）",
     "qwen_cloud_asr": "百炼控制台 → 费用与账单（按 token 计费）",
 }

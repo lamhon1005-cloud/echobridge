@@ -46,8 +46,8 @@ from .. import capabilities as caps
 from ..config import AppConfig, MtConfig, LOCAL_MT_MODELS
 from ..events import Event
 from .caption import (
-    CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target, local_caption_groups,
-    store_caption, translation_fits, uses_local_mt,
+    CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target,
+    exact_caption_targets, local_caption_groups, store_caption, translation_fits, uses_local_mt,
 )
 from .background import run_background
 from .event_order import RowOrderGuard
@@ -970,7 +970,7 @@ class ControlPanel(QWidget):
         units = live_caption_units(src, self.cfg)
         covered = self._dst_cover.get(seg_id, "")
         covered_units = live_caption_units(covered, self.cfg) if translation_fits(self.cfg, covered, src) else []
-        targets = align_sentences(covered_units, dst, strict=True, partial=draft)
+        targets = exact_caption_targets(self.cfg, covered_units, dst, partial=draft)
         src_blocks, dst_blocks, draft_flags = [], [], []
         measure_src = self._measure(self.stream_source_font_px)
         measure_dst = self._measure(self.stream_font_px)
@@ -990,8 +990,8 @@ class ControlPanel(QWidget):
             draft_flags.extend([unit_draft] * len(sources))
         if dst and covered_units and not targets:
             # A whole-row translation without matching sentence boundaries stays together.
-            # Google 按句块补齐后如果每一块都已有可读译文，与悬浮条同口径不再追加重复的无原文整行块。
-            if self.cfg.asr.provider != "google" or any(not t.strip() for t in dst_blocks):
+            # 按句块补齐后如果每一块都已有可读译文，与悬浮条同口径不再追加重复的无原文整行块。
+            if self.cfg.asr.provider not in ("google", "gemini_transcribe") or any(not t.strip() for t in dst_blocks):
                 src_blocks.append("")
                 dst_blocks.append(dst)
                 draft_flags.append(draft)

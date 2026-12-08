@@ -113,6 +113,17 @@ def cmd_doctor(_args) -> int:
             _p("      ✗ Google v2 流式需要服务账号 JSON 或 access token")
             ok = False
         _p("        · speech.googleapis.com 国内通常需代理")
+    elif cfg.asr.provider == "gemini_transcribe":
+        if cfg.gemini_transcribe.ready():
+            mode = (cfg.gemini_transcribe.mode or "VERBATIM").strip().upper()
+            _p(
+                f"      ✓ Gemini 3.5 Transcribe Live  模型={cfg.gemini_transcribe.model}"
+                f"  模式={mode}  热词 {len(cfg.gemini_transcribe.phrases)} 条"
+            )
+        else:
+            _p("      ✗ Gemini Transcribe 需要 Gemini API Key（或环境变量 GEMINI_API_KEY）")
+            ok = False
+        _p("        · generativelanguage.googleapis.com 国内通常需代理")
     elif cfg.asr.provider == "azure_translate":
         src = (cfg.azure.language or "zh").strip()
         dst = (cfg.mt.target_lang or "en").strip()
@@ -348,6 +359,8 @@ def cmd_probe_engine(args) -> int:
             cfg.dashscope.api_key = args.key
         elif provider == "azure_mai_sdk":
             cfg.azure_mai.api_key = args.key
+        elif provider == "gemini_transcribe":
+            cfg.gemini_transcribe.api_key = args.key
     if args.region:
         if provider == "azure_mai_sdk":
             cfg.azure_mai.sdk_region = args.region
@@ -359,6 +372,8 @@ def cmd_probe_engine(args) -> int:
         if provider == "qwen_translate":
             # 这里的端点要完整 URL（含 ?model=），第三方兼容平台就得靠它
             cfg.dashscope.url = args.endpoint
+        elif provider == "gemini_transcribe":
+            cfg.gemini_transcribe.url = args.endpoint
         else:
             cfg.azure.endpoint = args.endpoint
             cfg.azure.api_key = args.key or cfg.azure.api_key
@@ -386,20 +401,27 @@ def cmd_probe_engine(args) -> int:
             cfg.asr.dev_pid = caps.BAIDU_PID.get(args.language, caps.BAIDU_PID["zh"])
         elif provider == "aliyun":
             cfg.aliyun.language = args.language
-        elif provider in ("qwen_translate", "qwen_cloud_asr"):
+        elif provider in ("qwen_translate", "qwen_cloud_asr", "gemini_transcribe"):
             # 本地管线和百炼语种提示使用主面板源语言。
             # 源语言由服务端自动检测，这里设的只影响本地 VAD 断句节奏；
             # 真正决定输出语种的是下面的 --target。
             cfg.azure.language = args.language
             cfg.mt.source_lang = args.language
     if args.phrases:
-        cfg.azure.phrases = [x.strip() for x in args.phrases.replace("，", ",").split(",") if x.strip()]
+        phrases = [x.strip() for x in args.phrases.replace("，", ",").split(",") if x.strip()]
+        if provider == "gemini_transcribe":
+            cfg.gemini_transcribe.phrases = phrases
+        else:
+            cfg.azure.phrases = phrases
     if args.target:
         # 自带译文的引擎（Qwen / Azure 一体）靠这个指定输出语种，
         # 以前只能改 config.json，验收时很容易把方向看反。
         cfg.mt.target_lang = args.target
     if args.model:
-        cfg.google.model = args.model
+        if provider == "gemini_transcribe":
+            cfg.gemini_transcribe.model = args.model
+        else:
+            cfg.google.model = args.model
     if args.area:
         cfg.google.area = args.area
 
@@ -845,7 +867,7 @@ def main(argv: list[str] | None = None) -> int:
 
     pe = sub.add_parser("probe-engine", help="用一段音频实跑指定引擎，验收凭证")
     pe.add_argument("--provider", required=True,
-                    choices=["aliyun", "volc", "google", "baidu", "qwen_translate", "qwen_cloud_asr",
+                    choices=["aliyun", "volc", "google", "gemini_transcribe", "baidu", "qwen_translate", "qwen_cloud_asr",
                              "azure_translate", "azure_speech", "azure_mai_sdk"],
                     help="要测的识别引擎")
     pe.add_argument("--wav", default="samples/speech_zh.mp3")

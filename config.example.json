@@ -70,6 +70,14 @@
     "url": "",
     "phrases": []
   },
+  "gemini_transcribe": {
+    "api_key": "",
+    "model": "gemini-3.5-transcribe-live",
+    "mode": "VERBATIM",
+    "auto_language": false,
+    "phrases": [],
+    "url": ""
+  },
   "dashscope": {
     "api_key": "",
     "workspace_id": "",

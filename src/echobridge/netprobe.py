@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import os
 import sys
+from urllib.parse import unquote, urlparse
 from urllib.request import getproxies, proxy_bypass
 import statistics
 import time
+from typing import Any
 
 # 与 ui/google_options.py 的 LOCATIONS 保持一致
 REGIONS: list[str] = [
@@ -35,6 +37,39 @@ def grpc_proxy_options(host: str) -> list[tuple[str, str]]:
     if proxy.startswith("http://") and not proxy_bypass(host):
         return [("grpc.http_proxy", proxy)]
     return []
+
+
+def ws_proxy_options(url: str) -> dict[str, Any]:
+    """Resolve Windows system proxy options for websocket-client when env proxies are unset."""
+    if sys.platform != "win32" or any(
+        os.environ.get(name) for name in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY")
+    ):
+        return {}
+    parsed_url = urlparse(url)
+    host = parsed_url.hostname or ""
+    if not host or proxy_bypass(host):
+        return {}
+    proxies = getproxies()
+    raw = (proxies.get("https") or proxies.get("http") or "").strip()
+    if not raw:
+        return {}
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    proxy = urlparse(raw)
+    if not proxy.hostname or not proxy.port:
+        return {}
+    scheme = (proxy.scheme or "http").lower()
+    proxy_type = "http" if scheme in ("http", "https") else scheme
+    if proxy_type not in ("http", "socks4", "socks4a", "socks5", "socks5h"):
+        return {}
+    opts: dict[str, Any] = {
+        "http_proxy_host": proxy.hostname,
+        "http_proxy_port": int(proxy.port),
+        "proxy_type": proxy_type,
+    }
+    if proxy.username is not None:
+        opts["http_proxy_auth"] = (unquote(proxy.username), unquote(proxy.password or ""))
+    return opts
 
 
 def probe_endpoint(

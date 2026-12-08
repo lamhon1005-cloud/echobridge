@@ -339,6 +339,16 @@ AZURE_MAI_SDK_SENTENCE = SubtitlePolicy(
     tail_grace_ms=2200,
 )
 
+#: Gemini 3.5 Transcribe Live（`asr/gemini_transcribe.py`）：Live API 实时转写，
+#: 回合制（`uses_server_turns=True`），本地 VAD 句尾触发 Hybrid VAD `audioStreamEnd`。
+GEMINI_TRANSCRIBE_SENTENCE = SubtitlePolicy(
+    punct_end=False,
+    min_silence_ms_cjk=650,
+    max_segment_s=20.0,
+    tail_grace_ms=1200,
+    mt_accept_prefix=True,
+)
+
 #: 本地 Rumble-2-Flash（`asr/local.py`，0.5B，CPU **整段**解码）。
 #:
 #: 段内累计音频送流式识别供预览，段末仍以整段重新解码。预览标点不触发切段。
@@ -489,6 +499,13 @@ ASR_CAPS: dict[str, AsrCap] = {
         needs=("google.service_account_file",),
         subtitle=GOOGLE_CHUNK,
     ),
+    "gemini_transcribe": AsrCap(
+        key="gemini_transcribe",
+        short="Gemini 3.5 Transcribe Live",
+        langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
+        needs=("gemini_transcribe.api_key",),
+        subtitle=GEMINI_TRANSCRIBE_SENTENCE,
+    ),
     "qwen3_asr": AsrCap(key="qwen3_asr", short="本地 Qwen3-ASR 1.7B",
                         langs=LANG_ORDER, streaming=False, subtitle=QWEN_ASR_SENTENCE),
     "rumble2_flash": AsrCap(key="rumble2_flash", short="本地 Rumble-2-Flash",
@@ -620,6 +637,8 @@ def uses_live_caption_units(cfg: Any) -> bool:
     """字幕条按可见句块送译，并按句块归属接收流式译文。"""
     if cfg.mode != "interp" or cfg.mt.provider not in ("tencent_mt", "deepseek"):
         return False
+    if cfg.asr.provider == "gemini_transcribe":
+        return True
     pair = (cfg.mt.source_lang, cfg.mt.target_lang)
     if cfg.asr.provider == "google":
         return pair in (("en", "zh"), ("zh", "en"))

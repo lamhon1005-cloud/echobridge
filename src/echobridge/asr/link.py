@@ -43,6 +43,14 @@ class PendingAudio:
                 old = self._items.popleft()
                 self._bytes -= len(old)
                 self.dropped_bytes += len(old)
+                if self._items and not self._items[0]:
+                    self._items.popleft()
+
+    def mark_end(self) -> None:
+        """Queue a stream boundary behind buffered audio (an empty bytes entry)."""
+        with self._lock:
+            if not self._items or self._items[-1]:
+                self._items.append(b"")
 
     def take(self) -> list[bytes]:
         with self._lock:
