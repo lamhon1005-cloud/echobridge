@@ -578,3 +578,308 @@ def test_short_recheck_combines_both_halves_only_after_success(monkeypatch, seco
     expected = "我们同意。可以开始。" if second_fails else "我们都同意这次的安排。现在可以开始讨论。"
     assert turn.text() == expected and bool(errors) == second_fails
     assert g.take_extra_audio_seconds() == pytest.approx(17.5)
+
+
+def test_chirp3_join_final_dedupes_overlap_and_preserves_true_repeats():
+    from echobridge.asr.google_grpc import _join_final
+
+    assert _join_final("北极星资本完成", "成了 B 轮融资") == "北极星资本完成了 B 轮融资"
+    assert _join_final("已经完", "完成了任务") == "已经完成了任务"
+    assert _join_final("完成了", "成了任务") == "完成了任务"
+    # 常见合法双字/跨词真重字不应被误删
+    assert _join_final("今天", "天气真好") == "今天天气真好"
+    assert _join_final("中国", "国家安全") == "中国国家安全"
+    assert _join_final("公司", "司机来了") == "公司司机来了"
+    assert _join_final("一个", "个人问题") == "一个个人问题"
+    assert _join_final("500点左右。", "500点左右。") == "500点左右。 500点左右。"
+    # 英文多词重叠去重，单词自然口吃/重复保留
+    assert _join_final("we are going to", "going to build it") == "we are going to build it"
+    assert _join_final("Very", "very well") == "Very very well"
+
+
+def test_chirp3_consume_uses_join_final_only_for_chirp3():
+    c3 = _bare_google()
+    c3.cfg.model = "chirp_3"
+    c3.set_segment(1)
+    c3._consume(_Resp(_Res("北极星资本完成", True)))
+    c3._consume(_Resp(_Res("成了 B 轮融资。", True)))
+    assert c3._turn.confirmed == "北极星资本完成了 B 轮融资。"
+
+    lg = _bare_google()
+    lg.cfg.model = "long"
+    lg.set_segment(1)
+    lg._consume(_Resp(_Res("北极星资本完成", True)))
+    lg._consume(_Resp(_Res("成了 B 轮融资。", True)))
+    assert lg._turn.confirmed == "北极星资本完成成了 B 轮融资。"
+
+
+def test_chirp3_streaming_config_uses_supershort_while_preserving_others():
+    from types import SimpleNamespace
+
+    class _Sensitivity:
+        ENDPOINTING_SENSITIVITY_SUPERSHORT = "SUPERSHORT"
+        ENDPOINTING_SENSITIVITY_SHORT = "SHORT"
+
+    class _StreamingFeatures:
+        EndpointingSensitivity = _Sensitivity
+
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+            self.endpointing_sensitivity = None
+
+    class _ExplicitDecodingConfig:
+        class AudioEncoding:
+            LINEAR16 = "LINEAR16"
+
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    fake_s2 = SimpleNamespace(
+        ExplicitDecodingConfig=_ExplicitDecodingConfig,
+        RecognitionFeatures=lambda **kw: SimpleNamespace(**kw),
+        RecognitionConfig=lambda **kw: SimpleNamespace(**kw),
+        StreamingRecognitionFeatures=_StreamingFeatures,
+        StreamingRecognitionConfig=lambda **kw: SimpleNamespace(**kw),
+    )
+
+    g = _bare_google()
+    g._s2 = fake_s2
+
+    g.cfg.model = "chirp_3"
+    g.cfg.language = "zh"
+    g.set_segment(1)
+    assert g._streaming_config().streaming_features.endpointing_sensitivity == "SUPERSHORT"
+
+    g.cfg.model = "long"
+    g.set_segment(2)
+    assert g._streaming_config().streaming_features.endpointing_sensitivity == "SHORT"
+
+    g.cfg.model = "short"
+    g.cfg.language = "en"
+    g.set_segment(3)
+    assert g._streaming_config().streaming_features.endpointing_sensitivity == "SHORT"
+
+    g.cfg.model = "short"
+    g.cfg.language = "zh"
+    g.set_segment(4)
+    assert g._turn.short_mandarin is True
+    assert g._streaming_config().streaming_features.endpointing_sensitivity is None
+
+
+def test_chirp3_warmup_refreshes_creds_and_checks_channel(monkeypatch):
+    from types import SimpleNamespace
+    import sys
+
+    g = _bare_google()
+    calls = {"refresh": 0, "ready": 0}
+
+    class _Creds:
+        valid = False
+
+        def refresh(self, _req):
+            calls["refresh"] += 1
+
+    ch_sentinel = object()
+    g._creds = _Creds()
+    g._client = SimpleNamespace(transport=SimpleNamespace(grpc_channel=ch_sentinel))
+
+    class _Future:
+        def result(self, timeout=None):
+            calls["ready"] += 1
+            assert timeout == 3.5
+
+    monkeypatch.setitem(sys.modules, "grpc", SimpleNamespace(channel_ready_future=lambda ch: _Future() if ch is ch_sentinel else None))
+    monkeypatch.setitem(sys.modules, "google.auth.transport.requests", SimpleNamespace(Request=lambda: object()))
+
+    elapsed = g.warmup()
+    assert isinstance(elapsed, float) and elapsed >= 0.0
+    assert calls == {"refresh": 1, "ready": 1}
+    assert g.warmup() == 0.0
+    assert calls == {"refresh": 1, "ready": 1}
+
+
+def test_chirp3_is_turn_confirmed_and_take_final_tail_guard():
+    # 非中/英 chirp_3（如日文）保持 independent_segments 路径与尾音保护
+    g = _bare_google()
+    g.cfg.model = "chirp_3"
+    g.cfg.language = "ja"
+    assert g.independent_segments is True and g.uses_server_turns is False
+    g.set_segment(1)
+    g._turn.started = True
+    g._turn.finished = False
+    g._turn.closed = False
+    g._turn.confirmed = "Northwind Capital raised"
+    g._turn.partial = ""
+    g._turn.fed_samples = 16000
+    g._turn.last_offset = 0.8
+
+    assert g.is_turn_confirmed(1) is True
+    assert g.is_turn_confirmed(2) is False
+    # 尚未出现句末标点且仍在流式接收中，先让引擎等待后续片段/关闭
+    assert g.take_final(1) is None
+
+    # 带句末标点但尾音积压 > 0.85s 仍等待
+    g._turn.confirmed = "Northwind Capital raised."
+    g._turn.fed_samples = 32000  # 2.0s - 0.8s = 1.2s pending
+    assert g.take_final(1) is None
+
+    # 尾音积压 <= 0.85s 且以句末标点收尾时立刻交出定稿
+    g._turn.last_offset = 1.3
+    assert g.take_final(1) == ("Northwind Capital raised.", "")
+
+    # 非 chirp_3 (long) 保持原有语义不受影响
+    lg = _bare_google()
+    lg.cfg.model = "long"
+    lg.set_segment(1)
+    lg._turn.started = True
+    lg._turn.finished = False
+    lg._turn.closed = False
+    lg._turn.confirmed = "北极星资本完成了"
+    lg._turn.partial = ""
+    assert lg.take_final(1) == ("北极星资本完成了", "")
+
+
+def test_chirp3_zh_punct_normalization_and_fragment_coalescing():
+    from echobridge.asr.google_grpc import _normalize_zh_punct, _should_commit_zh_final
+
+    assert _normalize_zh_punct("北极星资本完成了 B 轮融资,估值12亿美元,同比增长18%。") == (
+        "北极星资本完成了 B 轮融资，估值12亿美元，同比增长18%。"
+    )
+    assert _normalize_zh_punct("人跟人会不会有差距?") == "人跟人会不会有差距？"
+    assert _normalize_zh_punct("第三季度营收达到1,200万元,环比下降4.2%。") == (
+        "第三季度营收达到1,200万元，环比下降4.2%。"
+    )
+    assert _normalize_zh_punct("OK,所以呢我觉得") == "OK，所以呢我觉得"
+    assert _normalize_zh_punct("Can I ask about China?") == "Can I ask about China?"
+
+    # 完整句立即收口；短碎片/无标点/悬空连词先聚合；停顿收尾强制收口
+    assert _should_commit_zh_final("谎言是犯罪的手段。") is True
+    assert _should_commit_zh_final("会不会有嫉妒？") is True
+    assert _should_commit_zh_final("为什么？") is True
+    assert _should_commit_zh_final("整个") is False
+    assert _should_commit_zh_final("再不能说谎了之后") is False
+    assert _should_commit_zh_final("所以呢，我刚才我们也讲，就说") is False
+    assert _should_commit_zh_final("没有谎言。") is False
+    assert _should_commit_zh_final("没有谎言。恐怕就会没有犯罪。") is True
+    assert _should_commit_zh_final("你我都要习惯可是。") is False
+    assert _should_commit_zh_final("你好。", speech_ended=True) is True
+    assert _should_commit_zh_final("整个", speech_ended=True) is True
+
+
+def test_chirp3_zh_continuous_server_turns_lifecycle():
+    import numpy as np
+
+    g = _bare_google()
+    g.cfg.model = "chirp_3"
+    g.cfg.language = "zh"
+    assert g.uses_server_turns is True
+    assert g.keep_server_turn_open is True
+    assert g.independent_segments is False
+
+    # 闲置零静音不得触发建流
+    assert g.accept(np.zeros(320, dtype=np.float32)) == ""
+    assert g._srv_audio is None
+
+    # 短碎片先保留在 _srv_confirmed 供实时预览，收到下一片后合并成完整句收口
+    g.set_segment(1)
+    g._consume_continuous(_Resp(_Res("没有谎言。", True)))
+    assert g.take_sentence_flag() is False
+    assert g.accept(np.zeros(320, dtype=np.float32)) == "没有谎言。"
+    assert g.is_turn_confirmed(1) is True
+
+    g._consume_continuous(_Resp(_Res("恐怕就会没有犯罪。", True)))
+    assert g.take_sentence_flag() is True
+    assert g.take_final(1) == ("没有谎言。恐怕就会没有犯罪。", "")
+    assert g.take_sentence_flag() is False
+
+    # 无标点碎片“整个”与后续句合并，且 end_segment/reset 不清连续流状态
+    g.end_segment(1)
+    g.reset()
+    g.set_segment(2)
+    g._consume_continuous(_Resp(_Res("整个", True)))
+    assert g.take_sentence_flag() is False
+    g._consume_continuous(_Resp(_Res("电影充满了各种各样的隐喻。", True)))
+    assert g.take_sentence_flag() is True
+    assert g.take_final(2) == ("整个电影充满了各种各样的隐喻。", "")
+
+    # 停顿通知可立刻收口挂起的短完整句
+    g.set_segment(3)
+    g._consume_continuous(_Resp(_Res("你好。", True)))
+    assert g.take_sentence_flag() is False
+    g.notify_speech_end()
+    assert g.take_sentence_flag() is True
+    assert g.take_final(3) == ("你好。", "")
+
+    # 活跃讲话期间的未完碎片不会在 2.5s 时被误切，但静音超过 1.6s 会自动兜底收口
+    import time as _time
+    g.set_segment(6)
+    g._srv_speech_ended = False
+    g._consume_continuous(_Resp(_Res("所以呢，我刚才我们也讲，就说", True)))
+    now_t = _time.perf_counter()
+    g._srv_last_final_t = now_t - 3.0
+    g._srv_last_voice_t = now_t - 0.1
+    assert g.take_sentence_flag() is False
+    g._srv_last_voice_t = now_t - 2.0
+    assert g.take_sentence_flag() is True
+    assert g.take_final(6) == ("所以呢，我刚才我们也讲，就说", "")
+
+    # 空静音段 take_final 不得向 _srv_awaiting 登记幽灵段，以免抢走下一句定稿
+    g.set_segment(4)
+    assert g.take_final(4) is None
+    assert not g._srv_awaiting
+    delivered = []
+    g.bind_final_sink(lambda seg, src, dst: delivered.append((seg, src)))
+    g._consume_continuous(_Resp(_Res("谎言是犯罪的手段。", True)))
+    assert delivered == []
+    assert g.take_final(5) == ("谎言是犯罪的手段。", "")
+
+
+def test_chirp3_speech_conditioner_and_burst_splitter():
+    import numpy as np
+    from echobridge.asr.google_grpc import _SpeechConditioner, _split_zh_burst
+
+    # 1) 语音 AGC + 软向下扩展：低音量（-18dB）语音平稳抬升，深停顿相对语音保持衰减，零静音不变
+    cond = _SpeechConditioner()
+    assert np.all(cond.process(np.zeros(320, dtype=np.float32)) == 0.0)
+    t = np.linspace(0, 0.02, 320, endpoint=False, dtype=np.float32)
+    quiet_speech = (0.03 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    out = quiet_speech
+    for _ in range(30):
+        out = cond.process(quiet_speech)
+    out_rms = float(np.sqrt(np.mean(out * out)))
+    assert out_rms > 0.14 and float(np.max(np.abs(out))) <= 1.0
+    # 停顿帧（低于语音包络 >12dB）被向下扩展压低，不会放大成噪底
+    pause = (0.002 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    for _ in range(5):
+        p_out = cond.process(pause)
+    assert float(np.sqrt(np.mean(p_out * p_out))) < out_rms * 0.15
+
+    # 2) 多句突发拆分：3–4 句长包拆成单句（极短碎片合并到邻句），单句或短双句不拆
+    assert _split_zh_burst("谎言是犯罪的手段。") == ["谎言是犯罪的手段。"]
+    assert _split_zh_burst("没有谎言。恐怕就会没有犯罪。") == ["没有谎言。恐怕就会没有犯罪。"]
+    burst = (
+        "是对方很在意的一件事情，犯罪。"
+        "没有谎言。恐怕就会没有犯罪。"
+        "可是请大家了解一件事，谎言是犯罪的手段。"
+    )
+    parts = _split_zh_burst(burst)
+    assert parts == [
+        "是对方很在意的一件事情，犯罪。",
+        "没有谎言。恐怕就会没有犯罪。",
+        "可是请大家了解一件事，谎言是犯罪的手段。",
+    ]
+
+    # 3) 突发队列首句 0ms 立即就绪，后续句平滑节流，停顿通知立刻放行
+    g = _bare_google()
+    g.cfg.model = "chirp_3"
+    g.cfg.language = "zh"
+    g.set_segment(1)
+    g._consume_continuous(_Resp(_Res(burst, True)))
+    assert g.take_sentence_flag() is True
+    assert g.take_final(1) == ("是对方很在意的一件事情，犯罪。", "")
+    # 刚拆出首句后，后续句短节流避免同帧砸出 3 句
+    assert g.take_sentence_flag() is False
+    g.notify_speech_end()
+    assert g.take_sentence_flag() is True
+    assert g.take_final(2) == ("没有谎言。恐怕就会没有犯罪。", "")
+    assert g.take_final(3) == ("可是请大家了解一件事，谎言是犯罪的手段。", "")

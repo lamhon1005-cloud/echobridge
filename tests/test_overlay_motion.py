@@ -170,6 +170,39 @@ def test_curtain_clips_rendered_letter_pixels(qapp):
     ov.close()
 
 
+def test_curtain_has_no_top_or_bottom_fade_overlay(qapp):
+    """滚动期间视口内只包含字幕行控件，不在上下缘叠画暗色渐变遮罩。"""
+    from PySide6.QtWidgets import QWidget
+
+    ov = _board(qapp, motion="soft", width=900, height=180)
+    ov.cfg.mode = "asr"
+    _say_now(ov, qapp, 1, SHORT_A)
+    _say_now(ov, qapp, 2, SHORT_B)
+    assert ov._wipe_busy
+    assert not hasattr(ov, "_curtain_fade")
+    direct_children = [c for c in ov.view.children() if isinstance(c, QWidget)]
+    assert direct_children and all(isinstance(c, O.SubtitleRow) for c in direct_children)
+
+    # 校验视口上下缘留白区与外部背景同色（不出现更黑的横条）
+    ov._wipe_anim.pause()
+    ov._apply_wipe_frame(0.5)
+    image = ov.grab().toImage()
+    scale = image.devicePixelRatio()
+    bg_pixel = image.pixelColor(round(12 * scale), round((ov.view.y() + ov.view.height() // 2) * scale))
+    top_right_blank = image.pixelColor(
+        round((ov.view.x() + ov.view.width() - 4) * scale),
+        round((ov.view.y() + 2) * scale),
+    )
+    bot_right_blank = image.pixelColor(
+        round((ov.view.x() + ov.view.width() - 4) * scale),
+        round((ov.view.y() + ov.view.height() - 3) * scale),
+    )
+    assert top_right_blank == bg_pixel
+    assert bot_right_blank == bg_pixel
+    ov._finish_wipe()
+    ov.close()
+
+
 def test_pane_size_does_not_change_during_the_wipe(qapp):
     """过渡期间整个字幕条的尺寸不变：观众看到的是字被切，不是条子在动。"""
     ov = _board(qapp, motion="soft")

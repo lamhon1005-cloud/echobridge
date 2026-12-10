@@ -4,10 +4,11 @@ import ssl
 import sys
 from dataclasses import replace
 from threading import Lock
-from time import monotonic
+from time import monotonic, strftime
 
 import httpx
 
+from ..capabilities import uses_reading_first_mai_zh
 from ..config import AppConfig, MtConfig
 from .base import TranslationError
 from .llm import StreamingLlmTranslator
@@ -66,7 +67,8 @@ class DeepSeekTranslator(StreamingLlmTranslator):
     name = "deepseek"
     display_name = "DeepSeek"
 
-    def __init__(self, cfg: MtConfig) -> None:
+    def __init__(self, cfg: MtConfig, *, log_warmup: bool = False) -> None:
+        self._log_warmup = log_warmup
         super().__init__(cfg, client_factory=_DeepSeekClient)
         self._warm_lock = Lock()
         self._next_warm_at = 0.0
@@ -79,9 +81,13 @@ class DeepSeekTranslator(StreamingLlmTranslator):
                 return
             self._next_warm_at = now + 45
         try:
-            self._client.get("/models", timeout=2.5)
-        except httpx.RequestError:
-            pass  # Real translations can still open their own connection.
+            response = self._client.get("/models", timeout=2.5)
+            result = f"http={response.status_code}" if response is not None else "completed"
+        except httpx.RequestError as exc:
+            result = type(exc).__name__
+        if self._log_warmup:
+            print(f"[{strftime('%H:%M:%S')}] [deepseek] warmup {result} "
+                  f"elapsed_ms={(monotonic() - now) * 1000:.0f}", flush=True)
 
     def prepare_request(self, text, context=None, *, terms=None) -> dict:
         request = super().prepare_request(text, context, terms=terms)
@@ -93,5 +99,6 @@ def build(cfg: AppConfig, on_error=None) -> DeepSeekTranslator:
     key = cfg.deepseek.resolved_key()
     if not key:
         raise TranslationError("请填写 DeepSeek API Key")
-    return DeepSeekTranslator(replace(cfg.mt, provider="deepseek", api_key=key,
-                                     base_url="https://api.deepseek.com", model="deepseek-flash"))
+    options = replace(cfg.mt, provider="deepseek", api_key=key,
+                      base_url="https://api.deepseek.com", model="deepseek-flash")
+    return DeepSeekTranslator(options, log_warmup=uses_reading_first_mai_zh(cfg))

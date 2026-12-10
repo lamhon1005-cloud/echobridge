@@ -32,6 +32,7 @@ from echobridge.asr.gemini_transcribe import (
     _parse_close_payload,
     _sanitize_error,
     _smart_delta,
+    _strip_prev_tail,
 )
 from echobridge.audio.vad import VadResult
 from echobridge.config import AppConfig, CREDENTIAL_FIELDS, clear_credentials
@@ -687,10 +688,11 @@ def test_live_caption_routing_and_zh_monotonic_split():
     c_volc.mt.provider = "deepseek"
     assert caps.uses_live_caption_units(c_volc) is False
 
-    c_qwen = _cfg("en")
+    c_qwen = _cfg("ja")
     c_qwen.asr.provider = "qwen_cloud_asr"
     c_qwen.mode = "interp"
     c_qwen.mt.provider = "deepseek"
+    c_qwen.mt.target_lang = "zh"
     assert caps.uses_live_caption_units(c_qwen) is False
 
     # 中文单调切分：前一块 >=24 字在逗号后出现新字即切出，后续继续增长前一块长度不回缩
@@ -722,13 +724,14 @@ def test_engine_backfills_gemini_multi_unit_caption_backlog(monkeypatch):
     ]
     assert eng._live_caption_job is not None and eng._live_caption_job.index == 1
 
-    # 前序块改字 + 最终定稿到达（含第 2 块开场后迟到抵达）→ 仍补进 backlog
+    # 英译中审计路径定稿由主翻译队列收敛（0ms 缓存晋升/缺块补齐/整行终译），
+    # 新行开场后的迟到旧行 final 不再塞回 backlog 与主队列打架。
     u0_fixed = "I'm Dr. Stephen Kopecky, a cardiologist at Mayo Clinic. We help."
     eng._offer_live_caption(Event("partial", 2, "The symptoms, diagnosis, and treatment.", meta={"vid": 1}))
     eng._offer_live_caption(
         Event("final", 1, u0_fixed + " " + u1, meta={"vid": 2, "rev": 1})
     )
-    assert (1, 0, u0_fixed, True) in [
+    assert (1, 0, u0_fixed, True) not in [
         (j.row, j.index, j.source, j.final) for j in eng._live_caption_backlog
     ]
 
@@ -815,7 +818,7 @@ def test_panel_and_overlay_align_merged_sentences_without_drift_or_ellipsis(qapp
     assert ov_rows == [(u0, t0), (u1, t1)]
     assert pn_rows == [(u0, t0), (u1, t1)]
 
-    # 若第 2 块尚无句块译文、整行终译又合句拆不动 → 两边同步追加整行兜底块
+    # 若第 2 块尚无句块译文、整行终译又合句拆不动 → 两边同步收敛为 1 对 1 整行双语块，无 … 且无空原文兜底块
     cfg2 = _cfg("en")
     cfg2.mode = "interp"
     cfg2.mt.provider = "deepseek"
@@ -833,11 +836,439 @@ def test_panel_and_overlay_align_merged_sentences_without_drift_or_ellipsis(qapp
     qapp.processEvents()
 
     ov2_rows = [(r.caption[0], r.caption[2]) for r in ov2._visible_rows()]
-    pn2_rows = [(" ".join(it.src.text().split()), " ".join(it.dst.text().split())) for it in panel2._flat]
-    assert any(s == "" and t == whole_merged for s, t in ov2_rows)
-    assert any(s == "" and t == whole_merged for s, t in pn2_rows)
+    pn2_rows = [(" ".join(it.src.text().split()), it.dst.text().replace("\n", "")) for it in panel2._flat]
+    assert ov2_rows == [(src, whole_merged)]
+    assert pn2_rows == [(src, whole_merged)]
 
     panel.close()
     ov.close()
     panel2.close()
     ov2.close()
+
+
+
+# ------------------------------------------------------------------ Gemini 中译英三层优化回归
+def test_smart_delta_handles_historical_edits_condensation_and_tail_rewrite():
+    # 1) 早期单字纠错（反方 -> 正方）同时追加新话轮
+    prev = (
+        "我们现在将要进行的是最后的辩环节。首先由反方进行辩。"
+        "的确，我承认，在不能说谎了之后。"
+    )
+    full = (
+        "我们现在将要进行的是最后的辩环节。首先由正方进行辩。"
+        "的确，我承认，在不能说谎了之后。"
+        "那可是没有办法，人要达成欲望、发泄仇恨、消灭嫉妒，不能巧取那就豪夺。"
+    )
+    assert _smart_delta(prev, full) == "那可是没有办法，人要达成欲望、发泄仇恨、消灭嫉妒，不能巧取那就豪夺。"
+
+    # 2) 旧段落被凝练导致 len(full) < len(prev)，同时尾部追加了全新内容
+    prev2 = (
+        "谎言是犯罪的手段。谎言不是犯罪的动机。一个没有谎言的世界里，人跟人会不会有差距？"
+        "还是会有差距。会不会有匮乏？会不会有嫉妒？人会不会愤怒？会不会有仇恨？这些都是消除不了的。"
+        "我可以把一个大厅拍起来很广阔，可以把一个男的拍起来比较高，侧个脸让女朋友看起来脸小一点。"
+    )
+    full2 = (
+        "谎言是犯罪的手段，不是犯罪的动机。人依然有差距与仇恨。"
+        "我可以把一个大厅拍起来很广阔，可以把一个男的拍起来比较高，侧个脸让女朋友看起来脸小一点。"
+        "这都是取景。你拍一部电影，几十个小时。"
+    )
+    assert len(full2) < len(prev2)
+    assert _smart_delta(prev2, full2) == "这都是取景。你拍一部电影，几十个小时。"
+
+    # 3) 末句被改写同时追加新话轮
+    prev3 = "你一定能够想到方法去得到。\n\n对方说我们在讲犯罪，你们在讲劈腿，在讲小说。我们在讲美。"
+    full3 = (
+        "你一定能够想到方法去得到。\n\n对方说，是。拍照的时候取景其实也是撒谎。"
+        "不同的取景就是对现实的某些挑选。我可以把一个大厅拍起来很广阔。"
+    )
+    delta3 = _smart_delta(prev3, full3)
+    assert "拍照的时候取景其实也是撒谎" in delta3
+    assert "大厅拍起来很广阔" in delta3
+
+    # 4) 纯删减或仅改写末尾一词（无新增内容）仍返回空串
+    assert _smart_delta("First sentence. Second.", "First sentence.") == ""
+    assert _smart_delta("Hello world. How are you?", "Hello world. How are they?") == ""
+
+
+def test_strip_prev_tail_and_interleaved_turn_ownership():
+    prev_final = "可是，就算它是个罪恶的世界，它好歹得是个漂亮的世界。"
+    assert _strip_prev_tail(prev_final, "个漂亮的世界。") == ""
+    assert _strip_prev_tail(prev_final, "个漂亮的世界，我们生活在今天") == "我们生活在今天"
+    assert _strip_prev_tail(prev_final, "我们生活在今天") == "我们生活在今天"
+
+    # 新话轮草稿先到（间隔 > 0.35s），上一话轮定稿后到：
+    # 1) 不应把上一话轮归属清掉导致串行；
+    # 2) 上一话轮迟到定稿通过 sink 回填 seg 1，且不能抹掉 seg 2 已到达的草稿。
+    asr = build_asr(_cfg("zh"))
+    late: list[tuple[int, str, str]] = []
+    asr.bind_final_sink(lambda seg, src, dst: late.append((seg, src, dst)))
+
+    asr.set_segment(1)
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": "第一句话快说完了"}}})
+    assert asr.take_final(1) is None
+    # 旧段进入 awaiting 后，清空残余草稿避免下一段继承
+    assert asr._current_text() == ""
+
+    asr.set_segment(2)
+    # 模拟 0.6s 后新话轮草稿先到（超过旧代码 0.35s 阈值）
+    with asr._final_lock:
+        asr._awaiting = deque([(1, asr._awaiting[0][1] - 0.6)])
+        asr._sync_awaiting_locked()
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": "第二句话先到了"}}})
+    assert asr._current_text() == "第二句话先到了"
+
+    # 上一话轮迟到定稿到达 -> 准确回填 seg 1，不进 _turns，且保留 seg 2 草稿
+    asr._handle({"serverContent": {"inputTranscription": {"text": "第一句话说完了。"}}})
+    assert late == [(1, "第一句话说完了。", "")]
+    assert not asr.take_sentence_flag()
+    assert asr._current_text() == "第二句话先到了"
+
+
+def test_gemini_zh_audit_dedupes_single_unit_final_and_drops_stale_draft(tmp_path, monkeypatch):
+    import echobridge.engine as eng_mod
+    from echobridge.metrics import MtAudit
+
+    monkeypatch.setattr(eng_mod, "build_asr", lambda *_a, **_k: SimpleNamespace(name="gemini_transcribe"))
+    cfg = _cfg("zh")
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    assert caps.uses_gemini_zh_audit(cfg) is True
+    cfg_en = _cfg("en")
+    cfg_en.mode = "interp"
+    cfg_en.mt.provider = "deepseek"
+    assert caps.uses_gemini_zh_audit(cfg_en) is False
+
+    eng = Engine(cfg, lambda _ev: None)
+    eng._live_caption_done = False
+    eng._mt_audit = MtAudit(tmp_path, "deepseek", 1, prefix="gemini-mt", asr="gemini_transcribe")
+    assert eng._mt_audit.path.name.startswith("gemini-mt-")
+
+    # 1) 单块定稿由主翻译队列处理，不应重复排入 _live_caption_job，同时清除同行的待发草稿
+    eng._offer_live_caption(Event("partial", 1, "如果没有谎言，恐怕", meta={"vid": 1, "rev": 0}))
+    assert eng._live_caption_job is not None and eng._live_caption_job.row == 1
+    eng._book.get(1).apply_source("如果没有谎言，恐怕就会没有犯罪。")
+    eng._offer_live_caption(Event("final", 1, "如果没有谎言，恐怕就会没有犯罪。", meta={"vid": 2, "rev": 1}))
+    assert eng._live_caption_job is None
+    assert not eng._live_caption_backlog
+
+    # 2) 同行已出 rev=1 定稿后，迟到 rev=0 草稿不得再入句块通道
+    eng._offer_live_caption(Event("partial", 1, "如果没有谎言，恐怕", meta={"vid": 3, "rev": 0}))
+    assert eng._live_caption_job is None
+
+
+def test_gemini_zh_overlay_and_panel_preserve_translation_on_revision_and_audit_paints(qapp, tmp_path):
+    from echobridge.metrics import MtAudit
+    from echobridge.ui import overlay as ov_mod
+    from echobridge.ui.mt_paint_audit import MtPaintAudit
+    from echobridge.ui.panel import ControlPanel
+
+    cfg = _cfg("zh")
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    cfg.ui.motion = "off"
+    cfg.ui.overlay_width = 1200
+    cfg.ui.overlay_height = 267
+
+    panel = ControlPanel(cfg)
+    ov = ov_mod.Overlay(cfg)
+    panel.resize(780, 820)
+    ov.resize(1200, 267)
+    panel.show()
+    ov.show()
+    qapp.processEvents()
+
+    ledger = MtAudit(tmp_path, "deepseek", 1, prefix="gemini-mt", asr="gemini_transcribe")
+    paint_audit = MtPaintAudit(qapp, ledger, panel, ov)
+
+    # 先让 Row 1 出现可读译文
+    e1 = Event("partial", 1, "如果没有谎言，恐怕就会", meta={"vid": 1, "seg": 1, "rev": 0})
+    e2 = Event(
+        "draft_translation",
+        1,
+        "If there were no lies, probably",
+        meta={
+            "rev": 0, "src_rev": 0, "cover_rev": 0, "attach_rev": 0, "seq": 1, "seg": 1,
+            "caption_index": 0, "caption_source": "如果没有谎言，恐怕", "caption_only": True,
+            "cover_text": "如果没有谎言，恐怕就会",
+        },
+    )
+    for ev in (e1, e2):
+        paint_audit.observe(ev)
+        panel.apply_event(ev)
+        ov.apply_event(ev)
+    panel._flush_dirty()
+    ov._flush_dirty()
+    ov._flush_layout()
+    qapp.processEvents()
+    assert ov._blocks[1][0].caption[2] == "If there were no lies, probably"
+
+    # 定稿微改字（"如果没有" -> "倘若没有"）：DraftHandoff 保留已有可读译文，不闪回 `…`
+    e3 = Event("final", 1, "倘若没有谎言，恐怕就会没有犯罪。", meta={"vid": 2, "seg": 1, "rev": 1, "seq": 2})
+    paint_audit.observe(e3)
+    panel.apply_event(e3)
+    ov.apply_event(e3)
+    panel._flush_dirty()
+    ov._flush_dirty()
+    ov._flush_layout()
+    qapp.processEvents()
+    assert ov._blocks[1][0].caption[2] == "If there were no lies, probably"
+    assert ov._blocks[1][0].caption[2] != "…"
+    assert "If there were no lies" in panel._blocks[1][0].dst.text()
+
+    # 迟到的 rev=0 未提交草稿不得覆盖，终译到达后整包替换为终稿并触发双窗口绘制审计
+    e_final = Event(
+        "translation",
+        1,
+        "If there were no lies, there would probably be no crime.",
+        meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 3, "seg": 1,
+              "cover_text": "倘若没有谎言，恐怕就会没有犯罪。"},
+    )
+    paint_audit.observe(e_final)
+    panel.apply_event(e_final)
+    ov.apply_event(e_final)
+    panel._flush_dirty()
+    ov._flush_dirty()
+    ov._flush_layout()
+    qapp.processEvents()
+    assert ov._blocks[1][0].caption[2] == "If there were no lies, there would probably be no crime."
+    assert ov._blocks[1][0].caption[3] is False
+    assert "no crime." in panel._blocks[1][0].dst.text()
+
+    paint_audit.close()
+    panel.close()
+    ov.close()
+
+
+
+def test_gemini_zh_final_aligns_comma_split_sentences_and_holds_punctuation_resplit(qapp):
+    """流式阶段中文长句按逗号单调拆块，定稿后按自然句界与整行终译 1 对 1 对齐，零 … 零重复块。"""
+    from echobridge.ui import overlay as ov_mod
+    from echobridge.ui.panel import ControlPanel
+
+    cfg = _cfg("zh")
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    cfg.ui.motion = "off"
+    cfg.ui.overlay_width = 1200
+    cfg.ui.overlay_height = 360
+
+    panel = ControlPanel(cfg)
+    ov = ov_mod.Overlay(cfg)
+    ov.history = 4
+    panel.show()
+    ov.show()
+    qapp.processEvents()
+
+    # 1) 标点定型把 2 块重切为 7 块时，DraftHandoff 保留已有可读译文，不回退成 `…`
+    p_before = "还是会有差距, 会不会有匮乏?匮乏不是没有谎言就可以消失的, 会不会有嫉妒? 人会不会愤怒? 会不会有仇恨? 这些都是消除不了的。"
+    p_after = "还是会有差距。会不会有匮乏？匮乏不是没有谎言就可以消失的。会不会有嫉妒？人会不会愤怒？会不会有仇恨？这些都是消除不了的。"
+    for ev in (
+        Event("partial", 6, p_before, meta={"vid": 1, "seg": 6, "rev": 0}),
+        Event(
+            "draft_translation",
+            6,
+            "There would still be gaps. Would there be scarcity?",
+            meta={
+                "rev": 0, "src_rev": 0, "cover_rev": 0, "attach_rev": 0, "seq": 1, "seg": 6,
+                "caption_index": 0, "caption_source": "还是会有差距, 会不会有匮乏?",
+                "caption_only": True, "caption_committed": True, "cover_text": p_before,
+            },
+        ),
+    ):
+        panel.apply_event(ev)
+        ov.apply_event(ev)
+    panel._flush_dirty()
+    ov._flush_dirty()
+    ov._flush_layout()
+    qapp.processEvents()
+    assert ov._blocks[6][0].caption[2] == "There would still be gaps. Would there be scarcity?"
+
+    # 标点改写 partial + 同文 final 到达 -> 不闪回 `…`
+    for ev in (
+        Event("partial", 6, p_after, meta={"vid": 2, "seg": 6, "rev": 0}),
+        Event("final", 6, p_after, meta={"vid": 2, "seg": 6, "rev": 1, "seq": 2}),
+    ):
+        panel.apply_event(ev)
+        ov.apply_event(ev)
+    panel._flush_dirty()
+    ov._flush_dirty()
+    ov._flush_layout()
+    qapp.processEvents()
+    assert ov._blocks[6][0].caption[2] == "There would still be gaps. Would there be scarcity?"
+
+    # 2) 中文逗号单调拆成 3 块，整行终译按自然句界为 2 句 -> 双窗口均 2 对 2 精准落位，无 `…` 无兜底块
+    src9 = "我认为罪恶永远会自行找到出路。你只要仍然会愤怒，仍然会嫉妒，仍然想要不属于你的东西，不能说谎，你一定能够想到方法去得到。"
+    dst9 = (
+        "I think evil will always find its own way out. "
+        "As long as you still get angry, still get jealous, still want things that don't belong to you, "
+        "even if you can't lie, you'll definitely find a way to get them."
+    )
+    assert len(live_caption_units(src9, cfg)) == 3
+    for ev in (
+        Event("final", 9, src9, meta={"vid": 1, "seg": 9, "rev": 1, "seq": 1}),
+        Event("translation", 9, dst9, meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 2, "seg": 9, "cover_text": src9}),
+    ):
+        panel.apply_event(ev)
+        ov.apply_event(ev)
+    panel._flush_dirty()
+    ov._flush_dirty()
+    ov._flush_layout()
+    qapp.processEvents()
+
+    ov9 = [(r.caption[0], r.caption[2], r.caption[3]) for r in ov._blocks[9]]
+    pn9 = [(" ".join(it.src.text().split()), " ".join(it.dst.text().split())) for it in panel._blocks[9]]
+    assert len(ov9) == 2 and len(pn9) == 2
+    assert all(not draft and dst and dst != "…" for _s, dst, draft in ov9)
+    assert all(s and d for s, d in pn9)
+
+    panel.close()
+    ov.close()
+
+
+
+def test_gemini_zh_overlay_shrink_blocks_preserves_visible_slot_for_final_hold(qapp):
+    """流式 3 块在终译到达后合为 2 块且新行已入场时，新尾块须接管可见槽位以触发终译留读。"""
+    from echobridge.ui import overlay as ov_mod
+
+    cfg = _cfg("zh")
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    cfg.ui.motion = "off"
+    cfg.ui.overlay_width = 1200
+    cfg.ui.overlay_height = 267
+
+    ov = ov_mod.Overlay(cfg)
+    ov.resize(1200, 267)
+    ov.show()
+    qapp.processEvents()
+
+    src11 = "我认为罪恶永远会自行找到出路。你只要仍然会愤怒，仍然会嫉妒，仍然想要不属于你的东西，不能说谎，你一定能够想到方法去得到。"
+    dst11 = (
+        "I think evil will always find its own way out. "
+        "As long as you still get angry, still get jealous, still want things that don't belong to you—"
+        "if you can't lie, you'll definitely find a way to get them."
+    )
+    ov.apply_event(Event("partial", 11, src11, meta={"vid": 1, "seg": 11, "rev": 0}))
+    ov.apply_event(Event("final", 11, src11, meta={"vid": 2, "seg": 11, "rev": 1, "seq": 1}))
+    ov._flush_dirty()
+    ov._flush_layout()
+    qapp.processEvents()
+    assert len(ov._blocks[11]) == 3
+
+    # 新行 12 入场，使得 Row 11 仅剩第 3 块可见
+    ov.apply_event(Event("partial", 12, "对方说", meta={"vid": 1, "seg": 12, "rev": 0}))
+    ov._flush_dirty()
+    ov._flush_layout()
+    qapp.processEvents()
+    ov._visible_ids = {id(ov._blocks[11][2]), id(ov._blocks[12][0])}
+
+    # Row 11 终译到达，3 块合为 2 块：第 2 块（合并后的尾块）必须接管可见槽位并保留在屏幕完成绘制
+    ov.apply_event(
+        Event(
+            "translation",
+            11,
+            dst11,
+            meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 2, "seg": 11, "cover_text": src11},
+        )
+    )
+    ov._flush_dirty()
+    assert len(ov._blocks[11]) == 2
+    assert id(ov._blocks[11][1]) in ov._visible_ids
+    ov.close()
+
+
+# ------------------------------------------------------------------ Gemini 英译中 T4 专项回归
+def test_fix_latin_punct_spacing_handles_verbatim_glue_and_skips_urls_and_abbrevs():
+    from echobridge.asr.gemini_transcribe import _clean_transcript, _fix_latin_punct_spacing
+
+    assert _fix_latin_punct_spacing("people are bearish?are they wrong") == "people are bearish? are they wrong"
+    assert _fix_latin_punct_spacing("innovation is amazing.We have a JV.") == "innovation is amazing. We have a JV."
+    assert _fix_latin_punct_spacing("that's great!Now let's continue.") == "that's great! Now let's continue."
+    # 排除 URL、小数、单字母缩写与常规称谓
+    assert _fix_latin_punct_spacing("Visit https://aistudio.google.com/app?key=abc now.") == (
+        "Visit https://aistudio.google.com/app?key=abc now."
+    )
+    assert _fix_latin_punct_spacing("U.S.Economy grew 1.5% under Dr.Smith.") == (
+        "U.S.Economy grew 1.5% under Dr.Smith."
+    )
+    assert _clean_transcript("中国 创新 很强，bearish?are you sure.") == "中国创新很强，bearish? are you sure."
+
+
+def test_smart_mode_recovers_swallowed_tail_and_prevents_duplicate_replay():
+    cfg = _cfg("en")
+    cfg.gemini_transcribe.mode = "SMART"
+    asr = GeminiTranscribeAsr(cfg.asr, cfg.gemini_transcribe, source_lang="en")
+    asr.set_segment(2)
+
+    q_head = "How do you look at the Chinese market? Are people too bearish right now?"
+    swallowed = (
+        "So, we're about to celebrate 40 years in Hong Kong. "
+        "We've had a JV in China for over 20 years. "
+        "You know, the innovation that's happening in China is amazing."
+    )
+    peak_interim = f"{q_head} {swallowed}"
+
+    # 1) 中间结果完整识别出 215+ 字符
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": peak_interim}}})
+    assert asr._current_text() == peak_interim
+
+    # 2) 定稿瞬间服务端 SMART 自主砍掉后 3 句 145+ 字符，只剩 70 字符提问
+    asr._handle({"serverContent": {"inputTranscription": {"text": q_head}}})
+    assert asr.take_final(2) == (q_head, "")
+    # 守卫必须把被吞掉的 3 句补发到队列中
+    recovered = asr.take_final(3)
+    assert recovered is not None
+    assert "40 years in Hong Kong" in recovered[0]
+    assert "innovation that's happening in China is amazing" in recovered[0]
+
+    # 3) 若下一轮服务端把刚才补发过的尾段又拼回累计串，防重锚点不得重复下发
+    next_sentence = "And robotics is accelerating fast."
+    asr._handle({"serverContent": {"inputTranscription": {"text": f"{q_head} {swallowed} {next_sentence}"}}})
+    assert asr.take_final(4) == (next_sentence, "")
+
+
+def test_smart_mode_minor_condensation_does_not_false_trigger_tail_recovery():
+    from echobridge.asr.gemini_transcribe import _recover_smart_swallowed_tail
+
+    peak = "Um, well, I think the market is basically very strong right now."
+    final = "I think the market is very strong right now."
+    assert _recover_smart_swallowed_tail(final, peak) == ""
+
+    # 真实长段吞尾复现（504c -> 358c，比例 1.41x，且 final 末尾补回了问句）
+    peak_real = (
+        "Can I ask you about China? It's, you know, this time last year, many people at the same "
+        "conference said it was a good opportunity. It remains a good opportunity and is structurally "
+        "bullish. It's still a good opportunity, but the market doesn't seem to be responding. "
+        "Just your sense, are we too bearish? Are we just not patient enough? "
+        "So, we're about to celebrate next year we'll celebrate 40 years in Hong Kong. "
+        "We've had a JV in China for over 20 years. "
+        "You know, the innovation that's happening in China is amazing."
+    )
+    final_real = (
+        "Can I ask you about China? This time last year, many people at the same conference said "
+        "it was a good opportunity. It remains a good opportunity and is structurally bullish. "
+        "It's still a good opportunity, but the market doesn't seem to be responding. "
+        "Just your sense, are we too bearish? Are we just not patient enough? "
+        "How do you look at the Chinese market?"
+    )
+    rec = _recover_smart_swallowed_tail(final_real, peak_real)
+    assert "40 years in Hong Kong" in rec
+    assert "JV in China for over 20 years" in rec
+    assert "innovation that's happening in China is amazing" in rec
+
+    # 长段末尾去口水词改写（1080c -> 978c，末段语义已在 final 中保留）不得误触发补发重复
+    prefix_long = "The robotics and EV battery sector is growing rapidly across global supply chains. " * 10
+    peak_filler = (
+        prefix_long
+        + "You're really seeing it. What could change that perception then. I mean, is it something "
+        "that they need to do for the consumer? I mean I I I do think that you know that stimulus "
+        "getting the consumer to spend is going to be very important in China. Interestingly, for China,"
+    )
+    final_clean = (
+        prefix_long
+        + "You're really seeing it. Is it something that they need to do? "
+        "I do think the consumer is key. Getting the consumer stimulus and spending is going to be "
+        "very important in China. Interestingly, for China,"
+    )
+    assert _recover_smart_swallowed_tail(final_clean, peak_filler) == ""
+

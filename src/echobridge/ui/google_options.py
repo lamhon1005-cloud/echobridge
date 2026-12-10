@@ -12,7 +12,7 @@ from __future__ import annotations
 
 # (值, 界面文案)
 MODELS: list[tuple[str, str]] = [
-    ("chirp_3", "Chirp 3 · 中间结果较少，首句可能较慢"),
+    ("chirp_3", "Chirp 3 · 中英高精度，流式分段出字"),
     ("long", "Long · 连续讲话，中间结果较多"),
     ("short", "Short · 短句与指令，普通话快讲易漏词"),
     ("chirp_2", "Chirp 2 · 区域模型，可选美国中部"),
@@ -44,15 +44,16 @@ LOCATIONS: list[tuple[str, str]] = [
 _APAC = ("asia-northeast1", "asia-south1", "asia-southeast1", "asia-southeast2", "australia-southeast1")
 
 MATRIX: dict[tuple[str, str], tuple[bool, str]] = {
-    ("chirp_3", "us"): (True, "中文可用，首条 3.5–8 秒，几乎无中间结果"),
+    ("chirp_3", "us"): (True, "中文可用，首条约 2–3.5 秒，每 1.5–2 秒分段出字"),
     ("chirp_3", "eu"): (True, "中文可用，比 us 再慢约 1 秒"),
-    ("long", "global"): (True, "中文可用，约 1 秒；但「隐患」会变「引患」"),
+    ("long", "global"): (True, "中英可用，约 1 秒；中文易同音错字，英文快讲易跨段劈词及否定错听，高精度英文建议切至 chirp_3@us"),
     ("short", "global"): (True, "中文可用，适合短句与指令"),
     ("short", "us"): (True, "中文可用，适合短句与指令"),
     ("chirp_2", "global"): (False, "400：global 没有 chirp_2 这个模型"),
     ("chirp_2", "us"): (False, "400：us 没有 chirp_2 这个模型"),
     # 这条很关键：别让「测速第一名 global」被误当成 chirp_3 能用
     ("chirp_3", "global"): (False, "400：global 没有 chirp_3，chirp 系列只在 us / eu"),
+    ("chirp_3", "us-central1"): (False, "400：us-central1 没有 chirp_3，chirp 系列只在 us / eu"),
     ("chirp_2", "eu"): (False, "400：eu 也没有 chirp_2"),
     # 这三个区域连 Speech v2 服务都没部署，任何模型都 404
     ("chirp_3", "asia-east1"): (False, "404：台湾没有部署 Speech v2，不是权限问题"),
@@ -74,6 +75,15 @@ for _loc in _APAC:
 
 DEFAULT_MODEL = "chirp_3"
 DEFAULT_LOCATION = "us"
+
+# 各模型的默认兼容区域：切换模型而当前区域不兼容时，自动切到这里。
+RECOMMENDED_LOCATION: dict[str, str] = {
+    "chirp_3": "us",
+    "chirp_2": "us-central1",
+    "long": "global",
+    "short": "global",
+    "telephony": "global",
+}
 
 
 def label_of(value: str, table: list[tuple[str, str]]) -> str:
@@ -99,6 +109,13 @@ def check(model: str, location: str, language: str = "zh") -> tuple[bool | None,
         return None, "这个组合没实测过，可以试，报错会显示具体原因"
     ok, note = hit
     return ok, note
+
+
+def compatible_location(model: str, current: str, language: str = "zh") -> str:
+    """切换模型时返回兼容区域：当前区域已确认可用则保持不变，否则切到推荐区域。"""
+    if current and check(model, current, language)[0] is True:
+        return current
+    return RECOMMENDED_LOCATION.get(model, current or DEFAULT_LOCATION)
 
 
 def suggest(model: str, location: str) -> str:

@@ -278,7 +278,7 @@ def test_google_sends_two_stable_words_before_an_unfinished_tail():
 
 
 def test_google_multi_unit_caption_backfills_closed_revised_and_late_final_units():
-    """Google 多块段的前序句块（含改写与跨段迟到真定稿）必须补进 backlog；非 Google 不走此路径。"""
+    """Google 中文流式前序句块（含改写）须补进 backlog，真定稿后清空残余交主队列；英文迟到多块真定稿仍补齐；非 Google 不走此路径。"""
     eng = _engine(interval_s=0.0)
     eng.cfg.asr.provider = "google"
     eng.cfg.google.model = "long"
@@ -304,20 +304,46 @@ def test_google_multi_unit_caption_backfills_closed_revised_and_late_final_units
             # 2) 模拟第 1 块中途被 Google 改字 → 必须重新补进 backlog
             u0_fixed = "我让你看尽这个世界所有丑恶的部分，你会想要跳楼，"
             eng._offer_live_caption(Event("partial", 1, u0_fixed + u1, meta={"vid": 2}))
-        elif len(sent) == 4:
-            # 3) 第 2 段已开口后，第 1 段的迟到多块真定稿到达 → 仍须补齐改写后的句块，不丢弃
-            eng._offer_live_caption(Event("partial", 2, "下一段已经开始说了", meta={"vid": 1}))
-            u0_final = "我让你看尽这个世界所有丑恶的部分，你会想要跳楼，"
-            u1_final = "如果让你挑选你觉得最值得奋斗的部分。"
-            eng._offer_live_caption(Event("final", 1, u0_final + u1_final, meta={"vid": 3, "rev": 2}))
-        elif len(sent) >= 6:
+        elif len(sent) >= 4:
+            # 3) 中译英真定稿由主翻译队列整行一次完成，同时清掉旧行残余句块任务
+            eng._offer_live_caption(Event("final", 1, u0 + u1, meta={"vid": 3, "rev": 2}))
             eng._live_caption_done = True
 
     eng._read_live_caption = read
     eng._live_caption_loop()
     assert (1, 0, u0, True) in sent
     assert (1, 0, "我让你看尽这个世界所有丑恶的部分，你会想要跳楼，", True) in sent
-    assert (1, 1, "如果让你挑选你觉得最值得奋斗的部分。", True) in sent
+    assert not eng._live_caption_backlog
+    assert eng._live_caption_job is None
+
+    # 英译中审计路径迟到多块真定稿交主队列收敛，不再回塞 backlog 与主队列打架；
+    # 非审计 backfill 路径（如 Gemini ja -> zh）迟到多块真定稿仍补进 backlog。
+    eng_en = _engine(interval_s=0.0)
+    eng_en.cfg.asr.provider = "google"
+    eng_en.cfg.google.language = "en"
+    eng_en.cfg.mt.provider = "deepseek"
+    eng_en.cfg.mt.source_lang, eng_en.cfg.mt.target_lang = "en", "zh"
+    eng_en._live_caption_done = False
+    eng_en._offer_live_caption(Event("partial", 2, "Next sentence started.", meta={"vid": 1}))
+    eng_en._offer_live_caption(Event(
+        "final", 1,
+        "First sentence done. Second sentence done. Third sentence done.",
+        meta={"vid": 2, "rev": 1},
+    ))
+    assert not eng_en._live_caption_backlog
+
+    eng_ja = _engine(interval_s=0.0)
+    eng_ja.cfg.asr.provider = "gemini_transcribe"
+    eng_ja.cfg.mt.provider = "deepseek"
+    eng_ja.cfg.mt.source_lang, eng_ja.cfg.mt.target_lang = "ja", "zh"
+    eng_ja._live_caption_done = False
+    eng_ja._offer_live_caption(Event("partial", 2, "次の文が始まりました。", meta={"vid": 1}))
+    eng_ja._offer_live_caption(Event(
+        "final", 1,
+        "最初の文です。二番目の文です。",
+        meta={"vid": 2, "rev": 1},
+    ))
+    assert len(eng_ja._live_caption_backlog) == 2
 
     # 隔离校验：非 Google（如火山）完全不写 _live_caption_backlog
     volc = _engine()
@@ -356,3 +382,169 @@ def test_preview_baseline_is_per_row():
     eng = _engine()
     assert not eng._preview_regressed(7, "压力正在上升")
     assert not eng._preview_regressed(8, "气压")
+
+
+def test_chirp3_confirmed_chunk_skips_stable_prefix_in_provisional_and_caption():
+    eng = _engine()
+    eng.cfg.asr.provider = "google"
+    eng.cfg.google.model = "chirp_3"
+    eng.cfg.mode = "interp"
+    eng.cfg.mt.source_lang = "zh"
+    eng.cfg.mt.target_lang = "en"
+
+    class _FakeChirp3:
+        def is_turn_confirmed(self, seg_id: int) -> bool:
+            return seg_id == 1
+
+    eng._asr = _FakeChirp3()
+    seg = _seg(seg_id=1, text="我们都知道,就是说 A 股它", t_onset=0.0)
+    eng._maybe_provisional(seg, now=1.0)
+    assert eng._mtq.qsize() == 1
+    queued = eng._mtq.queue[0]
+    assert queued[1] == "我们都知道,就是说 A 股它"
+
+    # 英译中：云端已确认片段或句末标点结束时不再被 stable_prefix / open_tail 砍掉末尾词
+    eng_en = _engine()
+    eng_en.cfg.asr.provider = "google"
+    eng_en.cfg.google.model = "chirp_3"
+    eng_en.cfg.mode = "interp"
+    eng_en.cfg.mt.source_lang = "en"
+    eng_en.cfg.mt.target_lang = "zh"
+    eng_en._live_caption_done = False
+    eng_en._asr = _FakeChirp3()
+    eng_en._offer_live_caption(
+        Event("partial", text="Can I ask about China?", seg_id=1, meta={"seg": 1, "rev": 0, "vid": 1})
+    )
+    assert eng_en._live_caption_job is not None
+    assert eng_en._live_caption_job.source == "Can I ask about China?"
+
+    # 若既未 is_final 确认也没有句末标点，仍走原有 stable_prefix 去尾词防抖
+    class _UnconfirmedChirp3:
+        def is_turn_confirmed(self, seg_id: int) -> bool:
+            return False
+
+    eng_en._asr = _UnconfirmedChirp3()
+    eng_en._offer_live_caption(
+        Event("partial", text="Can I ask about", seg_id=2, meta={"seg": 2, "rev": 0, "vid": 1})
+    )
+    assert eng_en._live_caption_job is not None
+    assert eng_en._live_caption_job.source == "Can I ask"
+
+
+def test_chirp3_live_caption_skips_placeholder_and_preserves_en_pair():
+    # 1. en->zh：placeholder final 不进 live_caption；单句真 final 保留 PairedCaptions；多句仍进 backlog
+    eng = _engine()
+    eng.cfg.asr.provider = "google"
+    eng.cfg.google.model = "chirp_3"
+    eng.cfg.mode = "interp"
+    eng.cfg.mt.source_lang = "en"
+    eng.cfg.mt.target_lang = "zh"
+    eng._live_caption_done = False
+
+    eng._offer_live_caption(
+        Event("final", text="First sentence.", seg_id=1, meta={"seg": 1, "rev": 1, "vid": 1, "placeholder": True})
+    )
+    assert eng._live_caption_job is None
+
+    eng._offer_live_caption(
+        Event(
+            "final",
+            text="Second sentence.",
+            seg_id=2,
+            meta={"seg": 2, "rev": 1, "vid": 1, "caption_previous": (1, "First sentence.")},
+        )
+    )
+    assert eng._live_caption_job is not None
+    assert eng._live_caption_job.previous == (1, "First sentence.")
+
+    eng._offer_live_caption(
+        Event(
+            "final",
+            text="First sentence here. Second sentence here. Third sentence here.",
+            seg_id=3,
+            meta={"seg": 3, "rev": 2, "vid": 1},
+        )
+    )
+    assert len(eng._live_caption_backlog) == 2
+
+    # 2. zh->en (audited_zh)：单句真 final 清掉同行旧草稿任务并不再重投同句 _live_caption_job
+    eng_zh = _engine()
+    eng_zh.cfg.asr.provider = "google"
+    eng_zh.cfg.google.model = "chirp_3"
+    eng_zh.cfg.mode = "interp"
+    eng_zh.cfg.mt.provider = "deepseek"
+    eng_zh.cfg.mt.source_lang = "zh"
+    eng_zh.cfg.mt.target_lang = "en"
+    eng_zh._live_caption_done = False
+
+    eng_zh._offer_live_caption(
+        Event("partial", text="今天上午我们讨论三个问题", seg_id=1, meta={"seg": 1, "rev": 0, "vid": 1})
+    )
+    assert eng_zh._live_caption_job is not None
+    eng_zh._offer_live_caption(
+        Event("final", text="今天上午我们讨论三个问题。", seg_id=1, meta={"seg": 1, "rev": 2, "vid": 2})
+    )
+    assert eng_zh._live_caption_job is None
+    assert not eng_zh._live_caption_backlog
+
+
+def test_chirp3_zh_server_turn_skips_redundant_partial_and_streams_single_final():
+    import numpy as np
+
+    cfg = AppConfig()
+    cfg.asr.provider = "google"
+    cfg.google.model = "chirp_3"
+    cfg.google.language = "zh"
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    cfg.mt.source_lang = "zh"
+    cfg.mt.target_lang = "en"
+
+    seen: list[Event] = []
+    eng = Engine(cfg, seen.append)
+    eng._provisional_on = True
+    eng._mtq = queue.Queue(maxsize=12)
+
+    class _ReadySrvAsr:
+        uses_server_turns = True
+        keep_server_turn_open = True
+        last_decode_ms = 10.0
+
+        def accept(self, _pcm):
+            return "谎言是犯罪的手段。"
+
+        def take_sentence_flag(self):
+            return True
+
+    eng._asr = _ReadySrvAsr()
+    seg = _seg(seg_id=1, text="", t_onset=0.0)
+    eng._seg = seg
+    eng._feed(np.zeros(320, dtype=np.float32), 0.0, 1.0)
+    # 整句已就绪时跳过瞬态 partial，不与随后的 final 并发重译
+    assert not any(e.kind == "partial" for e in seen)
+    assert seg.text == "谎言是犯罪的手段。"
+
+    # 单句无草稿终译走流式预览
+    streamed = []
+
+    class _StreamMt:
+        name = "deepseek"
+        streaming = True
+        supports_context = True
+
+        def translate_stream(self, text, context=None, *, on_progress=None, terms=None, read_timeout_s=None):
+            streamed.append(text)
+            if on_progress:
+                on_progress("Lies are")
+            return "Lies are the means of crime."
+
+        def translate(self, text, context=None):
+            raise AssertionError("single-sentence chirp_3 zh final should stream")
+
+    eng._mt = _StreamMt()
+    eng._translate = True
+    eng._book.get(1).apply_source("谎言是犯罪的手段。")
+    eng._execute_mt((1, "谎言是犯罪的手段。", False, 1.0, 1, 1, None), captioned=True)
+    assert streamed == ["谎言是犯罪的手段。"]
+    assert any(e.kind == "draft_translation" and e.meta.get("stream_preview") for e in seen)
+    assert any(e.kind == "translation" and e.text == "Lies are the means of crime." for e in seen)

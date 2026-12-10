@@ -7,7 +7,9 @@ from typing import NamedTuple
 
 from PySide6.QtCore import QTimer
 
-from ..capabilities import has_builtin_translation
+from ..capabilities import (
+    has_builtin_translation, uses_caption_en_audit, uses_caption_zh_audit, uses_reading_first_mai_zh,
+)
 from ..config import AppConfig
 from ..events import Event
 from ..subtitle import (caption_unit_sentences, chain_text, ends_with_sentence, group_pairs,
@@ -117,14 +119,16 @@ class DraftHandoff:
         self.view = weakref.ref(view)
         self.timers = {}
 
-    def arm(self, row):
+    def arm(self, row, *, reset: bool = False, timeout_ms: int = 2000):
         if row in self.timers:
+            if reset:
+                self.timers[row].start(timeout_ms)
             return
         timer = QTimer(self.view())
         timer.setSingleShot(True)
         timer.timeout.connect(lambda: self.expire(row))
         self.timers[row] = timer
-        timer.start(2000)
+        timer.start(timeout_ms)
 
     def expire(self, row):
         self.drop(row)
@@ -247,6 +251,10 @@ def local_caption_groups(source: str, covered: str, target: str, draft: bool,
                          preview: Event | None, confirmed: str | None = None,
                          cfg: AppConfig | None = None) -> tuple[list[str], list[str], bool]:
     sources, targets, draft = _local_caption_groups(source, covered, target, draft, preview, confirmed)
+    if uses_reading_first_mai_zh(cfg):
+        t_src = (source or "").strip()
+        merged_dst = " ".join(part.strip() for part in targets if part and part.strip())
+        return ([t_src] if t_src else []), ([merged_dst] if merged_dst else []), draft
     # 英文两句一块（`caption_unit_sentences`）：本地 MT 这条链路不走
     # `live_caption_units`，块边界原来就是逐句的 `split_sentences`，
     # 一句话一块同样会"滚太快"——上一句还没读完就被下一句顶走。
@@ -342,10 +350,17 @@ def caption_target(cfg: AppConfig, index: int, source: str, target: str, draft: 
 def exact_caption_targets(
     cfg: AppConfig, covered_units: list[str], dst: str, *, partial: bool = False
 ) -> list[str]:
-    """按句块通道对齐整行译文；Gemini 多块合句时宁可保留逐块终译，不做比例硬切。"""
+    """按句块通道对齐整行译文；存在逗号切块或 Gemini 多块合句时拒绝错位假对齐。"""
     if not covered_units or not dst.strip():
         return []
-    if len(covered_units) > 1 and cfg.asr.provider == "gemini_transcribe":
+    if len(covered_units) > 1 and uses_caption_zh_audit(cfg):
+        # 逗号切出的中文流式块并非真实句界：不能把英文句末标点硬贴到中文逗号上，
+        # 否则前一块中段译文会错位跳进下一块（由自然句界回落逻辑整句 1 对 1 收口）。
+        if any(not ends_with_sentence(unit) for unit in covered_units[:-1]):
+            return []
+    if len(covered_units) > 1 and (
+        cfg.asr.provider == "gemini_transcribe" or uses_caption_en_audit(cfg)
+    ):
         counts = [max(1, len(split_sentences(unit))) for unit in covered_units]
         if len(split_sentences(dst)) != sum(counts):
             return []

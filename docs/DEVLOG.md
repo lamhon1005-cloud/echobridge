@@ -1,4 +1,130 @@
-# DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-08）
+# DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-10）
+
+## 2026-12-10 · 中英双向同传整改：英译中不再卡「…」，中译英低音量不再憋行
+
+- **英译中（Azure MAI / 千问 3.1 / Gemini / Google）**：悬浮字幕条的长段终译不再被合句/拆句误判而永久卡在「…」，主面板不再出现拉链错位和残字；识别器改字时译文不再整行闪白回退。Gemini 智能整理（SMART）模式被服务端吞掉的整段尾句会自动捞回，Google 英文不再跨段硬劈短语，千问英文不再憋满 30 秒才出一行。实测 8 路（财经 90 秒 × 4 家 + 医学 60 秒 × 4 家）零漏译、零回退、双窗口零差异。
+- **中译英（千问 3.1 / Google Chirp 3 / Gemini / Azure MAI）**：系统音量偏低（-18 ~ -26 dB）时不再丢标点、憋十几秒才吐字，现在每 1.2–3.8 秒逐句出字。行长更均匀（172 秒辩论素材由 8 行变 31 行），行首字到译文的中位延迟由 1140 ms 降到 393 ms，译文不再闪退成 1–2 个词。
+- **设置页**：切换 Google 模型时若当前区域不兼容，会自动切到可用区域并提示；各模型/区域的可用性与首句耗时说明按实测更新，默认模型改为 Chir 3（us 区域）。Gemini 智能整理模式补充「多说话人快切时可能精简过渡句」的提示。
+- **字幕条**：幕帘过渡放慢到 720 ms，草稿译文与终译同色，翻页时不再因颜色跳变分神。
+- **诊断**：中英双向的句块同传会写逐版本对账日志（`mai-mt` / `gemini-mt` / `google-mt` / `qwen-mt`），排查漏译或错位时可直接对照原文版本与译文。
+- 全量测试 1238 项通过、2 项预期失败；界面快速回归 39 项中通过 38 项、0 失败、跳过在线端到端 1 项。
+
+## 2026-12-10 · 推荐清单英译中（en→zh）全链路整改（阶段 1 T1+T2 / 阶段 2 T3+T4+T6 / T5 Qwen 英文软切）
+
+- 背景与目标：针对 `en-fin-110s.wav` 90 秒 5 路回归暴露出的英译中共性痛点（Azure MAI / Qwen 3.1 悬浮条长段终译被拒永久卡 `…` 与主面板拉链错位/残字 `"行。"`、Gemini / Google 定稿改写整行闪白回退 `…`、Gemini `SMART` 服务端吞段 145 字符、Google `chirp_3` 英文跨段硬劈短语、Qwen 3.1 英文 30 秒憋行），新增严格隔离的 `uses_caption_en_audit(cfg)` 门控（零影响中译英 5 项既有门控与非目标路径），分阶段落地 T1–T6。
+- 阶段 1（T1 + T2 · 调度与双窗口层）：
+  - [`capabilities.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/capabilities.py)：扩展 `uses_live_caption_units(cfg)` 覆盖 `azure_mai_sdk` 与 `qwen_cloud_asr` 的 `en -> 非en`（搭配 `deepseek`/`tencent_mt`）；新增独立门控 `uses_caption_en_audit(cfg)` 限定推荐清单 4 家英译中句块同传。
+  - [`engine.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/engine.py)：统一 `_uses_caption_backfill()`；为 `uses_caption_en_audit` 开启 2 路并发句块通道 + `(row, index)` 防同块并发锁、同块英文增量防闪改节流（新增 ≥15 字符或新句末标点且 ≥0.8s）、定稿收敛残余句块（保留 `caption_previous` 跨行双句配对）、主队列 `_resolve_en_caption_final()`（全块命中缓存 0ms 晋升、多块缺 ≤2 块时仅补齐缺失块并按块 `caption_committed=True` 落定）；同步预留 `chirp_3` 单块流式首字预览与 Qwen 英文 `held_qwen` 契约。
+  - [`ui/caption.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/caption.py) / [`ui/overlay.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/overlay.py) / [`ui/panel.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/panel.py)：解除悬浮条终译因英中合/拆句被误杀的拦截；扩展 `exact_caption_targets()` 句数校验至 `uses_caption_en_audit`，全块 committed 时保留逐块精准译文并关闭无原文兜底大块，未全块 committed 时双窗口 1 对 1 收敛；接入 `DraftHandoff` 改写/定稿暂留旧译（修订窗 2200ms / 定稿窗 2600ms + 暂留期屏蔽 `< 75%` 短流式预览破锁）、终译留读、缩块槽位交接与超长终译缩字。
+- 阶段 2（T3 + T4 + T6 · Google 与 Gemini 专项）：
+  - [`asr/google_grpc.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/asr/google_grpc.py)：拆分 `_is_zh_chirp3()` / `_is_en_chirp3()` / `_is_continuous_chirp3()`，为英文 `chirp_3` 接入 `_SpeechConditioner` 慢释放 AGC 与单流连续回合制（严格不进入中文标点规范与中文悬空词表）；新增 `_split_en_sentences()`、`_should_commit_en_final()`（2 句或单句 ≥110 字符强句末收口，静音 1.4s / 活跃 8.0s 兜底且优先切闭合句不劈尾半句）与 `_split_en_burst()`（≥3 句按 2 句拆组并 350ms 节流递进）。
+  - [`asr/gemini_transcribe.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/asr/gemini_transcribe.py) / [`ui/settings.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/settings.py)：新增 `_fix_latin_punct_spacing()` 修复 `VERBATIM` 拉丁标点粘连（如 `bearish?are` / `amazing.We`，排除 URL/小数/缩写）；新增 `SMART` 模式 `_recover_smart_swallowed_tail()` 反吞段守卫（记录话轮 `_turn_peak_interim` 与 `_awaiting_peaks`，共享锚块对齐捞回服务端静默丢弃的整段尾句并设 `_smart_recovered_tail` 防重锚点）；设置页补充 `SMART` 精简过渡句提示。
+  - [`ui/google_options.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/google_options.py) / [`config.example.json`](file:///f:/Agentwork/itour%20rea/echobridge/config.example.json)：`config.example.json` Google 默认切回 `chirp_3@us`，`("long", "global")` 补充英文精度提示。
+- 阶段 3（T5 · Qwen 3.1 英文安全软切）：
+  - [`asr/qwen_cloud_asr.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/asr/qwen_cloud_asr.py)：新增与 `_zh_soft_cut` 物理隔离的 `_en_soft_cut`（`_find_en_cut_candidate()` 按英文完整 2 句 + 20 字符尾缓冲安全软切，避开 `ABBREV`/未闭合引号/悬空尾词，`_realign_en_consumed()` 小写骨架锚点重对齐，复用无回退显示锁 `is_turn_held()` + `min_pos`）。
+- 验证：
+  - 新增 [`tests/test_en_caption_audit.py`](file:///f:/Agentwork/itour%20rea/echobridge/tests/test_en_caption_audit.py)、[`tests/test_google_en_continuous.py`](file:///f:/Agentwork/itour%20rea/echobridge/tests/test_google_en_continuous.py)、[`tests/test_qwen_en_soft_cut.py`](file:///f:/Agentwork/itour%20rea/echobridge/tests/test_qwen_en_soft_cut.py) 及 Gemini T4 专项测试；全量 `pytest tests -q` **1234 passed, 2 xfailed**，`tools/regress_all.py --quick` **38 通过 / 0 失败 / 1 跳过**。
+  - 真实在线端到端双窗口验收（`en-fin-110s.wav` 前 90s × 4 家 + 跨素材 `en-med-120s.wav` 前 60s × 4 家，合计 8 路，证据位于 `_artifacts/evidence/en-zh-reg-dec10/`）：
+    - **8/8 路全部达成**：`errors=0`、`drain_ok=True`、主面板与悬浮条 `missing_dst=0` / `still_draft=0` / `orphan_dst=0`、双窗口内容差异 `0`、`ph_regress=0`（零回退 `…`）、`backsteps=0`。
+    - **`en-fin-110s` 前 90s 核心提升**：
+      - **Gemini 3.5 (`SMART`)**：总词数 `250 → 285`、18 项语义锚点 `14/18 → 17/18`（完整捞回被吞的 3 句 145 字符）、`ph_regress 4 → 0`、`premature_evict 1 → 0`、首译 P50 `2598 → 1354ms`、闪改 `19.5 → 12.0 次/行`。
+      - **Azure MAI (`eastus2`)**：悬浮条缺译/草稿 `2/3 → 0/0`、主面板 `0 拉链错位`、首译 P50 `2300 → 1257ms`、终译 P50/Max `1031/3012 → 733/1134ms`、`premature_evict 1 → 0`。
+      - **Qwen 3.1 (`beijing`)**：`4 行 → 14 行`（P50=25 词均匀软切）、悬浮条缺译/草稿 `3/8 → 0/0`、主面板 `0 断字错位`、首译 P50 `1213 → 851ms`、终译 P50 `733 → 583ms`、闪改 `14.0 → 2.64 次/行`、`ph_regress 1 → 0`。
+      - **Google (`chirp_3@us`)**：`6 行 → 11 行`（0 跨段硬劈短语）、`ph_regress 2 → 0`、闪改 `2.5 → 0.91 次/行`、最大间隔 `6.38 → 5.54s`（无气口连讲英文下 5s 级间隔属服务端固有帧周期）。
+    - **`en-med-120s` 前 60s 跨素材抽检（4 家）**：4/4 路全部 `premature_evict=0`、`ph_regress=0`、`missing_dst=0`、`still_draft=0`、`real_parity_diffs=0`（MAI 闪改 4.0 次/行、Qwen 3.14 次/行、Google `chirp_3` 1.0 次/行）。
+    - **Gemini 暂停/长段定稿防巨块坍缩补强**：放宽 `_resolve_en_caption_final()` 至 16 块（缺失 ≥3 块时 3 路并发补译并逐块 `caption_committed=True`），`overlay.py` / `panel.py` 严禁将 ≥3 块或 >260 字符长段坍缩合并成单块 `[src] -> [dst]`，`gemini_transcribe.py` 规整 `SMART` 段落换行、增加 650 字句末优先软上限与反吞段实词重叠防误触守卫；`v4_gemini_en_zh` 90s 实测 `seg=4` 由 1 个 805 字符巨块恢复为 7 个 1–2 句独立小块（总 15/15 块双窗口 100% 一致，0 缺译/0 回退 `…`），全量单测 `1236 passed, 2 xfailed`。
+    - **Google 英文分句专项修复（`long@global` + `chirp_3@us`）**：`google_grpc.py` 将英文 `long` 切入单流连续模式 + 英文 2 句安全软切（30 字符尾缓冲 + 双包标点骨架稳定确认 + `is_turn_held()` 无回退显示锁 + 最近邻骨架重对齐，同步修复 `qwen_cloud_asr.py` 重复短语锚点匹配），彻底消除 24–27 秒憋行与强关流劈词；修复英文 `_split_en_sentences` / `_split_en_burst` 对口语合法句尾 `that.`/`on.`/`by.` 误判及超长双句拆分、拦截 `Are we just?` / `happening in.` / `arteries. decreasing` 等假句界并新增 `_join_en_final()` 跨片漏句号补全；90s 实测 `long@global` 由 3 行（405–509 字）优化为 **14 行（P50=20 词、0 劈词、首/终译 P50=512ms、闪改 14.3→4.86 次/行）**，`chirp_3@us` 优化为 **15 行（P50=20 词、最大 183 字、首译 P50=430ms、闪改 1.0 次/行）**，双路双窗口 12/12 块全终稿 0 差异，全量单测 `1238 passed, 2 xfailed`。
+
+## 2026-12-10 · 千问 3.1（`qwen_cloud_asr`）中译英三层移植与二轮体感优化（电平调理、无回退均匀软切、双槽提速与防闪改）
+
+- 改前与实测审校（172s 辩论基线 + `20:02:12` 实测日志 `qwen-mt-20261210-200212` + 5 路服务端参数探针 + 46s 低音量对照探针）：
+  - **服务端 30 秒硬切与低电平丢标点**：连续快语速无 800 ms 停顿时，服务端憋满 30.0 s 才发 `sentence_end=True`（172s 仅出 8 行，4 行 142–162 字；`max_sentence_silence=400` / `semantic_punctuation_enabled=True` / `multi_threshold_mode_enabled=True` 均仍憋 30.0 s）；更关键的是 Windows WASAPI 环回常见 `-18~-24 dB` 低音量会让千问 3.1 丢失内部标点并合并出 104 字无标点长串（46s 对照探针：`-24 dB` 仅 14 个标点且把「取景」错听成「取己」，经 `_SpeechConditioner` 慢释放 AGC 调理后恢复 25 个标点与完整词准，与 `0 dB` 一致）。
+  - **译文慢、行长不均与回退闪现四重根因**：(1) 改前未走句块独立通道，144 次整行草稿（10,040 字）将终译主队列堵到 P95 `2281.5 ms`；(2) 一轮软切等待 18 字尾缓冲期间把后句提前暴露在旧行末尾，切出时旧行回缩并让后句在新行以 `…` 重生（11 次原文回退）；(3) 单线程句块通道被旧行 1.5–2.0 s 在途请求阻塞、每增 3–4 字频繁重造句、`，→。` 标点微调未命中缓存导致同文重译 2–3 次，且主队列抖动时有效前缀草稿被 `caption_drop_stale` 误弃；(4) `DraftHandoff` 暂留旧译期间被新版流式预览刚吐出的前 1–2 个词（如 `'He'`/`'Turn'`）过早解除，造成完整译文闪退变短。
+- 改动与严格隔离约束（零影响英译中、粤语、纯识别、本地 `llamacpp` 及 MAI/Gemini/Google/火山）：
+  - 识别层（[`asr/qwen_cloud_asr.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/asr/qwen_cloud_asr.py)）：仅在 `zh -> 非zh` 同传启用 `_SpeechConditioner` 慢释放 AGC 电平调理（仅作用于上行音频副本，不碰本地 VAD）、三级均匀安全软切（强句末 ≥16 字尾缓冲 8/6 字、安全逗号 26–42 字避悬空连词/引语词、极端无标点 ≥52 字 ICU 词界兜底）、尾部骨架锚点重对齐（`_realign_consumed`）及**无回退显示锁（`is_turn_held()` + `min_pos` 单调守卫）**，候选切点处锁定当前行显示并禁止倒切已上屏字数。
+  - 调度与对账层（[`capabilities.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/capabilities.py) / [`subtitle.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/subtitle.py) / [`engine.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/engine.py)）：新增严格隔离的 `uses_qwen_zh_audit()` 接入 `uses_live_caption_units()`、`uses_caption_zh_audit()`、中文逗号/无标点 ICU 单调切块与 `qwen-mt-*.jsonl` 逐版本对账；为千问 3.1 中译英开启 **2 路并发句块通道**（按 `(row, index)` 防同块并发、消除旧行阻塞新行首译）、首译 0 ms 免等快车道（6 字防抖，候选锁定态 `is_turn_held()` 不剥尾 2 字）、同块增量防闪改节流（+10 字或分句标点 +6 字且 ≥0.85s）、`same_phrase` 忽略标点微调缓存复用、**主队列终译 0 ms 缓存晋升**（无术语表且 1–2 块已完整译出时零调用直接晋升，不重造句不闪改）以及主队列在途期间的迟到有效前缀草稿抢救；无草稿真定稿（≤2 块）开启 `translate_stream()` 流式首字预览。
+  - 显示层（[`ui/overlay.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/overlay.py) / [`ui/panel.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/panel.py)）：复用 `uses_caption_zh_audit()` 全部绘制能力与多句终译 1 对 1 收敛；千问 3.1 中译英 `partial` 改字 `DraftHandoff` 保护窗设 `3000 ms`，并在暂留旧译期间屏蔽长度 `< 75%` 的短流式预览过早破锁，消除整句译文闪退成 1–2 词的现象。
+- 验证：
+  - 172s 中文辩论 `zh-jiebian test.wav`（`qwen_cloud_asr + deepseek`）：入行从 8 行（35–162 字）→ 19 行（22–95 字）优化为 **31 行（15–47 字，P25=19 / P50=29 / P75=32）**；软切原文回退从 11 次降至 **0 次**；行首字到首译体感延迟 P50 从 1140.8 ms 降至 **393.0 ms**（句块排队 P50 **0.1 ms** / P95 **31.2 ms**，过期丢弃 **0**，**15/31 行终译 0 ms 缓存晋升**）；终译主队列等待 P50/P95 从 977.4 / 2281.5 ms 降至 **6.8 / 10.1 ms**；悬浮条每行非前缀闪改从 4.47 次降至 **2.13 次**；实时阶段主面板 **31/31**、悬浮条 **31/31**、回退 `…` **0 次**、回跳 **0 次**；Windows / 离屏双平台终版重放均 **31/31**、悬浮条首译 P50 均 **1 ms**（Windows P95 **167 ms**）。
+  - 60s `-24 dB` 低音量快语速环回段（`zh-jiebian` 94–154s）：从 104 字无标点一整坨恢复为 **12 行（16–41 字，P50=28）**、标点词准完整、首字到首译 P50 **329.4 ms**、**7/12 行 0 ms 缓存晋升**、双窗口 **12/12**、回退 `…` **0 次**。
+  - 60s 中文财经 `zh-fin-120s.wav`：**11 行（18–46 字，P50=32）**、原文回退 **0 次**、首字到首译 P50 **479.0 ms**、**5/11 行 0 ms 缓存晋升**、双窗口 **11/11**、回退 `…` **0 次**。
+  - 9 条非目标路径隔离快照逐字节一致；[`tests/test_qwen_zh_audit.py`](file:///f:/Agentwork/itour%20rea/echobridge/tests/test_qwen_zh_audit.py) 10 项专项单测全通过，全量 `pytest tests -q` **1216 passed, 2 xfailed**，`tools/regress_all.py --quick` **38 通过 / 0 失败 / 1 跳过**。证据与三阶段对比详见工作区 `_artifacts/evidence/qwen31-zh-dec10/逐行绘制验收.md`。
+
+## 2026-12-10 · Google `chirp_3@us` 中译英二次审校与连续流回合制重构（去空白卡顿、去重复送译与消除 `…`/孤立块）
+
+- 复盘与根因审校（对照实测日志 `google-mt-20261210-181636`、`latency_20261210.csv` 与原包 gRPC 抓包）：
+  - **强套 `independent_segments=True` 是最大根因**：`chirp_3` 是服务端断句（`SUPERSHORT` 连续流下每 1.2–2.8s 稳定出完整 `is_final`，尾延仅 0.8–1.1s），却沿用了给 `long` 写的 6–12s 本地切段重开 RPC 逻辑；实测导致环回连续讲话 10–14s 无 partial/草稿、每段切流冷启与关流等待多出 1.5–2.3s、词中/复合词被硬劈（`"好,我们先来。/要全场"`、`"市场/评论的朋友"`）及跨缝丢句（`"可是"`、`"会不会有仇恨？"`）。
+  - **翻译调度两处重译与误杀**：`confirmed_chirp3` 已将完整句送 `caption_mt(committed=False)`，随后新句到来又以相同原文重发 `committed=True`，同一句调两次 DeepSeek 且阻塞下一块 500–1000ms；同时 `placeholder=True` 抬升 `line.rev=1` 触发 `line.rev > job.rev` 误杀在途 `rev=0` 草稿（`caption_drop_stale`）；单句直出真定稿走 `allow_stream=False` 损失首字流式预览。
+  - **双窗口多句终译对齐崩溃**：单行塞入 3–4 句中文经 DeepSeek 自然合句/拆句后句数不等（如 4 句→3 句、3 句→4 句），`exact_caption_targets()` 返回空表导致未提交块全部落成 `…` 并在尾部追加空原文重复整行块；此外 `chirp_3` 中文输出混杂半角 `,`/`?`。
+- 改动与隔离约束：
+  - [`google_grpc.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/asr/google_grpc.py)：
+    - 仅对 `chirp_3` 中文（`cmn-Hans-CN` / `yue-Hant-HK`）切换单流连续回合制（`uses_server_turns=True`、`keep_server_turn_open=True`、`independent_segments=False`），`long` / `short` / 英文 `chirp_3` 与其余引擎保持原样。
+    - 新增 `_SpeechConditioner`（慢释放语音 AGC + 停顿期软向下扩展，目标 `-13 dBFS`、最大增益 `20×`，仅作用于送往 `chirp_3` 的音频副本不碰本地 VAD）：实测 Windows WASAPI 环回在常见 `-18 dB` / `-26 dB` 低系统音量及带底噪工况下，`chirp_3` 原先会因气口对比度不足憋满 12–17 秒才一次吐出 3–4 句；经电平调理后全工况恢复每 1.2–3.8 秒稳定逐句输出（注：实测 Google 内置 `DenoiserConfig` 会在掌声处产生幻觉并降低准确率，不启用）。
+    - 新增 `_split_zh_burst()` + `350 ms` 突发平滑节流：若极端无气口连说时单包仍包含 ≥2 句且 ≥26 字，按强句界拆分为单句回合（合并极短碎片），首句 0 ms 立即出、后续句间隔 350 ms 平滑递进并避开多余 `partial` 重译，消除同帧连砸 3–4 句。
+    - 新增 `_normalize_zh_punct()` 规范中文半角 `, ? ! ; :`（保留 `1,200`、`8.6%` 与纯英文）；新增 `_should_commit_zh_final()` 聚合无标点/悬空连词/极短碎片（如 `"整个"`、`"没有谎言。"`、`"所以呢，我刚才我们也讲，就说"`），活跃讲话期放宽聚合上限至 `5.8s`（大于 `chirp_3` 5s interim 周期），静音 `1.6s` 或 `notify_speech_end()` 立即收口；闲置 `4.0s` 自动收流、零静音不建流、260s 句界无缝轮换；修复 `long`/`short` 关流前 `pending_draft` 重复发 `source_final`。
+  - [`engine.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/engine.py)：
+    - `chirp_3` 连续流整句已就绪时跳过同帧瞬态 `partial`，避免 `_live_caption_loop` 与主队列并发重译；为单句无草稿的 `chirp_3` 中译英真定稿开启 `translate_stream()` 流式首字预览。
+    - 缓存 `audited_zh` 已投递句块译文，同文晋升 `committed=True` 零调用即时晋升；`line.placeholder=True` 期间不再因 `line.rev > job.rev` 误杀在途 `rev=0` 句块草稿；`long` 空文本慢出字在 `420ms` 清晰气口允许切段（非空悬空连词仍保 `720ms`）。
+  - [`panel.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/panel.py) / [`overlay.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/overlay.py)：Google 中译英整行终译出现句数不等时直接 1 对 1 整行收敛，消除残留 `…` 块与空原文重复兜底块；已有终译时 `stream_end` 不再多余挂起 `DraftHandoff`。
+- 验证：
+  - 单元测试 `pytest tests -q`：**1206 passed, 2 xfailed**（含新增连续流生命周期、语音 AGC/扩展与多句突发拆分、中文标点规范化、碎片聚合、缓存零调用晋升、placeholder 防误杀与双窗口 1 对 1 收敛专项测试）；界面快速回归 `tools/regress_all.py --quick`：**全部通过**。
+  - 低音量/带底噪环回 40s 专项端到端 + Qt 双窗口核验（`zh-jiebian test.wav`，全量 `errors=[]`、`drain_ok=True`、`panel_bad=0`、`ov_bad=0`）：
+    - `-18 dB` 环回：**15/15 行**，辩手每句间隔 `1.24–3.77 s`（改前 `12.86 s` 憋出 4 句），首字译文 `293–659 ms`；
+    - `-26 dB` 极低音量环回：**14/14 行**，每句间隔 `1.40–3.82 s`（改前 `17.19 s` 仅出 2 包）；
+    - `-18 dB + 底噪` 环回：**16/16 行**，每句间隔 `1.20–3.68 s`（改前 `13.05 s` 与 `11.73 s` 两次长卡顿）。
+  - 4 路真实在线端到端 + Qt 双窗口核验（全量 `errors=[]`、`drain_ok=True`、`panel_bad=0`、`ov_bad=0`）：
+    - `chirp_3@us` 中文辩论 60s（`zh-jiebian test.wav`）：`21/21` 行、`placeholders=0`、`caption_mt=6`（0 重复、`caption_drop_stale=0`）、主队列等待 P50 `5.4 ms` / 调用 P50 `624.2 ms`、流式首字 `323–605 ms`（长/聚合句提前 `0.4–5.0 s` 出草稿）、`drain_ms=855.4 ms`、零漏句零词中切断。
+    - `chirp_3@us` 中文财经 60s（`ch-金融.mp4` 60–120s）：`9/9` 行、`placeholders=0`、主队列等待 P50 `4.7 ms` / 调用 P50 `686.1 ms`、长独白提前 `9.1–11.1 s` 出实时草稿、复合词「市场评论的朋友」完整保留、`drain_ms=773.7 ms`。
+    - `long@global` 中文辩论 35s（`5/5` 行双窗口 `bad=0`）与 `chirp_3@us` 英译中 30s（`eng 金融.mp4`，`3/3` 行双句块 `bad=0`）隔离回归正常。
+
+## 2026-12-10 · Google Cloud Speech `chirp_3@us` 流式同传调优（预热去阻塞、`SUPERSHORT` 断句、跨片叠字消重与翻译衔接）
+
+- 现象与根因拆解（`test video/stage5_tts/_zh/00.wav`、多样本对照）：
+  - **冷启动多出 ~1.1s**：`GoogleGrpcAsr.warmup()` 原为空实现，OAuth2 Token 刷新（`2197.9 ms`）与代理 gRPC 通道建连（`388.8 ms`）延后至首段音频推流才触发，导致配置发出至首包音频入网阻塞 `833.2 ms`（Engine 冷启 `[partial]=3.721 s` vs 预热后 `2.601 s`）。此外预建流空喂 4s 静音会使 `SHORT` 首次出字退化至 `6.019 s`（保持 `independent_segments=True` 不空喂静音为 `2.323 s`），证实不能长期空流保活。
+  - **断句节奏与边界叠字**：`ENDPOINTING_SENSITIVITY_SHORT` 下 `chirp_3@us` 首次出字 `2.52–2.60 s`（中文财经 35s 首字达 `6.04 s`），且出现跨 `is_final` 片段音学边界叠字（`"北极星资本完成"` + `"成了 B 轮融资..."` → `"完成成了"`）；而 `SUPERSHORT` 首次出字 `2.31–2.42 s`（财经 35s `3.24 s`）、每 `1.5–2 s` 分段吐字。
+  - **翻译与字幕衔接摩擦**：`chirp_3` 以整段 `is_final=True` 为主、`is_final=False` 仅在连续无停顿 5s 节点偶发，原先一刀切套用 `stable_prefix()`/`open_tail` 会截断已确认尾词，且 `take_final()` 见 `partial==""` 过早领走半句或 `placeholder` 重复送译，触发同段多次整句重译。
+- 改动与隔离约束：
+  - [`google_grpc.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/asr/google_grpc.py)：
+    - 保留 `self._creds` 并实装并行非阻塞 `warmup()`（`_refresh_creds()` 与 `_ready_channel()` 后台线程并发预热，`join(timeout=3.5)`）。
+    - 仅在 `model == "chirp_3"` 时切换 `ENDPOINTING_SENSITIVITY_SUPERSHORT`（`long` / `short` 与 `short_mandarin` 策略保持原样）；将并发工作槽位放宽至 `range(4)`，关流宽限延至 `5.0 s`。
+    - 新增 ICU 词边界感知的 `_join_final()`（仅 `chirp_3` 启用），保守消去 1–2 字跨 `is_final` 边界音学叠字（如 `"完成"+"成了"`）与英文多词重叠，保留合法双字词边界（`"今天天气"`、`"中国国家"`）与句末标点后的说话人自然重说（`"500点左右。 500点左右。"`）。
+    - 新增 `fed_samples`、`is_turn_confirmed()` 与 `take_final()` 尾音保护（`chirp_3` 流未结束且无句末标点或 `tail_pending_s > 0.85 s` 时先返 `None` 等候后续定稿/关流）。
+  - [`engine.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/engine.py)：
+    - 新增 `_is_chirp3()` / `_is_chirp3_confirmed()`，在 `_maybe_provisional()` 与 `_offer_live_caption()` 对已 `is_final` 确认或带句末标点的文本跳过 `stable_prefix()` / `open_tail` 截尾（未确认且无标点仍保留原防抖）。
+    - `_offer_live_caption()` 跳过 `chirp_3` 占位 `final(placeholder=True)`；在 `audited_zh`（中译英）单句真 `final` 清空同行草稿交主翻译队列，同时保留 `en->zh` 跨行双句配对（`PairedCaptions`）与多句 backlog 补译。
+  - [`google_options.py`](file:///f:/Agentwork/itour%20rea/echobridge/src/echobridge/ui/google_options.py)：更新 `chirp_3` 及 `("chirp_3", "us")` 文案说明。
+  - [`test_partial_display.py`](file:///f:/Agentwork/itour%20rea/echobridge/tests/test_partial_display.py) / [`test_interim.py`](file:///f:/Agentwork/itour%20rea/echobridge/tests/test_interim.py)：新增 7 项 `chirp_3` 单元测试覆盖 `_join_final`、`_streaming_config(SUPERSHORT)`、`warmup`、`is_turn_confirmed`、`take_final` 尾音保护及引擎去截断/字幕衔接策略。
+- 验证：
+  - 音质与延迟对比（`SUPERSHORT` 20ms vs `SHORT` 20ms）：`ZH TTS 00-03` CER **1.90%** vs 5.71%；`EN TTS 00-03` WER **0.00%** vs 6.15%；`verify_phase3.py` 6 组实时链路（`ZH 00.wav` / `ZH TTS 00-03` / `EN TTS 00-03` / `ZH Debate 35s` / `ZH Fin 35s` / `EN Fin 35s`）全量 `errs=[]`、`drain_ok=True`、`multi_real_finals=0`（`ZH 00.wav` 首字 `2.14 s`、首条草稿 MT `2.67 s`、CER `0.00%`）。
+  - 60s 连续音频 `tools/bench_e2e.py`（DeepSeek MT）：`zh_fin_60s.wav`（zh→en）`rows=8/8`、`mt_submit=mt_publish=8`、0 失败、`R1_prefix_stable=1.0`、`L1_first_char_ms p50=3660.2`、`L3_minus_engine_ms p50=0.0`、`drain_ms=162.3`；`en_fin_60s.wav`（en→zh）`4/4` partial 行 `R1_prefix_stable p50=1.0`、`L3_minus_engine_ms p50=0.3`（注：非 ZH audit 路径停机哨兵仍带既有 `row=0 empty_text` 对账告警，本次未越界修改通用停机逻辑）。
+  - 回归：`pytest tests -q` **1200 passed, 2 xfailed**（基线 `1193 passed, 2 xfailed`）；`tools/regress_all.py --quick` 合计 39 项：**通过 38，失败 0，跳过 1**（云端联网项 `--quick` 跳过）。
+
+## 2026-12-10 · Google Cloud Speech 中译英三层移植（切段防悬空、版本对账与双窗口绘制）
+
+- 识别与切段层（`asr/google_grpc.py` / `engine.py`）：修正 Google 中文停顿判据中 `raw_text[-1:] in "。！？!?，；;,"` 恒真导致尾词保护失效的问题（Google `long` 会在每个 interim 末尾附带临时句号），改为剥离标点后检查悬空连词与引语词（`可是/但是/因为/所以/我问/对方说…`），仅在真正长停顿（≥720 ms）或 12 s 上限时切段；`google_grpc.py` 补充 `DeadlineExceeded` 瞬断重试。
+- 调度与对账层（`capabilities.py` / `metrics.py` / `engine.py`）：新增严格隔离的 `uses_google_zh_audit()`（限定 `google + deepseek/tencent_mt` 中译英，不触碰本地 `llamacpp`、英译中及其余引擎）与 `uses_caption_zh_audit()`，开启 `google-mt-*.jsonl` 逐版本与句块绘制对账；跳过 Google 占位 `final(placeholder=True)` 的瞬态句块入队，真定稿到达后清理当前及更早行残余句块任务交由主队列整行一次完成；主队列终译等待 P95 从 **14.2 ms 降至 10.0 ms**（最大从 **155.9 ms 降至 10.1 ms**），句块投递从 **175 次（committed 36）降至 140 次（committed 11）**，拦截 21 条过期草稿，`mt_fail` 从 1 归零。
+- 显示层（`ui/overlay.py` / `ui/panel.py` / `ui/caption.py`）：将 MAI/Gemini 的先测高再留读、720 ms 幕帘首译快路径、超长终译缩字与 `DraftHandoff`（含 Google 占位改写及 `stream_end` 暂留保护，且不阻断已有整行终译的语义反改）统一接入 `uses_caption_zh_audit()`；`exact_caption_targets()` 禁止把英文句末标点硬贴到中文逗号切块上（修复 Row 2/5/8/13/20 前块中段译文错位跳入下一块的问题），在并非全块均已提交终译时按自然句界回落 1 对 1 完整落位并交接缩块可见槽位；新增 `_fit_held_pair()` 在终译留读期间按剩余高度预算微缩旧行字号，使已入场新行保持同屏可见，消除缩块引发的自动跟随回跳。
+- 验证：同一段 172 秒 `zh-jiebian test.wav` 实时与双平台终版重放，Windows 字体主面板 **22/22**、悬浮条从 **21/22 升至 22/22**（离屏从 **16/22 升至 22/22**），悬浮条首译 P50 从 **70 ms 降至 3 ms**（离屏 **68 ms → 5 ms**），双平台已出译文回退 `…` 均归 **0**，自动跟随回跳均为 **0**；7 条非目标路径（MAI 中/英、Gemini 中/英、火山 中/英、Google 英译中）隔离快照逐字节一致；新增 `tests/test_google_zh_audit.py` 7 项专项回归测试，全量 pytest **1176 passed, 2 xfailed**。证据与逐行记录位于工作区 `_artifacts/evidence/google-zh-dec10/逐行绘制验收.md`。
+
+## 2026-12-10 · Gemini 中译英三层移植（SMART 防丢段、版本对账与双窗口绘制）
+
+- 识别层（`asr/gemini_transcribe.py`）：`SMART` 模式 `_smart_delta()` 新增尾部锚点与最后共享块边界匹配，修复累计全文回改早期单字或凝练旧段落导致 `len(full) < len(prev)` 时静默吞段的问题（172 秒中文辩论找回全部 3 个被吞整段、合计 200+ 字）；改用有界 FIFO `_awaiting` 队列取代 0.35 秒清除单槽位，防止「新话轮草稿先到、上一话轮定稿后到」错行归属或抹掉当前草稿；`_strip_prev_tail()` 剥离新话轮 `interim` 开头偶发回带的上一话轮句尾。
+- 调度与对账层（`capabilities.py` / `metrics.py` / `engine.py` / `ui/mt_paint_audit.py`）：新增 `uses_gemini_zh_audit()` 严格隔离 Gemini 中译英路径，开启 `gemini-mt-*.jsonl` 逐版本与句块绘制对账；主队列终译排队 P95 为 12.7–13.3 ms 无须拆队，定稿到达后清理当前及更早行句块通道残余任务（防止多块旧行串行补译饿死下一行首译），句块流式请求数从 139 降至 95（committed 从 57 降至 31），丢弃 15 条过期草稿，`mt_fail` 归零。
+- 显示层（`ui/overlay.py` / `ui/panel.py` / `ui/caption.py`）：复刻 MAI 的先测高再留读、720 ms 幕帘首译快路径、超长终译缩字与 `DraftHandoff` 改写暂留旧译；定稿整行终译按自然句界与中文逗号流式拆块 1 对 1 对齐（16/16 严格匹配），缩块合并时把可见槽位交接给合并后的新尾块。
+- 验证：同一段 172 秒 `zh-jiebian test.wav` 实时与离线双平台验证，Windows 字体组主面板 **16/16**、悬浮条 **16/16**，悬浮条首译 P50 从 **65 ms 降至 2 ms**，已出译文回退 `…` 从 **9 次降至 0 次**，自动跟随回跳 0 次；7 条非目标路径（含 MAI 中英、Google、火山与 Gemini 英译中）隔离快照完全一致；新增 6 项 Gemini 中译英专项回归测试，全量 pytest **1168 passed, 2 xfailed**。证据与逐行记录位于工作区 `_artifacts/evidence/gemini-zh-dec10/逐行绘制验收.md`。
+
+## 2026-12-10 · MAI 中文悬浮字幕终译绘制
+
+- 留读按窗口实际可容纳的行判断。旧行在限定时间内等待终译绘制；下一行已有译文时可开始幕帘。幕帘中的首译先占用本行已有的译文位置，离场副本保持原样。单条双语终稿超过高度预算时，按实际折行选择能容纳全文的最大字号，下一行及拉高窗口会重新按设定字号排版。
+- 同一段 27 行存档的 8 个普通遗漏行与第 8 行超长终译都恢复了跟随绘制。第 24 行首版在跟随中完整绘制，历史中错误归属的第二版可在回看中完整绘制。用原存档句子按 SDK 修正后的 24、25 行归属构造离线用例，逐行核对双窗口。证据位于工作区 `_artifacts/evidence/mai-overlay-dec09/逐行绘制验收.md`。
+
+## 2026-12-09 · MAI 中文终译调度、逐版本对账与软切
+
+- MAI 中文同传只保留当前显示行最新的待译草稿。单消费者先执行终译的实测中，累计 47.67 秒终译等待有 38.27 秒与在途草稿调用重叠。因此只有这一路使用 DeepSeek 时单独执行草稿。定稿保留原有版本替换、容量及排空机制，已经提交终稿的行拒绝迟到草稿。
+- 每场 MAI 中文在日志目录生成独立的 `mai-mt-*.jsonl`，记录后端、原文版本、任务等待和调用耗时、发布、失败及排空。GUI 记录两个窗口译文的首次绘制及完整终稿绘制。原有延迟 CSV 继续表示结算时的快照。诊断日志只记录时间、标识、数量及错误类型。
+- 中文软切识别「是因为」及重复并列结构，弱切点避开悬空虚词，Windows 系统 ICU 提供中文词界。已软切的文本在后继草稿先到时按 SDK 结果 ID 保留。对已知 SDK 真句尾早于本地软切标记的区间校正后继话轮归属。新增回归覆盖英文夹中文、连续两话轮交错及慢草稿期间终译并行完成。
+- MAI + DeepSeek 实时回放同一段中文辩论前 172 秒，幕帘 soft / 720ms。无错误的改前与独立草稿版分别为 25、27 行。终译等待 P95 从 3678ms 到 13ms。后端调用 P95 同时从 2615ms 到 1124ms。27 行最新终译均到达两个窗口的字幕数据；主面板绘制了 27 行完整终稿，悬浮窗绘制了 17 行完整终稿。24 行的迟到识别归属修正在此轮之后用离线 SDK 事件验证。
+- 仅补充 DeepSeek 预热及 MAI 重建音频区间诊断。七条非目标路径的离线输入、双窗口快照和队列顺序前后一致。回放、受控队列对照与逐行记录在工作区 `_artifacts/evidence/mai-zh-dec09-priority/`。
 
 ## 2026-12-08 · 翻译模型标注与语音小时单价
 

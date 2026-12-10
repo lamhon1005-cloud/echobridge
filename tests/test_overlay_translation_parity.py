@@ -97,7 +97,7 @@ def test_google_deepseek_keeps_unsplittable_row_translation(qapp) -> None:
 
 
 def test_google_deepseek_falls_back_to_whole_row_block(qapp) -> None:
-    """中文一句一块、译文句数对不上：`align_sentences` 给空表时挂整行兜底块。"""
+    """Google 中译英整行终译句数对不上时，双窗口收敛为 1 对 1 整行完整双语块，不再留 … 或空原文兜底块。"""
     cfg = _cfg("deepseek", source="zh", target="en")
     panel, ov = _board(qapp, cfg)
     src = "我们先看安全数据。然后再决定下一步怎么做。这一季度谁也不想再出事故。"
@@ -111,9 +111,8 @@ def test_google_deepseek_falls_back_to_whole_row_block(qapp) -> None:
                     "cover_text": src, "seg": 1}),
     )
     shown = _shown(ov)
-    assert shown, "字幕条必须有内容"
-    assert any(source == "" and target == dst for source, target in shown), \
-        f"拆不动时应挂整行兜底块，实际 {shown}"
+    assert shown == [(src, dst)], f"应收敛为 1 对 1 完整块，实际 {shown}"
+    assert _panel_texts(panel) == [dst]
     panel.close()
     ov.close()
 
@@ -170,7 +169,7 @@ def test_late_preview_for_previous_row_survives_pending_layout(qapp) -> None:
 
 
 def test_readable_block_captions_survive_an_unsplittable_row_translation(qapp) -> None:
-    """屏上只有句块译文时，整行译文拆不动也不许把句块译文抹掉。"""
+    """部分句块已出草稿译文、其余块尚空时，整行完整终译到达后应直接收敛为 1 对 1 完整终译，不残留 … 或重复孤立块。"""
     cfg = _cfg("deepseek", source="zh", target="en")
     panel, ov = _board(qapp, cfg)
     src = "我们先看安全数据。然后再决定下一步怎么做。这一季度谁也不想再出事故。"
@@ -189,9 +188,8 @@ def test_readable_block_captions_survive_an_unsplittable_row_translation(qapp) -
                     "cover_text": src, "seg": 1}),
     )
     shown = [(row.caption[0], row.caption[2]) for row in ov._flat]
-    assert any(target == part for _, target in shown), f"句块译文被抹掉了：{shown}"
-    assert any(source == "" and target == dst for source, target in shown), \
-        f"缺块的行应由整行兜底块补上：{shown}"
+    assert shown == [(src, dst)], f"应收敛为 1 对 1 完整终译，实际：{shown}"
+    assert _panel_texts(panel) == [dst]
     panel.close()
     ov.close()
 

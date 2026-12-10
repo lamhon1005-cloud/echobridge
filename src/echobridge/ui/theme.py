@@ -22,7 +22,7 @@ OVERLAY_BG = "rgba(14,18,26,0.92)"
 OVERLAY_SRC = "#aeb9c9"
 OVERLAY_SRC_DRAFT = "#8b95a5"  # 占位字幕：还没定稿，压暗一档别抢注意力
 OVERLAY_DST = "#ffffff"
-OVERLAY_DRAFT = "#b9d1f5"
+OVERLAY_DRAFT = OVERLAY_DST
 
 PANEL_QSS = f"""
 QWidget#root {{ background: {BG}; }}

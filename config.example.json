@@ -64,8 +64,8 @@
     "service_account_file": "",
     "access_token": "",
     "language": "zh",
-    "model": "long",
-    "area": "global",
+    "model": "chirp_3",
+    "area": "us",
     "project": "",
     "url": "",
     "phrases": []
@@ -184,7 +184,7 @@
     "stream_font_px": 17,
     "stream_block_lines": 2,
     "motion": "soft",
-    "motion_ms": 450,
+    "motion_ms": 720,
     "content_ratio": 0.95
   },
   "update": {

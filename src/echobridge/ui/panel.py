@@ -961,6 +961,41 @@ class ControlPanel(QWidget):
         covered = self._dst_cover.get(seg_id, "")
         covered_units = live_caption_units(covered, self.cfg) if translation_fits(self.cfg, covered, src) else []
         targets = exact_caption_targets(self.cfg, covered_units, dst, partial=draft)
+        parts_map = self._dst_parts.get(seg_id, {})
+        all_parts_committed = bool(units) and all(
+            (p := parts_map.get(i)) is not None and not p.draft and translation_fits(self.cfg, p.source, u)
+            for i, u in enumerate(units)
+        )
+        if (not targets and not draft and dst
+                and (caps.uses_caption_zh_audit(self.cfg) or caps.uses_caption_en_audit(self.cfg))
+                and not all_parts_committed
+                and translation_fits(self.cfg, covered, src)):
+            sent_src = split_sentences(src)
+            sent_cov = split_sentences(covered)
+            en_short_collapse = (
+                caps.uses_caption_en_audit(self.cfg)
+                and len(units) <= 2
+                and len(src) <= 260
+            )
+            if sent_cov and len(sent_src) == len(sent_cov):
+                sent_dst = exact_caption_targets(self.cfg, sent_cov, dst, partial=False)
+                if len(sent_dst) == len(sent_src):
+                    units = sent_src
+                    covered_units = sent_cov
+                    targets = sent_dst
+                elif caps.uses_google_zh_audit(self.cfg) or caps.uses_qwen_zh_audit(self.cfg) or en_short_collapse:
+                    units = [src]
+                    covered_units = [covered]
+                    targets = [dst]
+                elif caps.uses_caption_en_audit(self.cfg):
+                    # 长段（>=3 块或 >260 字符）严禁坍缩合并成 1 个巨块，按标点分摊回原分块。
+                    targets = align_sentences(covered_units, dst, strict=False, partial=False)
+            elif en_short_collapse:
+                units = [src]
+                covered_units = [covered]
+                targets = [dst]
+            elif caps.uses_caption_en_audit(self.cfg):
+                targets = align_sentences(covered_units, dst, strict=False, partial=False)
         src_blocks, dst_blocks, draft_flags = [], [], []
         measure_src = self._measure(self.stream_source_font_px)
         measure_dst = self._measure(self.stream_font_px)
@@ -981,7 +1016,9 @@ class ControlPanel(QWidget):
         if dst and covered_units and not targets:
             # A whole-row translation without matching sentence boundaries stays together.
             # 按句块补齐后如果每一块都已有可读译文，与悬浮条同口径不再追加重复的无原文整行块。
-            if self.cfg.asr.provider not in ("google", "gemini_transcribe") or any(not t.strip() for t in dst_blocks):
+            if (self.cfg.asr.provider not in ("google", "gemini_transcribe")
+                    and not caps.uses_qwen_zh_audit(self.cfg)
+                    and not caps.uses_caption_en_audit(self.cfg)) or any(not t.strip() for t in dst_blocks):
                 src_blocks.append("")
                 dst_blocks.append(dst)
                 draft_flags.append(draft)
@@ -998,9 +1035,10 @@ class ControlPanel(QWidget):
             preview = None
         captioned = caps.uses_live_caption_units(self.cfg)
         segment = uses_local_mt(self.cfg)
+        reading_first = caps.uses_reading_first_mai_zh(self.cfg)
         if (
             not segment and not captioned and preview is not None
-            and len(split_sentences(src)) == 1
+            and ((reading_first and not dst) or len(split_sentences(src)) == 1)
             and is_prefix_version(preview.meta.get("cover_text") or "", src)
             and not self._order.stale_translation(seg_id, preview.meta)
             and (not dst or dst_draft or self._order.newer_than_shown(seg_id, preview.meta))
@@ -1040,22 +1078,56 @@ class ControlPanel(QWidget):
                 allow_new_cuts=dst_draft, cfg=self.cfg,
             )
         if not captioned and not dst_chunks:
-            src_chunks, dst_chunks = align_blocks(
-                src,
-                "" if azure else dst,
-                self._measure(self.stream_source_font_px),
-                self._measure(self.stream_font_px),
-                self._text_width(),
-                self.block_lines,
-                max_sentences=self._block_sentences(),
-                # 译文只落到它真翻过的块上：行还在长时多出来的块留空，
-                # 与悬浮字幕条的 `…` 同一个口径（否则一边有字、一边空着）。
-                covered="" if azure else self._dst_cover.get(seg_id, ""),
-                # 草稿还在流：比原文短时只往前发，不把上一句的译文借给新块。
-                partial=dst_draft,
-            )
-        if segment and self._draft_handoff.waiting(seg_id, any(dst_chunks)):
+            if caps.uses_reading_first_mai_zh(self.cfg):
+                width = self._text_width()
+                src_wrapped = "\n".join(wrap_lines(src, self._measure(self.stream_source_font_px), width))
+                dst_wrapped = (
+                    "\n".join(wrap_lines(dst, self._measure(self.stream_font_px), width))
+                    if dst.strip()
+                    else ""
+                )
+                src_chunks = [src_wrapped] if src_wrapped.strip() else []
+                dst_chunks = [dst_wrapped] if dst_wrapped else [""] * len(src_chunks)
+            else:
+                src_chunks, dst_chunks = align_blocks(
+                    src,
+                    "" if azure else dst,
+                    self._measure(self.stream_source_font_px),
+                    self._measure(self.stream_font_px),
+                    self._text_width(),
+                    self.block_lines,
+                    max_sentences=self._block_sentences(),
+                    # 译文只落到它真翻过的块上：行还在长时多出来的块留空，
+                    # 与悬浮字幕条的 `…` 同一个口径（否则一边有字、一边空着）。
+                    covered="" if azure else self._dst_cover.get(seg_id, ""),
+                    # 草稿还在流：比原文短时只往前发，不把上一句的译文借给新块。
+                    partial=dst_draft,
+                )
+        if (
+            (segment or (caps.uses_reading_first_mai_zh(self.cfg) and self._blocks.get(seg_id)))
+            and self._draft_handoff.waiting(seg_id, any(c.strip() for c in dst_chunks))
+        ):
             return
+        audited_zh = caps.uses_caption_zh_audit(self.cfg)
+        audited_en = caps.uses_caption_en_audit(self.cfg)
+        if (
+            (audited_zh or audited_en)
+            and self._blocks.get(seg_id)
+        ):
+            has_ready = bool(dst_chunks) and (
+                all(c.strip() for c in dst_chunks)
+                or (bool(dst.strip()) and any(c.strip() for c in dst_chunks))
+            )
+            if (has_ready and (caps.uses_qwen_zh_audit(self.cfg) or audited_en)
+                    and seg_id in self._draft_handoff.timers
+                    and not dst.strip() and preview is not None):
+                prev_len = sum(len(r.dst.text().strip()) for r in self._blocks.get(seg_id, ()))
+                next_len = sum(len(c.strip()) for c in dst_chunks)
+                min_prev = 8 if audited_en else 12
+                if prev_len >= min_prev and next_len < int(prev_len * 0.75):
+                    has_ready = False
+            if self._draft_handoff.waiting(seg_id, has_ready):
+                return
         paired = None
         if caption_unit_sentences(self.cfg) == 2 and len(src_chunks) == 1:
             target = dst_chunks[0] if dst_chunks else ""
@@ -1826,9 +1898,20 @@ class ControlPanel(QWidget):
                 self._queue_reflow(ev.seg_id)
             return
         if ev.meta.get("caption_only"):
-            if (ev.kind in ("translation", "draft_translation") and ev.seg_id in self._src_raw
-                    and store_caption(self._dst_parts, self.cfg, self._src_raw[ev.seg_id][0], ev)):
-                self._queue_reflow(ev.seg_id)
+            if ev.kind in ("translation", "draft_translation") and ev.seg_id in self._src_raw:
+                audited = caps.uses_caption_zh_audit(self.cfg) or caps.uses_caption_en_audit(self.cfg)
+                if audited and not ev.meta.get("caption_committed"):
+                    prev = self._dst_raw.get(ev.seg_id)
+                    if ev.seg_id in self._sealed or (
+                        prev is not None and not prev[1] and not self._order.newer_than_shown(ev.seg_id, ev.meta)
+                    ):
+                        return
+                if store_caption(self._dst_parts, self.cfg, self._src_raw[ev.seg_id][0], ev):
+                    if audited and ev.meta.get("caption_committed"):
+                        self._dirty.discard(ev.seg_id)
+                        self._reflow(ev.seg_id)
+                    else:
+                        self._queue_reflow(ev.seg_id)
             return
         if ev.meta.get("stream_preview") or ev.meta.get("stream_end"):
             self._apply_mt_preview(ev)
@@ -1844,6 +1927,43 @@ class ControlPanel(QWidget):
             onset = ev.meta.get("t_onset",ev.t)
             self._row_clock[ev.seg_id] = min(onset,self._row_clock.get(ev.seg_id,onset))
             prev_src = self._src_raw.get(ev.seg_id, ("", False))[0]
+            cur_dst = self._dst_raw.get(ev.seg_id)
+            audited_zh = caps.uses_caption_zh_audit(self.cfg)
+            audited_en = caps.uses_caption_en_audit(self.cfg)
+            if (
+                (audited_zh or audited_en)
+                and self.cfg.mode == "interp"
+                and (
+                    not ev.meta.get("placeholder")
+                    or caps.uses_google_zh_audit(self.cfg)
+                    or (audited_en and self.cfg.asr.provider == "google")
+                )
+                and not (cur_dst is not None and not cur_dst[1])
+                and prev_src
+                and self._blocks.get(ev.seg_id)
+                and any(row.dst.text().strip() for row in self._blocks.get(ev.seg_id, ()))
+            ):
+                old_units = live_caption_units(prev_src, self.cfg)
+                new_units = live_caption_units(ev.text, self.cfg)
+                units_revised = any(
+                    not is_prefix_version(ou, nu) for ou, nu in zip(old_units, new_units)
+                ) or len(new_units) < len(old_units)
+                if not is_prefix_version(prev_src, ev.text) or units_revised or (
+                    ev.kind == "final" and ev.seg_id in self._draft_handoff.timers
+                ):
+                    if ev.kind == "final":
+                        timeout_ms = 2600
+                    elif audited_zh and caps.uses_qwen_zh_audit(self.cfg):
+                        timeout_ms = 3000
+                    elif audited_en:
+                        timeout_ms = 2200
+                    else:
+                        timeout_ms = 2000
+                    self._draft_handoff.arm(
+                        ev.seg_id,
+                        reset=ev.kind == "final",
+                        timeout_ms=timeout_ms,
+                    )
             if uses_local_mt(self.cfg):
                 if self.cfg.asr.provider == "google" and ev.kind == "final" and not ev.meta.get("placeholder"):
                     self._local_previews.confirmed_source[ev.seg_id] = ev.text
@@ -1864,6 +1984,14 @@ class ControlPanel(QWidget):
                 covered = self._dst_cover.get(ev.seg_id)
                 drop = bool(covered) and not is_prefix_version(covered, ev.text)
             if drop:
+                if (
+                    caps.uses_reading_first_mai_zh(self.cfg)
+                    and self.cfg.mode == "interp"
+                    and not ev.meta.get("placeholder")
+                    and self._blocks.get(ev.seg_id)
+                    and any(row.dst.text() for row in self._blocks.get(ev.seg_id, ()))
+                ):
+                    self._draft_handoff.arm(ev.seg_id)
                 self._dst_raw.pop(ev.seg_id, None)
                 self._dst_cover.pop(ev.seg_id, None)
             # 原文又长了 = 这一行重新打开：解除封口，让随后的草稿译文能上屏。

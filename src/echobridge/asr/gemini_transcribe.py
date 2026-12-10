@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import json
 import re
 import threading
@@ -54,11 +55,15 @@ LOCALE: dict[str, str] = {
 PCM_CHUNK_BYTES = 3200          # 100ms @ 16kHz 16-bit mono（1,600 frames）
 PENDING_MAX_BYTES = 32000 * 3   # 3 秒有界缓冲
 SESSION_ROTATE_S = 540.0        # Live 转写单会话上限 10 分钟，9 分钟主动轮换
+SOFT_CAP_CHARS = 650            # 超长连续无定稿时，遇句末标点提前顺势收口，减少硬撞 900 字劈词
 HARD_CAP_CHARS = 900            # 连续无定稿时的兜底刷尾阈值
 VAD_SILENCE_MS = 500            # 服务端 VAD 停顿阈值，早于本地最小静默阈值以便及时分段
 _CJK_GAP_RE = re.compile(
     r"(?<=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef])\s+(?=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef])"
 )
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_LATIN_QM_EM_GLUE_RE = re.compile(r"(?<=[A-Za-z0-9])([?!])(?=[A-Za-z](?![A-Za-z0-9_-]*=))")
+_LATIN_DOT_GLUE_RE = re.compile(r"(?<=[a-z]{2})\.(?=[A-Z][a-z])")
 _CLOSE_OPCODES = frozenset((8,))
 _CTRL_SKIP_OPCODES = frozenset((9, 10))
 _KEY_QS_RE = re.compile(r"((?:[?&]|\b)(?:key|access_token)=)[^&\s]+", re.IGNORECASE)
@@ -92,8 +97,29 @@ def _has_voice_signal(arr: np.ndarray) -> bool:
     return bool(np.any(np.abs(arr) > 1e-6))
 
 
+def _alnum_skeleton(text: str) -> tuple[str, list[int]]:
+    chars: list[str] = []
+    positions: list[int] = []
+    for pos, ch in enumerate(text):
+        if ch.isalnum():
+            chars.append(ch.lower())
+            positions.append(pos)
+    return "".join(chars), positions
+
+
+def _slice_after_alnum(full: str, end_pos: int) -> str:
+    while end_pos < len(full) and not full[end_pos].isalnum():
+        end_pos += 1
+    return full[end_pos:].strip()
+
+
 def _smart_delta(prev: str, full: str) -> str:
-    """在 SMART 模式下从累计全文提取本轮新增文本（不反向导入 subtitle.py）。"""
+    """在 SMART 模式下从累计全文提取本轮新增文本（不反向导入 subtitle.py）。
+
+    Gemini SMART 模式可能在后续累计全文里回改早期单字，甚至凝练旧段落导致
+    `len(full) < len(prev)`。先尝试前缀匹配，失败时再按 `prev` 尾部锚点与
+    最后公共块定位边界，避免整轮新话被静默吞掉；纯删减或仅回改旧文仍返回空串。
+    """
     p = (prev or "").strip()
     f = (full or "").strip()
     if not f:
@@ -103,31 +129,65 @@ def _smart_delta(prev: str, full: str) -> str:
     if f == p:
         return ""
     if f.startswith(p):
-        return f[len(p):].lstrip(" ,.;:!?，。；：！？、").strip()
-    # 长度缩短通常是纠错改写或删除，不能当作新增段落重复发出
-    if len(f) < len(p):
-        return ""
-    # 忽略空白与标点做骨架对齐（应对服务端补/改前面标点）
-    skel_p = [ch for ch in p if ch.isalnum()]
-    if not skel_p:
+        return f[len(p):].lstrip(" ,.;:!?，。；：！？、\n\r\t").strip()
+    sp, _ = _alnum_skeleton(p)
+    sf, pos_f = _alnum_skeleton(f)
+    if not sp:
         return f
-    idx = 0
-    end_pos = -1
-    for pos, ch in enumerate(f):
-        if not ch.isalnum():
-            continue
-        if ch.lower() != skel_p[idx].lower():
-            return ""
-        idx += 1
-        if idx == len(skel_p):
-            end_pos = pos + 1
-            break
-    if end_pos < 0:
+    if not sf:
         return ""
-    # 跳过紧跟在骨架末尾的旧标点/空白，避免把上一句句号算成下一句开头
-    while end_pos < len(f) and not f[end_pos].isalnum():
-        end_pos += 1
-    return f[end_pos:].strip()
+    if sf.startswith(sp):
+        return _slice_after_alnum(f, pos_f[len(sp) - 1] + 1)
+    # 纯删减/回退（新累计串是旧串前缀）不能当作新内容重发
+    if sp.startswith(sf):
+        return ""
+    # 尾部锚点定位：兼容早期单字纠错及旧段落凝练变短
+    min_anchor = 6 if _CJK_CHAR_RE.search(sp[-12:]) else 10
+    min_anchor = min(min_anchor, len(sp))
+    for anchor_len in range(min(24, len(sp)), min_anchor - 1, -1):
+        tail = sp[-anchor_len:]
+        idx = sf.rfind(tail)
+        if idx >= 0:
+            end_k = idx + anchor_len
+            if end_k >= len(sf):
+                return ""
+            return _slice_after_alnum(f, pos_f[end_k - 1] + 1)
+    # 末句被改写同时追加了新话轮：取最后一段足够长的共享块作为边界
+    min_block = 4 if _CJK_CHAR_RE.search(sp) else 6
+    blocks = difflib.SequenceMatcher(None, sp, sf, autojunk=False).get_matching_blocks()
+    for a, b, size in reversed(blocks):
+        if size < min_block:
+            continue
+        end_p = a + size
+        end_f = b + size
+        if end_f >= len(sf):
+            return ""
+        rem_f = len(sf) - end_f
+        rem_p = len(sp) - end_p
+        if rem_f >= 6 and (rem_f > rem_p or rem_p <= 4):
+            return _slice_after_alnum(f, pos_f[end_f - 1] + 1)
+        break
+    return ""
+
+
+def _strip_prev_tail(prev_final: str, interim: str) -> str:
+    """剥掉新话轮 interim 开头偶尔回带的上一话轮定稿尾句（只用于草稿预览）。"""
+    pf = (prev_final or "").strip()
+    im = (interim or "").strip()
+    if not pf or not im:
+        return im
+    sp, _ = _alnum_skeleton(pf)
+    sf, pos_f = _alnum_skeleton(im)
+    if not sp or not sf:
+        return im
+    min_k = 4 if _CJK_CHAR_RE.search(sf[:12]) else 10
+    max_k = min(len(sp), len(sf), 24)
+    for k in range(max_k, min_k - 1, -1):
+        if sp.endswith(sf[:k]):
+            if k >= len(sf):
+                return ""
+            return _slice_after_alnum(im, pos_f[k - 1] + 1)
+    return im
 
 
 def _sanitize_error(text: str, secret: str = "") -> str:
@@ -146,6 +206,98 @@ def _clean_cjk_spaces(text: str) -> str:
     if not s:
         return ""
     return _CJK_GAP_RE.sub("", s).strip()
+
+
+def _fix_latin_punct_spacing(text: str) -> str:
+    """修复 VERBATIM/实时转写偶发的拉丁句末标点粘连（如 bearish?are / amazing.We），排除 URL、小数与缩写。"""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        parts = s.split(" ")
+        fixed = [p if "://" in p else _fix_latin_punct_spacing(p) for p in parts]
+        return " ".join(fixed)
+    s = _LATIN_QM_EM_GLUE_RE.sub(r"\1 ", s)
+    s = _LATIN_DOT_GLUE_RE.sub(". ", s)
+    return s
+
+
+def _clean_transcript(text: str) -> str:
+    flat = re.sub(r"\s*\r?\n+\s*", " ", str(text or ""))
+    return _fix_latin_punct_spacing(_clean_cjk_spaces(flat))
+
+
+def _recover_smart_swallowed_tail(final_text: str, peak_interim: str) -> str:
+    """SMART 模式定稿反吞段守卫：服务端定稿大幅丢弃本话轮已识别尾段时，提取被吞尾段补发。
+
+    支持两种真实吞段形态：
+    1. 短前文吞长尾（peak 骨架 >= final 的 1.35x 且多出 >= 40 字符）；
+    2. 长前文吞整段尾句（即使相对倍率 < 1.6x，只要在最后共享锚块之后 peak 仍多出 >= 60 字符
+       且至少包含 1 个完整句子，同时兼容 final 末尾补回中间问句的情况）。
+    """
+    ft = (final_text or "").strip()
+    pk = (peak_interim or "").strip()
+    if not ft or not pk or len(pk) - len(ft) < 40:
+        return ""
+    sf, _ = _alnum_skeleton(ft)
+    sp, pos_p = _alnum_skeleton(pk)
+    if len(sf) < 8:
+        return ""
+    ratio_ok = len(sp) >= int(len(sf) * 1.35)
+    abs_ok = len(sp) - len(sf) >= 60
+    if not (ratio_ok or abs_ok):
+        return ""
+    end_k = 0
+    if sp.startswith(sf):
+        end_k = len(sf)
+    else:
+        min_anchor = 6 if _CJK_CHAR_RE.search(sf[-12:]) else 10
+        min_anchor = min(min_anchor, len(sf))
+        search_limit = len(sp) - 25
+        for anchor_len in range(min(24, len(sf)), min_anchor - 1, -1):
+            tail = sf[-anchor_len:]
+            idx = sp.find(tail, 0, max(0, search_limit))
+            if idx >= 0 and idx + anchor_len <= search_limit:
+                prefix_ratio = difflib.SequenceMatcher(
+                    None, sf, sp[: idx + anchor_len], autojunk=False
+                ).ratio()
+                if prefix_ratio >= 0.65:
+                    end_k = idx + anchor_len
+                    break
+        if end_k <= 0:
+            # 兼容 final 末尾补回/润色了一句而把后续多句整段砍掉的形态：
+            # 取最后一段足够长的共享锚块，确认锚块之后 peak 显著长于 final 的尾段。
+            min_block = 6 if _CJK_CHAR_RE.search(sf) else 12
+            blocks = difflib.SequenceMatcher(None, sf, sp, autojunk=False).get_matching_blocks()
+            for a, b, size in reversed(blocks):
+                if size < min_block:
+                    continue
+                end_f = a + size
+                end_p = b + size
+                rem_f = len(sf) - end_f
+                rem_p = len(sp) - end_p
+                if rem_p >= 60 and rem_p >= rem_f + 45 and (rem_f <= 45 or rem_p >= int(rem_f * 2.2)):
+                    prefix_ratio = difflib.SequenceMatcher(
+                        None, sf[:end_f], sp[:end_p], autojunk=False
+                    ).ratio()
+                    if prefix_ratio >= 0.55:
+                        end_k = end_p
+                        break
+    if end_k <= 0 or end_k >= len(sp):
+        return ""
+    recovered = _slice_after_alnum(pk, pos_p[end_k - 1] + 1)
+    if len(recovered) < 25:
+        return ""
+    # 绝对长度触发（比例 < 1.6x）时要求被吞尾段至少包含一句完整句子，避免普通口水词精简误触发
+    if len(sp) < int(len(sf) * 1.6) and not any(p in recovered for p in ".?!。！？"):
+        return ""
+    # 防止 SMART 对末段去口水词改写时被误判为吞段：若 recovered 实词与 final 尾部明显重叠则不是吞段
+    rec_words = {w for w in re.findall(r"[a-z]{3,}", recovered.lower())}
+    if rec_words:
+        tail_words = {w for w in re.findall(r"[a-z]{3,}", ft[-max(len(recovered) + 80, 200) :].lower())}
+        if len(rec_words & tail_words) / len(rec_words) >= 0.35:
+            return ""
+    return recovered
 
 
 def _parse_close_payload(data: bytes | bytearray | str | None) -> tuple[int, str]:
@@ -213,14 +365,32 @@ class GeminiTranscribeAsr:
 
         self._turns: deque[str] = deque()
         self._interim = ""
+        self._turn_peak_interim = ""
+        self._turn_peak_skel = ""
         self._smart_prev = ""
+        self._smart_recovered_tail = ""
+        self._last_final_text = ""
         self._cur_seg = 0
+        self._awaiting: deque[tuple[int, float]] = deque()
+        self._awaiting_peaks: dict[int, str] = {}
         self._awaiting_seg: int | None = None
         self._awaiting_since = 0.0
         self._sink = None
         self._last_cap_at = 0.0
         self._last_partial_t = 0.0
         self._decode_ms = 0.0
+
+    def _sync_awaiting_locked(self, now: float | None = None) -> None:
+        if now is not None:
+            ttl = self.server_turn_grace_s + 1.5
+            while self._awaiting and now - self._awaiting[0][1] > ttl:
+                expired_seg, _ = self._awaiting.popleft()
+                self._awaiting_peaks.pop(expired_seg, None)
+        if self._awaiting:
+            self._awaiting_seg, self._awaiting_since = self._awaiting[0]
+        else:
+            self._awaiting_seg = None
+            self._awaiting_since = 0.0
 
     # ------------------------------------------------------------------ 协议构造
     def _api_key(self) -> str:
@@ -352,6 +522,11 @@ class GeminiTranscribeAsr:
             with self._final_lock:
                 # 新会话会重新开始 SMART 累计串，清空旧前缀以免误判
                 self._smart_prev = ""
+                self._smart_recovered_tail = ""
+                self._turn_peak_interim = ""
+                self._turn_peak_skel = ""
+                self._awaiting_peaks.clear()
+                self._last_final_text = ""
             self._send_json(ws, self.setup_frame())
             threading.Thread(
                 target=self._receive, args=(ws,), name="gemini-asr-rx", daemon=True
@@ -530,7 +705,7 @@ class GeminiTranscribeAsr:
         final_obj = sc.get("inputTranscription")
         turn_done = bool(sc.get("turnComplete") or sc.get("generationComplete"))
         interim_text = (
-            _clean_cjk_spaces(str(interim_obj.get("text") or ""))
+            _clean_transcript(str(interim_obj.get("text") or ""))
             if isinstance(interim_obj, dict)
             else ""
         )
@@ -540,45 +715,91 @@ class GeminiTranscribeAsr:
         now = time.perf_counter()
 
         if isinstance(final_obj, dict):
-            raw_final = _clean_cjk_spaces(str(final_obj.get("text") or ""))
+            raw_final = _clean_transcript(str(final_obj.get("text") or ""))
             with self._final_lock:
-                if self._mode() == "SMART":
+                self._sync_awaiting_locked(now)
+                smart_mode = self._mode() == "SMART"
+                if smart_mode:
                     final_text = _smart_delta(self._smart_prev, raw_final)
                     self._smart_prev = raw_final
+                    if final_text and self._smart_recovered_tail:
+                        sr, _ = _alnum_skeleton(self._smart_recovered_tail)
+                        sf_now, pos_now = _alnum_skeleton(final_text)
+                        if sr and sf_now:
+                            if sf_now.startswith(sr):
+                                final_text = (
+                                    _slice_after_alnum(final_text, pos_now[len(sr) - 1] + 1)
+                                    if len(sf_now) > len(sr)
+                                    else ""
+                                )
+                            else:
+                                final_text = _strip_prev_tail(self._smart_recovered_tail, final_text)
+                        self._smart_recovered_tail = ""
                 else:
                     final_text = raw_final
-                self._interim = ""
-                owner = self._awaiting_seg
-                self._awaiting_seg = None
-                self._awaiting_since = 0.0
+                owner = self._awaiting.popleft()[0] if self._awaiting else None
+                self._sync_awaiting_locked()
+                peak_interim = (
+                    self._awaiting_peaks.pop(owner, "") if owner is not None else ""
+                ) or self._turn_peak_interim
+                self._turn_peak_interim = ""
+                self._turn_peak_skel = ""
+                swallowed = (
+                    _recover_smart_swallowed_tail(final_text, peak_interim)
+                    if (smart_mode and final_text and peak_interim)
+                    else ""
+                )
                 if final_text:
+                    self._last_final_text = swallowed or final_text
                     if owner is not None and self._sink is not None:
                         sink_call = (self._sink, owner, final_text)
+                        # 新话轮草稿已先到时，上一话轮迟到定稿不能抹掉当前话轮草稿
+                        if owner < self._cur_seg and self._interim:
+                            prev_skel, _ = _alnum_skeleton(final_text)
+                            im_skel, _ = _alnum_skeleton(self._interim)
+                            if im_skel and (prev_skel.startswith(im_skel) or prev_skel.endswith(im_skel)):
+                                self._interim = ""
+                            else:
+                                self._interim = _strip_prev_tail(final_text, self._interim)
+                        else:
+                            self._interim = ""
                     else:
+                        self._interim = ""
                         self._turns.append(final_text)
+                    if swallowed:
+                        self._smart_recovered_tail = swallowed
+                        self._turns.append(swallowed)
+                else:
+                    self._interim = ""
                 if interim_text and interim_text != final_text and not final_text.endswith(interim_text):
-                    self._interim = interim_text
+                    self._interim = _strip_prev_tail(self._last_final_text, interim_text)
+                    if self._interim:
+                        im_skel, _ = _alnum_skeleton(self._interim)
+                        self._turn_peak_interim = self._interim
+                        self._turn_peak_skel = im_skel
                 self._turn_done_ev.set()
         else:
             with self._final_lock:
+                self._sync_awaiting_locked(now)
                 if interim_text:
-                    if (
-                        self._awaiting_seg is not None
-                        and self._awaiting_since > 0
-                        and now - self._awaiting_since > 0.35
-                    ):
-                        self._awaiting_seg = None
-                        self._awaiting_since = 0.0
-                    self._interim = interim_text
-                    if self._last_partial_t:
-                        self._decode_ms = (now - self._last_partial_t) * 1000.0
-                    self._last_partial_t = now
-                    if len(interim_text) >= HARD_CAP_CHARS and now - self._last_cap_at >= 1.5:
-                        self._last_cap_at = now
-                        need_cap_end = True
+                    cleaned_interim = _strip_prev_tail(self._last_final_text, interim_text)
+                    self._interim = cleaned_interim
+                    if cleaned_interim:
+                        cur_skel, _ = _alnum_skeleton(cleaned_interim)
+                        if len(cur_skel) >= len(self._turn_peak_skel):
+                            self._turn_peak_interim = cleaned_interim
+                            self._turn_peak_skel = cur_skel
+                        if self._last_partial_t:
+                            self._decode_ms = (now - self._last_partial_t) * 1000.0
+                        self._last_partial_t = now
+                        cap_hit = (
+                            len(cleaned_interim) >= HARD_CAP_CHARS
+                            or (len(cleaned_interim) >= SOFT_CAP_CHARS and cleaned_interim[-1] in ".?!。！？")
+                        )
+                        if cap_hit and now - self._last_cap_at >= 1.5:
+                            self._last_cap_at = now
+                            need_cap_end = True
                 if turn_done:
-                    self._awaiting_seg = None
-                    self._awaiting_since = 0.0
                     self._turn_done_ev.set()
 
         if sink_call is not None:
@@ -689,14 +910,21 @@ class GeminiTranscribeAsr:
     def take_final(self, seg_id: int, *, with_audio: bool = False):
         t0 = time.perf_counter()
         with self._final_lock:
+            self._sync_awaiting_locked(t0)
             if self._turns:
                 text = self._turns.popleft()
-                self._awaiting_seg = None
-                self._awaiting_since = 0.0
             else:
                 if self._interim or self._audio_since_end:
-                    self._awaiting_seg = int(seg_id)
-                    self._awaiting_since = time.perf_counter()
+                    sid = int(seg_id)
+                    if all(existing != sid for existing, _ in self._awaiting):
+                        self._awaiting.append((sid, t0))
+                    if self._turn_peak_interim:
+                        self._awaiting_peaks[sid] = self._turn_peak_interim
+                        self._turn_peak_interim = ""
+                        self._turn_peak_skel = ""
+                    self._sync_awaiting_locked()
+                    # 旧段已收口等待迟到定稿，清空其残余草稿，避免下一段起段立刻继承旧句
+                    self._interim = ""
                 text = ""
         self._decode_ms = (time.perf_counter() - t0) * 1000.0
         if not text:
@@ -720,8 +948,8 @@ class GeminiTranscribeAsr:
             if self._interim:
                 parts.append(self._interim)
                 self._interim = ""
-            self._awaiting_seg = None
-            self._awaiting_since = 0.0
+            self._awaiting.clear()
+            self._sync_awaiting_locked()
         self._decode_ms = (time.perf_counter() - t0) * 1000.0
         return join_text(parts).strip()
 

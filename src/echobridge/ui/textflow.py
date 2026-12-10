@@ -22,6 +22,7 @@ from difflib import SequenceMatcher
 #: 字幕条就把三句塞进一个块，主面板却是三块，两边彻底对不上。
 BLOCK_SENTENCES = 1
 
+from ..capabilities import uses_reading_first_mai_zh
 from ..subtitle import _prefix_index, caption_unit_sentences, group_sentences, is_prefix_version, open_tail
 
 # CJK 字/标点各自成一个可断点；连续非空白（英文单词、数字）算一个整体；空白单独成 token。
@@ -204,6 +205,9 @@ def display_units(text: str, cfg=None) -> list[str]:
     只在**不走 `live_caption_units` 的链路**用（本地 MT、模式=仅识别、其它云端
     翻译）：那些链路的块边界原本就是 `split_sentences`，一句一块同样"滚太快"。
     """
+    if uses_reading_first_mai_zh(cfg):
+        t = (text or "").strip()
+        return [t] if t else []
     n = caption_unit_sentences(cfg)
     sentences = split_sentences(text)
     return group_sentences(sentences, n) if n > 1 else sentences

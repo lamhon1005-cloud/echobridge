@@ -6,8 +6,12 @@
 from __future__ import annotations
 
 import csv
+import json
+import queue
 import statistics
 import time
+import uuid
+from threading import Lock
 from collections import deque
 from pathlib import Path
 
@@ -19,6 +23,48 @@ HEADER = [
     "first_partial_ms", "first_draft_ms", "finalize_ms", "exact_ms", "rewrite_ms",
     "mt_ms", "visible_ms",
 ]
+
+
+class MtAudit:
+    """翻译逐版本对账。生产者只入队，翻译线程与排空收尾负责写盘。"""
+    def __init__(
+        self,
+        directory: Path,
+        provider: str,
+        run: int,
+        *,
+        prefix: str = "mai-mt",
+        asr: str = "",
+    ) -> None:
+        session = uuid.uuid4().hex[:12]
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self.path = directory / f"{prefix}-{stamp}-{session}.jsonl"
+        self.records = queue.SimpleQueue()
+        self._writer = Lock()
+        meta: dict[str, object] = dict(provider=provider, run=run, wall_time=time.time())
+        if asr:
+            meta["asr"] = asr
+        self.note("session", **meta)
+
+    def note(self, kind: str, **fields) -> None:
+        self.records.put(dict(kind=kind, t=time.perf_counter(), **fields))
+
+    def flush(self) -> None:
+        with self._writer:
+            self._write_pending()
+
+    def _write_pending(self) -> None:
+        if self.records.empty():
+            return
+        try:
+            with self.path.open("a", encoding="utf-8") as stream:
+                while not self.records.empty():
+                    record = self.records.get_nowait()
+                    stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            while not self.records.empty():
+                self.records.get_nowait()
+            print(f"[MT Audit] audit unavailable ({type(exc).__name__})", flush=True)
 
 
 class LatencyLog:

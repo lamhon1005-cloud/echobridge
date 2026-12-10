@@ -16,6 +16,7 @@ import re
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -30,7 +31,7 @@ from .audio.vad import build_vad
 from .config import AppConfig
 from .usage import UsageTracker
 from .events import Event, SegmentTiming
-from .metrics import LatencyLog
+from .metrics import LatencyLog, MtAudit
 from .mt.base import TranslationError
 from .mt.context import ContextScope, ContextSnapshot, ContextWindow
 from .mt.factory import build_translator
@@ -202,6 +203,11 @@ class Engine:
         self._feeder_held: tuple | None = None
         #: 入站缓冲有货 / 停止时唤醒 feeder；与 `_mt_gate_lock` 共用一把锁。
         self._mt_inbox_cv = threading.Condition(self._mt_gate_lock)
+        self._mai_draft_cv = threading.Condition(self._mt_gate_lock)
+        self._mai_draft_job = None
+        self._mai_draft_enabled = False
+        self._mai_draft_busy = False
+        self._mai_final_row = 0
         #: close() 返回之后才置：代表本场不会再有新的 ASR 尾包。
         #: 只看 `_stop` 会提前退（close 还没交尾包时队列可能恰好为空）。
         self._feeder_stop = threading.Event()
@@ -282,6 +288,9 @@ class Engine:
         self._live_caption_job: _LiveCaption | None = None
         self._live_caption_backlog: deque[_LiveCaption] = deque()
         self._live_caption_sent: dict[tuple[int, int], tuple[str, bool, tuple[int, str] | None]] = {}
+        self._live_caption_out: dict[tuple[int, int], tuple[str, tuple[int, str] | None, str]] = {}
+        self._live_caption_inflight: set[tuple[int, int]] = set()
+        self._live_caption_last_at: dict[tuple[int, int], float] = {}
         self._live_caption_row_vid: dict[int, int] = {}
         self._live_caption_latest = (0, 0)
         self._live_caption_done = True
@@ -314,6 +323,8 @@ class Engine:
         self._ctxw: ContextWindow | None = None
         self._session_no = 0
         self._lat = LatencyLog()
+        self._mt_audit: MtAudit | None = None
+        self._mai_display = (0, "")
 
         self._asr = None
         self._asr_fatal = False
@@ -723,6 +734,38 @@ class Engine:
                 # 旧场的残留帧已由 loop 在 flush 前排完，闸门关闭后也不会再进来。
             # 绑定本场专属的 final 回调：旧场 ASR 在 close 后迟到时，
             # 回调里的 run 号对不上，直接隔离，不能写进新一场。
+            self._mai_display = (0, "")
+            self._mai_final_row = 0
+            self._mai_draft_enabled = (caps.uses_reading_first_mai_zh(self.cfg)
+                                       and getattr(self._mt, "name", "") == "deepseek")
+            if caps.uses_reading_first_mai_zh(self.cfg):
+                provider = getattr(self._mt, "name", None) or self.cfg.mt.provider
+                if provider != "passthrough":
+                    self._mt_audit = MtAudit(
+                        self._lat.path.parent, provider, run,
+                        prefix="mai-mt", asr="azure_mai_sdk",
+                    )
+            elif caps.uses_gemini_zh_audit(self.cfg):
+                provider = getattr(self._mt, "name", None) or self.cfg.mt.provider
+                if provider != "passthrough":
+                    self._mt_audit = MtAudit(
+                        self._lat.path.parent, provider, run,
+                        prefix="gemini-mt", asr="gemini_transcribe",
+                    )
+            elif caps.uses_google_zh_audit(self.cfg):
+                provider = getattr(self._mt, "name", None) or self.cfg.mt.provider
+                if provider != "passthrough":
+                    self._mt_audit = MtAudit(
+                        self._lat.path.parent, provider, run,
+                        prefix="google-mt", asr="google",
+                    )
+            elif caps.uses_qwen_zh_audit(self.cfg):
+                provider = getattr(self._mt, "name", None) or self.cfg.mt.provider
+                if provider != "passthrough":
+                    self._mt_audit = MtAudit(
+                        self._lat.path.parent, provider, run,
+                        prefix="qwen-mt", asr="qwen_cloud_asr",
+                    )
             self._bind_asr_final(run)
             # 新一场：生产者/翻译线程的停机状态全部重置
             self._stop_finalized = False
@@ -737,6 +780,9 @@ class Engine:
                 self._live_caption_job = None
                 self._live_caption_backlog.clear()
                 self._live_caption_sent.clear()
+                self._live_caption_out.clear()
+                self._live_caption_inflight.clear()
+                self._live_caption_last_at.clear()
                 self._live_caption_row_vid.clear()
                 self._live_caption_latest = (0, 0)
                 self._live_caption_done = not (self._translate and caps.uses_live_caption_units(self.cfg))
@@ -876,12 +922,13 @@ class Engine:
             with self._mtq.mutex:
                 items = [it for it in self._mtq.queue if len(it) > 1 and it[1]]
             finals = sum(1 for it in items if not it[2])
-            busy = self._mt_busy
+            busy = int(self._mt_busy) + int(self._mai_draft_busy)
+            drafts = int(self._mai_draft_job is not None)
         return {
-            "queued": inbox + len(items),
+            "queued": inbox + len(items) + drafts,
             "queued_finals": inbox + finals,
             "inbox": inbox,
-            "inflight": 1 if busy else 0,
+            "inflight": busy,
             "producer_alive": 1 if (self._loop_t and self._loop_t.is_alive()) else 0,
         }
 
@@ -996,6 +1043,7 @@ class Engine:
         with self._mt_gate_lock:
             self._accept_finals = False
             self._feeder_stop.set()
+            self._mai_draft_job = None
             self._mt_inbox_cv.notify_all()
         with self._frame_lock:
             self._accept_frames = False
@@ -1091,6 +1139,10 @@ class Engine:
             pass
         # 摘要生成期间 `_stop_complete` 仍为 False：start() 不能抢跑。
         # 摘要算完才交接启动许可；stopped 带**本场**run，界面能忽略旧场迟到通知。
+        if self._mt_audit is not None:
+            self._mt_audit.note("drained", **self.pending)
+            self._mt_audit.flush()
+            self._mt_audit = None
         summary = self._lat.summary()
         with self._state_lock:
             self._stop_complete = True
@@ -1446,10 +1498,18 @@ class Engine:
                         required_ms = 260 if age < self.max_segment_s + 2.0 else 180
                     else:
                         required_ms = 140
-                    # 慢模型（chirp_3）可能尚未给草稿；有字时只在真正未完的连词/介词处再等。
-                    complete = bool(tail) and (
-                        raw_text[-1:] in "。！？!?，；;,"
-                        or tail[-1] not in "和与及或而但因把被从对之于"
+                    # 慢模型（chirp_3）可能尚未给草稿；Google long 会在每个 interim 末尾
+                    # 挂临时句号，必须剥掉标点后检查悬空连词/引语词，避免把「可是」「我问」「对方说」劈在句尾。
+                    clean_tail = raw_text.rstrip(".。！？!?，；;,、 ")
+                    complete = bool(clean_tail) and not (
+                        clean_tail.endswith((
+                            "可是", "但是", "因为", "所以", "如果", "虽然", "而且", "并且",
+                            "或者", "还是", "不过", "然后", "就是", "只是", "不是", "而是",
+                            "其实", "另外", "以及", "因此", "于是", "那么", "如果说", "就是说",
+                            "是因为", "也就是说", "甚至", "比如", "譬如", "对方说", "我问",
+                            "他说", "我说", "再来", "接着", "但是呢", "可是呢", "所以说",
+                        ))
+                        or clean_tail[-1] in "和与及或而但因把被从对之于在给向跟让使将用为连且并若虽既却"
                     )
                     hard_cap = self.max_segment_s + window + 2.0
                 else:
@@ -1460,7 +1520,11 @@ class Engine:
                     complete = bool(tail) and not open_tail(tail + ".")
                     hard_cap = self.max_segment_s + window + 4.0
                 paused = self._seg.soft_pause_ms >= required_ms
-                if paused and (complete or self._seg.soft_pause_ms >= 720):
+                if paused and (
+                    complete
+                    or (self._rows.cjk and not clean_tail and self._seg.soft_pause_ms >= 420)
+                    or self._seg.soft_pause_ms >= 720
+                ):
                     self._finalize(now, keep_vad=False, cut=True)
                     self._preroll.clear()
                 # 快语速到达目标时长时，留一段找停顿的余量，避免在发音中关流。
@@ -1724,6 +1788,22 @@ class Engine:
         # Qwen 是一整句一次到齐的，等文本变化的话第一帧就把整句刷上去。
         view = self._reveal(seg, seg.text, now)
         is_first = timing is not None and not timing.t_first_partial
+        if (
+            server_turns
+            and (
+                self._is_chirp3()
+                or caps.uses_qwen_zh_audit(self.cfg)
+                or (caps.uses_caption_en_audit(self.cfg) and self.cfg.asr.provider in ("qwen_cloud_asr", "google"))
+            )
+            and hasattr(self._asr, "take_sentence_flag")
+            and self._asr.take_sentence_flag()
+        ):
+            # 连续流已收口成整句，下一微秒由 _process._punct_end -> _roll 发出真 final，
+            # 跳过瞬态 partial 避免 _live_caption_loop 与主翻译队列并发重复送译同一句。
+            if is_first:
+                timing.t_first_partial = now
+            seg.last_shown = view
+            return
         # 缓释引擎的刷新间隔压到 60ms：它本来就是"我们自己在控节奏"，
         # 120ms 一刷等于一次蹦四五个字，逐字的感觉就没了。
         gap = 0.06 if self._pol.reveal_cps else 0.12
@@ -1850,18 +1930,34 @@ class Engine:
             return
         if caps.uses_live_caption_units(self.cfg):
             return  # 悬浮条的当前句走独立的短请求，历史队列只保留定稿。
-        if now - seg.t_onset < it.after_s:
+        reading_first = caps.uses_reading_first_mai_zh(self.cfg)
+        if reading_first:
+            first_draft = seg.last_prov_len == 0
+            after_s = max(it.after_s, 0.55)
+            min_chars = max(it.min_chars, 7)
+            grow_chars = max(it.grow_chars, 8)
+            interval_s = max(it.interval_s, 0.95) if not first_draft else it.interval_s
+        else:
+            after_s = it.after_s
+            min_chars = it.min_chars
+            grow_chars = it.grow_chars
+            interval_s = it.interval_s
+        if now - seg.t_onset < after_s:
             return
         # 草稿翻的是**整行**的稳定前缀，不是这一段的：不然第二段开始
         # 屏幕上会先冒出一句只翻了后半截的译文，把前半句盖掉。
         row_id, row_text = self._preview_row(seg.id, seg.text)
-        stable = stable_prefix(row_text)
+        stable = (
+            row_text.strip()
+            if (self._is_chirp3() and (self._is_chirp3_confirmed(seg.id) or ends_with_sentence(row_text)))
+            else stable_prefix(row_text)
+        )
         if self.cfg.mt.provider == "llamacpp" and self.cfg.mt.source_lang == "en":
             min_words = 4 if self.cfg.asr.provider == "rumble2_flash" else 6
             if len(stable.split()) < min_words:
                 return
         grown = len(stable) - seg.last_prov_len
-        if len(stable) < it.min_chars or grown < it.grow_chars:
+        if len(stable) < min_chars or grown < grow_chars:
             return
         # 一口气说很长时，草稿最多带这么多字：整段每 0.5s 重翻一次既费额度，
         # 又会让字幕块反复长高。**不能只截最近一段**——界面按句把译文贴到块上，
@@ -1872,13 +1968,13 @@ class Engine:
             text = text[:PROVISIONAL_MAX_CHARS]
             cut = max(text.rfind("。"), text.rfind("！"), text.rfind("？"),
                       text.rfind(". "), text.rfind("? "), text.rfind("! "))
-            if cut >= it.min_chars:
+            if cut >= min_chars:
                 text = text[: cut + 1]
         # 截断后内容没变就不必再调一次（原文只是超出了上限还在长）
         if text == getattr(seg, "last_prov_text", ""):
             seg.last_prov_len = len(stable)
             return
-        if now - seg.last_prov_t < it.interval_s:
+        if now - seg.last_prov_t < interval_s:
             return
         queued = self._enqueue_draft(row_id, text, seg_id=seg.id)
         seg.last_prov_t = now
@@ -1892,6 +1988,8 @@ class Engine:
         timing = self._timings.get(seg_id)
         if timing is not None and not timing.t_first_draft_mt:
             timing.t_first_draft_mt = time.perf_counter()
+            if self._mt_audit is not None:
+                self._mt_audit.note("first_draft", seg=seg_id, onset=timing.t_onset)
 
     def _finalize(self, end_t: float | None, keep_vad: bool, cut: bool = False) -> None:
         seg = self._seg
@@ -2525,6 +2623,8 @@ class Engine:
         # 键必须是 `row_id`（行号），不是 `seg_id`：一行可能由多段拼成，
         # 事件流里的 `seg_id` 字段装的也是行号，两边要对得上。
         bench.note("seg_clock", row=row_id, t_onset=seg.t_onset, t_end=end_t)
+        if self._mt_audit is not None:
+            self._mt_audit.note("source_final", row=row_id, seg=seg_id, rev=rev, onset=seg.t_onset)
         self._emit(Event("final", row_id, text, meta=meta))
         # 一段一译：每行自己的译文贴自己的块。自带译文的引擎
         # （Azure/Qwen 一体）不走翻译线程，否则同一句会译两遍。
@@ -2586,6 +2686,15 @@ class Engine:
         """
         if not self._translate:
             return False, "disabled"
+        if draft and preview_request != "final" and row_id > 0 and row_id <= self._mai_final_row:
+            return False, "stale_source"
+        if draft and self._mai_display[0]:
+            displayed_row, displayed_text = self._mai_display
+            if row_id < displayed_row:
+                return False, "stale_source"
+            if (row_id == displayed_row and source_text and preview_request != "final"
+                    and not is_prefix_version(source_text, displayed_text)):
+                return False, "stale_source"
         if row_id in self._retired_rows:
             # 这一行已经被撤掉（真定稿证明它只是错误预览）：迟到的译文
             # 不许再把它画回来，也不许写进书稿。
@@ -2624,7 +2733,7 @@ class Engine:
             # 会让账本凭空多出一条结案（submitted=2/published=3/unknown=1）。
             # 它按自己的来源单独记账，事件与体验采样照旧。
             kind = "mt_publish" if by == "mt" else f"{by}_publish"
-            bench.note(kind, run=self._run_no, row=row_id, rev=rev)
+            self._mt_note(kind, run=self._run_no, row=row_id, rev=rev)
         if draft:
             # 译文第一次出现 = 同传的真实体验指标，记在它被受理的那一刻
             self._note_draft(timing_id if timing_id is not None else row_id)
@@ -2784,7 +2893,13 @@ class Engine:
             # 没有译文就是没有，不要伪造一个 t_translation 让"可见_ms"好看
             self._record_metric(seg_id)
             return
-        if self.cfg.mt.provider == "llamacpp":
+        if self._mai_draft_enabled:
+            self._mai_final_row = max(self._mai_final_row, row_id)
+            if self._mai_draft_job and self._mai_draft_job[0] <= self._mai_final_row:
+                self._mai_draft_job = None
+        elif caps.uses_reading_first_mai_zh(self.cfg):
+            self._drop_one_draft(row_id)
+        elif self.cfg.mt.provider == "llamacpp":
             # 本地单机推理：排队中的草稿给定稿让路（同一台 CPU 上抢线程只会两个都慢）。
             self._drop_one_draft()
         if rev is None:
@@ -2803,7 +2918,7 @@ class Engine:
         # 逐条对账的第一端：**应译**就登记，不是"入队成功"才登记。
         # 容量判断在登记之后：否则拒收的键没有 submit，对账里会被算成
         # `unknown`（凭空出现），"16 发布 + 1 拒收"看起来就不平。
-        bench.note("mt_submit", run=self._run_no, row=row_id, rev=rev)
+        self._mt_note("mt_submit", run=self._run_no, row=row_id, rev=rev)
         # 满队时**先替换**同一行的可撤回旧版（inbox / held / `_mtq` 里还未开跑的），
         # 再查容量。原来先查容量再替换：28 条积压时，带条件从句的新版直接被拒，
         # 旧版排空后上屏——用户看到的是已经被原文否定的那句。
@@ -2841,7 +2956,7 @@ class Engine:
         row_id, rev = item[0], item[4]
         # 拒收必须记账：满队丢定稿是**失败**，不是"被取代"，
         # 两者混在一起对账就永远平不了。
-        bench.note("mt_reject", run=self._run_no, row=row_id, rev=rev, reason=reason)
+        self._mt_note("mt_reject", run=self._run_no, row=row_id, rev=rev, reason=reason)
         self._emit(
             Event(
                 "error",
@@ -2896,7 +3011,7 @@ class Engine:
     def _mark_superseded(self, old: tuple, new_rev: int) -> None:
         """记一条"旧版被新版本取代"：正常归宿，不算失败。"""
         self._mt_superseded.append({"row": old[0], "rev": old[4], "by_rev": new_rev})
-        bench.note(
+        self._mt_note(
             "mt_superseded", run=self._run_no, row=old[0], rev=old[4], by_rev=new_rev
         )
 
@@ -3042,18 +3157,21 @@ class Engine:
             return False
         if rev is None:
             rev = self._book.get(row_id).rev
-        self._drop_one_draft(row_id)
-        return self._put_mt(
-            (
-                row_id,
-                text,
-                True,
-                self._clock(),
-                rev,
-                seg_id or row_id,
-                self._context_snapshot(row_id),
-            )
-        )
+        item = (row_id, text, True, self._clock(), rev, seg_id or row_id,
+                self._context_snapshot(row_id))
+        if self._mai_draft_enabled:
+            if self._stop.is_set() or row_id <= self._mai_final_row or row_id < self._mai_display[0]:
+                return False
+            self._mai_draft_job = item
+            self._mai_draft_cv.notify()
+            return True
+        if caps.uses_reading_first_mai_zh(self.cfg):
+            if row_id < self._mai_display[0] or self._book.get(row_id).sealed:
+                return False
+            self._drop_one_draft()
+        else:
+            self._drop_one_draft(row_id)
+        return self._put_mt(item)
 
     def _roll(self, now: float, cut: bool = False) -> None:
         """超长不落句：强制切一刀，保持字幕持续流动。
@@ -3214,7 +3332,7 @@ class Engine:
             return True
 
     def _mt_feeder_loop(self) -> None:
-        """`_mt_inbox` → `_mtq` 的唯一转交者。"""
+        """持续把已接纳的定稿转入工作队列。"""
         while True:
             if self._feeder_step():
                 continue
@@ -3234,6 +3352,18 @@ class Engine:
         deadline = time.perf_counter() + max(0.0, timeout)
         while True:
             with self._mt_gate_lock:
+                if caps.uses_reading_first_mai_zh(self.cfg):
+                    # 保持终译 FIFO。若仅有草稿，先让 feeder 转入已接纳的终译。
+                    if self._mt_inbox or self._feeder_held is not None:
+                        self._feeder_step()
+                    with self._mtq.mutex:
+                        pending = self._mtq.queue
+                        if pending and pending[0][2]:
+                            for i, job in enumerate(pending):
+                                if not job[2] and job[1]:
+                                    del pending[i]
+                                    pending.appendleft(job)
+                                    break
                 try:
                     item = self._mtq.get_nowait()
                 except queue.Empty:
@@ -3290,6 +3420,18 @@ class Engine:
             if paired or out == previous or (last_at is not None and now - last_at < 0.08):
                 return
             # 按句送译的悬浮条（caption）每句一条，基线不同，别拿行级基线压它
+            if provisional and 0 < row_id <= self._mai_final_row:
+                return
+            if (caption is not None and provisional
+                    and (caps.uses_caption_zh_audit(self.cfg) or caps.uses_caption_en_audit(self.cfg))):
+                line = self._book.get(row_id)
+                if (
+                    row_id < self._live_caption_latest[0]
+                    or line.sealed
+                    or (not line.placeholder and line.rev > rev)
+                    or (line.translation and not line.draft and line.mt_rev >= rev)
+                ):
+                    return
             if caption is None and self._preview_regressed(row_id, out):
                 return
             previous, last_at = out, now
@@ -3304,8 +3446,7 @@ class Engine:
         try:
             options = {"terms": terms, "on_progress": on_progress}
             if caption is not None:
-                limit = (6.0 if self.cfg.asr.provider in ("google", "gemini_transcribe")
-                         else LIVE_CAPTION_READ_TIMEOUT_S)
+                limit = 6.0 if self._uses_caption_backfill() else LIVE_CAPTION_READ_TIMEOUT_S
                 options["read_timeout_s"] = min(self.cfg.mt.timeout_s, limit)
             return self._mt.translate_stream(text, context, **options)
         except Exception:
@@ -3323,12 +3464,18 @@ class Engine:
             self._live_caption_backlog = deque(
                 j for j in self._live_caption_backlog if j.row >= min_row
             )
+        qwen_zh = caps.uses_qwen_zh_audit(self.cfg)
+        audited_en = caps.uses_caption_en_audit(self.cfg)
         for i in range(end_exclusive):
             unit = units[i].strip()
             if not _meaningful(unit):
                 continue
             previous = ev.meta.get("caption_previous") if i == 0 else None
-            if self._live_caption_sent.get((ev.seg_id, i)) == (unit, True, previous):
+            prev_sent = self._live_caption_sent.get((ev.seg_id, i))
+            if prev_sent == (unit, True, previous):
+                continue
+            if ((qwen_zh or audited_en) and prev_sent is not None and prev_sent[1]
+                    and prev_sent[2] == previous and same_phrase(prev_sent[0], unit)):
                 continue
             job = _LiveCaption(
                 row=ev.seg_id, seg=ev.meta.get("seg", ev.seg_id),
@@ -3350,13 +3497,53 @@ class Engine:
                 queued = True
         return queued
 
+    def _uses_caption_backfill(self) -> bool:
+        return (
+            self.cfg.asr.provider in ("google", "gemini_transcribe")
+            or caps.uses_qwen_zh_audit(self.cfg)
+            or caps.uses_caption_en_audit(self.cfg)
+        )
+
+    def _is_chirp3(self) -> bool:
+        return self.cfg.asr.provider == "google" and self.cfg.google.model == "chirp_3"
+
+    def _is_chirp3_confirmed(self, seg_id: int) -> bool:
+        fn = getattr(self._asr, "is_turn_confirmed", None)
+        return bool(fn and fn(seg_id))
+
+    def _has_live_caption_for_row(self, row_id: int) -> bool:
+        with self._live_caption_cv:
+            return any(r == row_id for r, _ in self._live_caption_sent)
+
     def _offer_live_caption(self, ev: Event) -> None:
         units = live_caption_units(ev.text, self.cfg)
         final = ev.kind == "final" and not ev.meta.get("placeholder")
         tail = units[-1] if units else ""
-        text = tail if final else stable_prefix(tail)
-        backfill = self.cfg.asr.provider in ("google", "gemini_transcribe")
-        if not final and self.cfg.mt.source_lang == "en" and (last_word := tail_word(text)):
+        confirmed_chirp3 = (
+            not final
+            and self._is_chirp3()
+            and (self._is_chirp3_confirmed(ev.seg_id) or ends_with_sentence(tail))
+        )
+        qwen_zh = caps.uses_qwen_zh_audit(self.cfg)
+        audited_en = caps.uses_caption_en_audit(self.cfg)
+        held_qwen = (
+            not final
+            and (qwen_zh or (audited_en and self.cfg.asr.provider in ("qwen_cloud_asr", "google")))
+            and bool(getattr(self._asr, "is_turn_held", lambda: False)())
+        )
+        text = tail if (final or confirmed_chirp3 or held_qwen) else stable_prefix(tail)
+        backfill = self._uses_caption_backfill()
+        audited_zh = caps.uses_caption_zh_audit(self.cfg)
+        audited = audited_zh or audited_en
+        if (caps.uses_google_zh_audit(self.cfg) or self._is_chirp3()) and ev.meta.get("placeholder"):
+            return
+        if not final and audited:
+            line = self._book.get(ev.seg_id)
+            if line.sealed or (not line.placeholder and line.rev > ev.meta.get("rev", 0)) or (
+                line.translation and not line.draft and line.mt_rev >= ev.meta.get("rev", 0)
+            ):
+                return
+        if not final and not confirmed_chirp3 and self.cfg.mt.source_lang == "en" and (last_word := tail_word(text)):
             if last_word in _EN_COMPOUND_PREFIXES:
                 text = tail.rstrip(".?!")
             elif open_tail(text + "."):
@@ -3386,12 +3573,24 @@ class Engine:
                 if key < self._live_caption_latest:
                     # 上一行（仍在悬浮条可见）的多块真定稿如果在新行开口后才到，
                     # 不能整条丢弃——把其中漏译或被改写的句块补进 backlog，不抢当前行草稿位。
-                    if (final and len(units) > 1
+                    if (not audited and final and len(units) > 1
                             and ev.seg_id >= self._live_caption_latest[0] - 1):
                         if self._queue_google_caption_backlog_locked(ev, units, len(units), now):
                             self._live_caption_cv.notify()
                     return
                 self._live_caption_latest = key
+                has_pair = index == 0 and bool(ev.meta.get("caption_previous"))
+                if audited and final and not has_pair:
+                    # 审计路径定稿由主翻译队列收敛（0ms 缓存晋升 / 缺块补齐 / 整行一次完成）；
+                    # 立即清掉当前行及更早行的残余句块任务，防止旧行多块串行补译与主队列并发打架。
+                    # 注：英译中跨行双句配对（caption_previous）须继续走句块通道产出联合译文。
+                    if self._live_caption_job and self._live_caption_job.row <= ev.seg_id:
+                        self._live_caption_job = None
+                    if self._live_caption_backlog:
+                        self._live_caption_backlog = deque(
+                            j for j in self._live_caption_backlog if j.row > ev.seg_id
+                        )
+                    return
                 if len(units) > 1:
                     limit = len(units) if final else len(units) - 1
                     queued_backlog = self._queue_google_caption_backlog_locked(ev, units, limit, now)
@@ -3403,11 +3602,20 @@ class Engine:
                         return
                     if queued_backlog:
                         self._live_caption_cv.notify()
+                elif final and self._is_chirp3() and audited_zh:
+                    if self._live_caption_job and self._live_caption_job.row <= ev.seg_id:
+                        self._live_caption_job = None
+                    return
             else:
                 if key < self._live_caption_latest:
                     return
                 self._live_caption_latest = key
-            if not final and (not self.cfg.interim.enabled or len(text) < self.cfg.interim.min_chars):
+            min_draft_chars = (
+                max(self.cfg.interim.min_chars, 6)
+                if (qwen_zh and not held_qwen and not ends_with_sentence(text))
+                else self.cfg.interim.min_chars
+            )
+            if not final and (not self.cfg.interim.enabled or len(text) < min_draft_chars):
                 # 句首还短时撤掉上一句等待发送的草稿。
                 old = self._live_caption_job
                 if old and (old.row != ev.seg_id or old.index != index):
@@ -3429,6 +3637,11 @@ class Engine:
 
     def _read_live_caption(self, job: _LiveCaption, stream_id: int | None) -> None:
         delivered = False
+        audited_zh = caps.uses_caption_zh_audit(self.cfg)
+        audited_en = caps.uses_caption_en_audit(self.cfg)
+        audited = audited_zh or audited_en
+        t_start = self._clock()
+        out = ""
         try:
             snapshot = self._context_snapshot(job.row)
             context = list(snapshot.pairs) if snapshot else list(self._context.copy())
@@ -3442,56 +3655,363 @@ class Engine:
                 )
             else:
                 out = self._mt.translate(request, context)
-            if out:
-                self._publish_translation_ex(
-                    job.row, out, job.rev, draft=True, timing_id=job.seg, source_text=job.full,
-                    preview_request="caption", caption_index=job.index, caption_source=job.source,
-                    caption_only=True, caption_committed=job.final, caption_previous=job.previous,
+            t_end = self._clock()
+            if self._mt_audit is not None:
+                self._mt_audit.note(
+                    "caption_mt",
+                    run=self._run_no,
+                    row=job.row,
+                    seg=job.seg,
+                    rev=job.rev,
+                    idx=job.index,
+                    committed=bool(job.final),
+                    wait_ms=round((t_start - job.queued_at) * 1000, 1),
+                    call_ms=round((t_end - t_start) * 1000, 1),
+                    ok=bool(out),
+                    in_len=len(request),
+                    out_len=len(out or ""),
                 )
+                self._mt_audit.flush()
+            if out:
+                qwen_zh = caps.uses_qwen_zh_audit(self.cfg)
+                publish_rev = job.rev
+                publish_committed = job.final
+                if audited and not job.final:
+                    line = self._book.get(job.row)
+                    already_final = bool(line.translation and not line.draft and line.mt_rev >= job.rev)
+                    if line.sealed or already_final:
+                        if self._mt_audit is not None:
+                            self._mt_audit.note(
+                                "caption_drop_stale",
+                                run=self._run_no,
+                                row=job.row,
+                                rev=job.rev,
+                                idx=job.index,
+                                reason="sealed_or_newer_rev",
+                            )
+                        return
+                    if not line.placeholder and line.rev > job.rev:
+                        # 千问 3.1 刚定稿但主队列尚在途时，只要本条草稿仍是当前定稿的有效前缀，
+                        # 立即放行显示并写入缓存，避免主队列波动期间屏幕空白干等。
+                        if qwen_zh and is_prefix_version(job.source, line.source):
+                            publish_rev = line.rev
+                            publish_committed = same_phrase(job.source, line.source)
+                        else:
+                            if self._mt_audit is not None:
+                                self._mt_audit.note(
+                                    "caption_drop_stale",
+                                    run=self._run_no,
+                                    row=job.row,
+                                    rev=job.rev,
+                                    idx=job.index,
+                                    reason="sealed_or_newer_rev",
+                                )
+                            return
+                self._publish_translation_ex(
+                    job.row, out, publish_rev, draft=True, timing_id=job.seg, source_text=job.full,
+                    preview_request="caption", caption_index=job.index, caption_source=job.source,
+                    caption_only=True, caption_committed=publish_committed, caption_previous=job.previous,
+                )
+                if audited:
+                    with self._live_caption_cv:
+                        self._live_caption_out[(job.row, job.index)] = (job.source, job.previous, out)
+                        if len(self._live_caption_out) > 256:
+                            for old_key in sorted(self._live_caption_out)[:-128]:
+                                self._live_caption_out.pop(old_key, None)
+                if self._mt_audit is not None:
+                    self._mt_audit.note(
+                        "caption_publish",
+                        run=self._run_no,
+                        row=job.row,
+                        rev=publish_rev,
+                        idx=job.index,
+                        committed=bool(publish_committed),
+                    )
                 delivered = True
         except Exception as exc:
+            if self._mt_audit is not None:
+                self._mt_audit.note(
+                    "caption_fail",
+                    run=self._run_no,
+                    row=job.row,
+                    rev=job.rev,
+                    idx=job.index,
+                    committed=bool(job.final),
+                    reason=type(exc).__name__,
+                )
             self._emit(Event("error", job.row, str(exc), meta={"scope": "mt", "caption_only": True}))
         finally:
-            if not delivered and self.cfg.asr.provider in ("google", "gemini_transcribe"):
+            if not delivered and self._uses_caption_backfill():
                 with self._live_caption_cv:
                     if self._live_caption_sent.get((job.row, job.index)) == (job.source, job.final, job.previous):
                         self._live_caption_sent.pop((job.row, job.index), None)
             if stream_id is not None:
                 self._close_mt_preview(job.row, stream_id)
 
+    def _try_cached_qwen_final(self, row_id: int, text: str) -> str:
+        """千问 3.1 中译英定稿复用已完整译出的句块缓存，零调用即时晋升并消除二次闪改。"""
+        units = live_caption_units(text, self.cfg)
+        if not units or len(units) > 2:
+            return ""
+        parts: list[str] = []
+        with self._live_caption_cv:
+            for idx, unit in enumerate(units):
+                cached = self._live_caption_out.get((row_id, idx))
+                if cached is None or cached[1] is not None or not same_phrase(cached[0], unit):
+                    return ""
+                parts.append(cached[2].strip())
+        return " ".join(p for p in parts if p)
+
+    def _resolve_en_caption_final(
+        self,
+        row_id: int,
+        seg_id: int,
+        rev: int,
+        text: str,
+        context: list[tuple[str, str]],
+        terms: list[TermHint] | None = None,
+    ) -> tuple[str, bool] | None:
+        """英译中句块定稿收敛：全块命中缓存时 0ms 晋升，多块缺块/改写时按块补译（绝不把 3–7 块合并成 1 坨）。
+
+        返回 ``(full_translation, zero_call)``；单块未命中或超长退化时返回 ``None`` 交主队列常规翻译。
+        """
+        units = live_caption_units(text, self.cfg)
+        if not units or len(units) > 16:
+            return None
+        resolved: list[str | None] = [None] * len(units)
+        needs_commit: list[bool] = [False] * len(units)
+        if not terms:
+            with self._live_caption_cv:
+                for idx, unit in enumerate(units):
+                    cached = self._live_caption_out.get((row_id, idx))
+                    if cached is not None and cached[1] is None and same_phrase(cached[0], unit):
+                        out_piece = cached[2].strip()
+                        if out_piece:
+                            resolved[idx] = out_piece
+                            prev_sent = self._live_caption_sent.get((row_id, idx))
+                            if not (
+                                prev_sent is not None
+                                and prev_sent[1]
+                                and prev_sent[2] is None
+                                and same_phrase(prev_sent[0], unit)
+                            ):
+                                needs_commit[idx] = True
+        missing = [i for i, piece in enumerate(resolved) if piece is None]
+        if not missing:
+            for idx, unit in enumerate(units):
+                if needs_commit[idx]:
+                    self._publish_translation_ex(
+                        row_id, resolved[idx] or "", rev, draft=True, timing_id=seg_id,
+                        source_text=text, preview_request="caption", caption_index=idx,
+                        caption_source=unit, caption_only=True, caption_committed=True,
+                    )
+                    with self._live_caption_cv:
+                        self._live_caption_sent[(row_id, idx)] = (unit, True, None)
+            full = ""
+            for piece in resolved:
+                full = chain_text(full, piece or "")
+            return (full, True) if full else None
+        if len(units) <= 1:
+            return None
+
+        def _translate_unit(unit_text: str, unit_ctx: list[tuple[str, str]]) -> str:
+            with self._mt_gate_lock:
+                self._usage.add_chars(getattr(self._mt, "name", self.cfg.mt.provider), len(unit_text))
+            if terms:
+                return (self._mt.translate(unit_text, unit_ctx, terms=terms) or "").strip()
+            return (self._mt.translate(unit_text, unit_ctx) or "").strip()
+
+        # 多块定稿（如 Gemini 暂停/长段润色改写 3–7 块）一律按句块独立补齐，
+        # 缺失 >=3 块时 3 路并发提速，既消除整行重翻合句导致的巨块坍缩，又压低排空延迟。
+        if len(missing) <= 2:
+            block_ctx = list(context)
+            for idx, unit in enumerate(units):
+                piece = resolved[idx]
+                if piece is None:
+                    piece = _translate_unit(unit, block_ctx)
+                    if not piece:
+                        return None
+                    resolved[idx] = piece
+                    needs_commit[idx] = True
+                    with self._live_caption_cv:
+                        self._live_caption_out[(row_id, idx)] = (unit, None, piece)
+                block_ctx = (block_ctx + [(unit, piece)])[-6:]
+        else:
+            def _job(idx: int) -> tuple[int, str]:
+                prior = [
+                    (units[j], resolved[j] or "")
+                    for j in range(max(0, idx - 2), idx)
+                    if resolved[j]
+                ]
+                return idx, _translate_unit(units[idx], (list(context) + prior)[-6:])
+
+            with ThreadPoolExecutor(max_workers=min(3, len(missing))) as pool:
+                futures = [pool.submit(_job, idx) for idx in missing]
+                for fut in futures:
+                    idx, piece = fut.result()
+                    if not piece:
+                        return None
+                    resolved[idx] = piece
+                    needs_commit[idx] = True
+                    with self._live_caption_cv:
+                        self._live_caption_out[(row_id, idx)] = (units[idx], None, piece)
+
+        line = self._book.get(row_id)
+        if not line.placeholder and line.rev > rev:
+            return None
+        for idx, unit in enumerate(units):
+            if needs_commit[idx]:
+                self._publish_translation_ex(
+                    row_id, resolved[idx] or "", rev, draft=True, timing_id=seg_id,
+                    source_text=text, preview_request="caption", caption_index=idx,
+                    caption_source=unit, caption_only=True, caption_committed=True,
+                )
+                with self._live_caption_cv:
+                    self._live_caption_sent[(row_id, idx)] = (unit, True, None)
+        full = ""
+        for piece in resolved:
+            full = chain_text(full, piece or "")
+        return (full, False) if full else None
+
     def _live_caption_loop(self) -> None:
         last: _LiveCaption | None = None
         interval = self.cfg.interim.interval_s
         if self.cfg.mt.provider != "deepseek":
             interval = max(LIVE_CAPTION_INTERVAL_S, interval)
-        backfill = self.cfg.asr.provider in ("google", "gemini_transcribe")
+        qwen_zh = caps.uses_qwen_zh_audit(self.cfg)
+        audited_en = caps.uses_caption_en_audit(self.cfg)
+        backfill = self._uses_caption_backfill()
+        audited_zh = caps.uses_caption_zh_audit(self.cfg)
+        audited = audited_zh or audited_en
+        parallel_slots = qwen_zh or audited_en
         while True:
             with self._live_caption_cv:
                 while True:
-                    wait = self._live_caption_next_at - self._clock()
-                    backlog_ready = bool(self._live_caption_backlog)
+                    backlog_idx = next(
+                        (i for i, j in enumerate(self._live_caption_backlog)
+                         if (j.row, j.index) not in self._live_caption_inflight),
+                        -1,
+                    )
+                    backlog_ready = backlog_idx >= 0
                     pending = self._live_caption_job
-                    if self._live_caption_done and not backlog_ready and (pending is None or not pending.final):
+                    pending_ready = (
+                        pending is not None
+                        and (pending.row, pending.index) not in self._live_caption_inflight
+                    )
+                    if (self._live_caption_done and not self._live_caption_backlog
+                            and (pending is None or not pending.final)):
                         return
-                    if (backlog_ready or pending is not None) and wait <= 0:
-                        break
-                    self._live_caption_cv.wait(wait if (backlog_ready or pending is not None) else None)
-                if self._live_caption_backlog:
-                    job = self._live_caption_backlog.popleft()
+                    if backlog_ready or pending_ready:
+                        if audited and backlog_ready:
+                            wait = 0.0
+                        elif parallel_slots and pending_ready and (
+                            pending.final
+                            or (pending.row, pending.index) not in self._live_caption_sent
+                        ):
+                            wait = 0.0
+                        elif qwen_zh and pending_ready:
+                            last_t = self._live_caption_last_at.get((pending.row, pending.index), 0.0)
+                            wait = max(0.0, last_t + 0.85 - self._clock())
+                        elif audited_en and pending_ready:
+                            last_t = self._live_caption_last_at.get((pending.row, pending.index), 0.0)
+                            wait = max(0.0, last_t + 0.8 - self._clock())
+                        else:
+                            wait = self._live_caption_next_at - self._clock()
+                        if wait <= 0:
+                            break
+                        self._live_caption_cv.wait(wait)
+                    else:
+                        self._live_caption_cv.wait()
+                if backlog_ready:
+                    job = self._live_caption_backlog[backlog_idx]
+                    del self._live_caption_backlog[backlog_idx]
                 else:
                     job, self._live_caption_job = self._live_caption_job, None
                 now = self._clock()
                 stale_limit = max(self.cfg.interim.stale_s, 10.0) if (backfill and job.final) else self.cfg.interim.stale_s
                 if now - job.queued_at > stale_limit:
                     continue
+                if audited and not (job.final and job.previous):
+                    line = self._book.get(job.row)
+                    if (
+                        job.row < self._live_caption_latest[0]
+                        or line.sealed
+                        or (not line.placeholder and line.rev > job.rev)
+                        or (line.translation and not line.draft and line.mt_rev >= job.rev)
+                    ):
+                        if self._mt_audit is not None:
+                            self._mt_audit.note(
+                                "caption_drop_stale",
+                                run=self._run_no,
+                                row=job.row,
+                                rev=job.rev,
+                                idx=job.index,
+                                reason="stale_before_dispatch",
+                            )
+                        continue
+                promote_out = ""
                 if backfill:
                     if job.row < self._live_caption_latest[0] - 1:
                         continue
                     prev_sent = self._live_caption_sent.get((job.row, job.index))
-                    if (prev_sent is not None and prev_sent[2] == job.previous
-                            and is_prefix_version(job.source, prev_sent[0])
-                            and (not job.final or (prev_sent[1] and job.source == prev_sent[0]))):
-                        continue
+                    if prev_sent is not None and prev_sent[2] == job.previous:
+                        same_as_prev = (
+                            same_phrase(prev_sent[0], job.source)
+                            if (qwen_zh or audited_en)
+                            else (job.source == prev_sent[0])
+                        )
+                        if (is_prefix_version(job.source, prev_sent[0])
+                                and (not job.final or (prev_sent[1] and same_as_prev))):
+                            continue
+                        if (qwen_zh or audited_en) and prev_sent[1] and same_as_prev:
+                            continue
+                        # 千问 3.1 中译英同块非 committed 增量草稿防频繁闪改：
+                        # 正常前缀增长须至少新增 >=10 字（或遇分句标点 >=6 字）且非末尾整句定型才续翻；
+                        # 若原文改字（非前缀）或整句到达句末/候选软切锁则立刻放行。
+                        if (
+                            qwen_zh
+                            and not job.final
+                            and is_prefix_version(prev_sent[0], job.source)
+                            and not ends_with_sentence(job.source)
+                        ):
+                            grown = len(job.source) - len(prev_sent[0])
+                            has_clause_mark = job.source[-1:] in "，；,;"
+                            if grown < (6 if has_clause_mark else 10):
+                                continue
+                        # 英译中同块增量防闪改节流：非首译且未到句末时，要求新增 >=15 字符或新出现句末标点。
+                        if (
+                            audited_en
+                            and not job.final
+                            and is_prefix_version(prev_sent[0], job.source)
+                            and not ends_with_sentence(job.source)
+                        ):
+                            grown = len(job.source) - len(prev_sent[0])
+                            has_new_sent = punct_end_index(job.source) > punct_end_index(prev_sent[0])
+                            if not has_new_sent and grown < 15:
+                                continue
+                    if (
+                        audited
+                        and job.final
+                        and prev_sent is not None
+                        and not prev_sent[1]
+                        and (
+                            same_phrase(prev_sent[0], job.source)
+                            if (qwen_zh or audited_en)
+                            else prev_sent[0] == job.source
+                        )
+                        and prev_sent[2] == job.previous
+                    ):
+                        cached = self._live_caption_out.get((job.row, job.index))
+                        if (
+                            cached is not None
+                            and cached[1] == job.previous
+                            and (
+                                same_phrase(cached[0], job.source)
+                                if (qwen_zh or audited_en)
+                                else cached[0] == job.source
+                            )
+                        ):
+                            promote_out = cached[2]
                     self._live_caption_sent[(job.row, job.index)] = (job.source, job.final, job.previous)
                     if len(self._live_caption_sent) > 256:
                         for old_key in sorted(self._live_caption_sent)[:-128]:
@@ -3501,27 +4021,98 @@ class Engine:
                         not job.final or last.final and job.source == last.source
                     ):
                         continue
-                stream_id = None
-                if getattr(self._mt, "streaming", False):
-                    self._mt_stream_serial += 1
-                    stream_id = self._mt_stream_serial
-                last = job
-                self._live_caption_next_at = now + interval
-            self._read_live_caption(job, stream_id)
+                if promote_out:
+                    last = job
+                else:
+                    stream_id = None
+                    if getattr(self._mt, "streaming", False):
+                        self._mt_stream_serial += 1
+                        stream_id = self._mt_stream_serial
+                    last = job
+                    self._live_caption_next_at = now + interval
+                    if parallel_slots:
+                        self._live_caption_last_at[(job.row, job.index)] = now
+                        if len(self._live_caption_last_at) > 256:
+                            for old_key in sorted(self._live_caption_last_at)[:-128]:
+                                self._live_caption_last_at.pop(old_key, None)
+                        self._live_caption_inflight.add((job.row, job.index))
+            if promote_out:
+                self._publish_translation_ex(
+                    job.row, promote_out, job.rev, draft=True, timing_id=job.seg, source_text=job.full,
+                    preview_request="caption", caption_index=job.index, caption_source=job.source,
+                    caption_only=True, caption_committed=True, caption_previous=job.previous,
+                )
+                if self._mt_audit is not None:
+                    self._mt_audit.note(
+                        "caption_publish",
+                        run=self._run_no,
+                        row=job.row,
+                        rev=job.rev,
+                        idx=job.index,
+                        committed=True,
+                    )
+                continue
+            try:
+                self._read_live_caption(job, stream_id)
+            finally:
+                if parallel_slots:
+                    with self._live_caption_cv:
+                        self._live_caption_inflight.discard((job.row, job.index))
+                        self._live_caption_cv.notify_all()
+
+    def _mai_draft_loop(self) -> None:
+        while True:
+            with self._mai_draft_cv:
+                self._mai_draft_cv.wait_for(lambda: self._mai_draft_job is not None or not self._mai_draft_enabled)
+                if not self._mai_draft_enabled:
+                    return
+                job, self._mai_draft_job = self._mai_draft_job, None
+                self._mai_draft_busy = True
+            try:
+                self._execute_mt(job, captioned=False)
+            finally:
+                with self._mai_draft_cv:
+                    self._mai_draft_busy = False
 
     def _mt_loop(self) -> None:
+        if self._mai_draft_enabled:
+            worker = threading.Thread(target=self._mai_draft_loop, name="mai-draft", daemon=True)
+            worker.start()
+            try:
+                self._run_mt_jobs()
+            finally:
+                with self._mai_draft_cv:
+                    self._mai_draft_job = None
+                    self._mai_draft_enabled = False
+                    self._mai_draft_cv.notify()
+                worker.join()
+            return
         if self._live_caption_done:
             self._run_mt_jobs()
             return
-        worker = threading.Thread(target=self._live_caption_loop, name="mt-caption", daemon=True)
-        worker.start()
+        n_workers = (
+            2
+            if (caps.uses_qwen_zh_audit(self.cfg) or caps.uses_caption_en_audit(self.cfg))
+            else 1
+        )
+        workers = [
+            threading.Thread(
+                target=self._live_caption_loop,
+                name="mt-caption" if n_workers == 1 else f"mt-caption-{i + 1}",
+                daemon=True,
+            )
+            for i in range(n_workers)
+        ]
+        for worker in workers:
+            worker.start()
         try:
             self._run_mt_jobs()
         finally:
             with self._live_caption_cv:
                 self._live_caption_done = True
                 self._live_caption_cv.notify_all()
-            worker.join()
+            for worker in workers:
+                worker.join()
 
     def _run_mt_jobs(self) -> None:
         captioned = not self._live_caption_done
@@ -3555,109 +4146,184 @@ class Engine:
                     ):
                         break
                 continue
-            # 老任务（含 stop 唤醒哨兵）只有 6 位；第 7 位是入队时的上下文快照。
-            # 快照为 None = 没开快照模式，沿用出队时读旧 deque 的老行为。
-            row_id, text, provisional, t_enq, rev, seg_id = item[:6]
-            ctx = item[6] if len(item) > 6 else None
-            if not text:
-                # 哨兵/空任务：这也是"已出队"，在途必须复位，否则停机排空
-                # 会一直看到 inflight=1，等到超时才肯收尾。
+            try:
+                self._execute_mt(item, captioned)
+            finally:
                 self._mt_busy = False
+
+    def _execute_mt(self, item: tuple, captioned: bool) -> None:
+        # 老任务（含 stop 唤醒哨兵）只有 6 位；第 7 位是入队时的上下文快照。
+        # 快照为 None = 没开快照模式，沿用出队时读旧 deque 的老行为。
+        row_id, text, provisional, t_enq, rev, seg_id = item[:6]
+        ctx = item[6] if len(item) > 6 else None
+        if not text:
+            # 哨兵/空任务：这也是"已出队"，在途必须复位，否则停机排空
+            # 会一直看到 inflight=1，等到超时才肯收尾。
+            if row_id or self._mt_audit is None:
                 self._fail_mt(row_id, rev, "empty_text", draft=provisional)
-                continue
-            t_deq = self._clock()
-            if provisional and self.cfg.mt.provider == "llamacpp":
-                with self._mt_gate_lock:
-                    if self._mt_inbox or self._feeder_held is not None or not self._mtq.empty():
-                        self._mt_busy = False
-                        continue
-            if provisional and self._book.get(row_id).sealed:
-                # 这一行已经封口（云端不会再续写）→ 草稿上不了屏，别再花钱调接口。
-                # **不能按"当前段换了行"判**：一行可能横跨好几个 VAD 段，
-                # 段一换就丢掉草稿，正好丢在说话中间。
-                self._mt_busy = False
-                continue
-            # **不要因为同一行有定稿在排队就丢掉草稿**：定稿翻译要 1–2 秒，
-            # 这期间屏幕上什么都没有，正是用户说的"非要等一句话结束才翻译"。
-            # iTour 的 654 就是"临时译文先上屏"；草稿与定稿在 Line 里各有归属，
-            # 定稿到达后自然会盖掉草稿，不需要在这里提前让路。
-            # 排队太久才轮到的草稿已经跟不上原文，丢掉比显示更诚实
-            if provisional and self._clock() - t_enq > self.cfg.interim.stale_s:
-                self._mt_busy = False
-                continue
-            # 旁路记"排队多久 / 准备多久 / 调用多久"：**只写观测日志，不碰 Event.meta**。
-            # 外部只能看到 final → translation 的混合值，拆不开就只能猜瓶颈。
-            supports_ctx = bool(getattr(self._mt, "supports_context", False))
-            # 快照模式用入队那一刻的内容；legacy 仍读旧 deque（行为不变）。
-            # `_context` 只由本线程在终译成功后追加，任务执行期间不会变。
-            if ctx is None:
-                if self._ctxw is None:
-                    context = list(self._context)
-                    ctx_state = "legacy"
-                else:
-                    # 快照模式但 provider 不吃上下文：不给，也不退回旧 deque
-                    context = []
-                    ctx_state = "unsupported"
-            elif ctx.scope != self._ctx_scope():
-                # 入队后跨了会话/语种：旧方向的句子一句都不发，但**照常翻译**，
-                # 不能因此丢掉定稿，也不能把 legacy 的 deque 混进来。
-                context = []
-                ctx_state = "scope_mismatch"
+            return
+        t_deq = self._clock()
+        if provisional and self.cfg.mt.provider == "llamacpp":
+            with self._mt_gate_lock:
+                if self._mt_inbox or self._feeder_held is not None or not self._mtq.empty():
+                    return
+        if provisional and (row_id < self._mai_display[0] or self._book.get(row_id).sealed):
+            # 这一行已经封口（云端不会再续写）→ 草稿上不了屏，别再花钱调接口。
+            # **不能按"当前段换了行"判**：一行可能横跨好几个 VAD 段，
+            # 段一换就丢掉草稿，正好丢在说话中间。
+            return
+        # **不要因为同一行有定稿在排队就丢掉草稿**：定稿翻译要 1–2 秒，
+        # 这期间屏幕上什么都没有，正是用户说的"非要等一句话结束才翻译"。
+        # iTour 的 654 就是"临时译文先上屏"；草稿与定稿在 Line 里各有归属，
+        # 定稿到达后自然会盖掉草稿，不需要在这里提前让路。
+        # 排队太久才轮到的草稿已经跟不上原文，丢掉比显示更诚实
+        if provisional and self._clock() - t_enq > self.cfg.interim.stale_s:
+            return
+        # 旁路记"排队多久 / 准备多久 / 调用多久"：**只写观测日志，不碰 Event.meta**。
+        # 外部只能看到 final → translation 的混合值，拆不开就只能猜瓶颈。
+        supports_ctx = bool(getattr(self._mt, "supports_context", False))
+        # 快照模式用入队那一刻的内容；legacy 仍读旧 deque（行为不变）。
+        # `_context` 只由本线程在终译成功后追加，任务执行期间不会变。
+        if ctx is None:
+            if self._ctxw is None:
+                context = list(self._context.copy())
+                ctx_state = "legacy"
             else:
-                context = list(ctx.pairs)
-                ctx_state = "ok" if context else "empty"
-            ctx_sent = len(context) if supports_ctx else 0
-            # 因字符预算被丢掉的上文条数（待译正文从不受预算影响）
-            ctx_trimmed = ctx.trimmed if (ctx is not None and supports_ctx) else 0
-            plan = None
-            t_prep_done = t_deq
-            if not provisional and self._glossary is not None:
-                # 术语只在定稿注入：草稿每 0.45s 一次，带上术语块会推高首译延迟。
-                # 截断/冲突都记在 bench，不阻断这句翻译。
-                try:
-                    limit = max(1, min(32, int(self.cfg.mt.glossary_limit or 8)))
-                except (TypeError, ValueError):
-                    limit = 8
-                plan = plan_injection(
-                    self._glossary,
-                    text,
-                    src_lang=self._source_lang() or "auto",
-                    dst_lang=self.cfg.mt.target_lang or "auto",
-                    domain=(str(self.cfg.mt.glossary_domain or "").strip() or None),
-                    limit=limit,
-                    provider_mode=getattr(self._mt, "glossary_mode", "none"),
+                # 快照模式但 provider 不吃上下文：不给，也不退回旧 deque
+                context = []
+                ctx_state = "unsupported"
+        elif ctx.scope != self._ctx_scope():
+            # 入队后跨了会话/语种：旧方向的句子一句都不发，但**照常翻译**，
+            # 不能因此丢掉定稿，也不能把 legacy 的 deque 混进来。
+            context = []
+            ctx_state = "scope_mismatch"
+        else:
+            context = list(ctx.pairs)
+            ctx_state = "ok" if context else "empty"
+        ctx_sent = len(context) if supports_ctx else 0
+        # 因字符预算被丢掉的上文条数（待译正文从不受预算影响）
+        ctx_trimmed = ctx.trimmed if (ctx is not None and supports_ctx) else 0
+        plan = None
+        t_prep_done = t_deq
+        if not provisional and self._glossary is not None:
+            # 术语只在定稿注入：草稿每 0.45s 一次，带上术语块会推高首译延迟。
+            # 截断/冲突都记在 bench，不阻断这句翻译。
+            try:
+                limit = max(1, min(32, int(self.cfg.mt.glossary_limit or 8)))
+            except (TypeError, ValueError):
+                limit = 8
+            plan = plan_injection(
+                self._glossary,
+                text,
+                src_lang=self._source_lang() or "auto",
+                dst_lang=self.cfg.mt.target_lang or "auto",
+                domain=(str(self.cfg.mt.glossary_domain or "").strip() or None),
+                limit=limit,
+                provider_mode=getattr(self._mt, "glossary_mode", "none"),
+            )
+            t_prep_done = self._clock()
+            prepare_ms = (t_prep_done - t_deq) * 1000
+            bench.note(
+                "mt_glossary",
+                **glossary_bench_fields(
+                    plan,
+                    row=row_id,
+                    seg=seg_id,
+                    provider=getattr(self._mt, "name", ""),
+                    context_sent=ctx_sent,
+                    prepare_ms=prepare_ms,
+                ),
+            )
+        terms = list(plan.hints) if plan is not None and plan.hints else None
+        cached_final = (
+            self._try_cached_qwen_final(row_id, text)
+            if (not provisional and caps.uses_qwen_zh_audit(self.cfg) and not terms)
+            else ""
+        )
+        en_resolved: tuple[str, bool] | None = None
+        if not cached_final and not provisional and caps.uses_caption_en_audit(self.cfg):
+            t_en_start = self._clock()
+            try:
+                en_resolved = self._resolve_en_caption_final(row_id, seg_id, rev, text, context, terms=terms)
+            except TranslationError as e:
+                t_call_end = self._clock()
+                self._note_mt(
+                    row_id, seg_id, rev, provisional, t_enq, t_deq,
+                    t_prep_done, t_en_start, t_call_end, False,
+                    in_len=len(text),
+                    context_sent=ctx_sent,
+                    context_state=ctx_state,
+                    context_trimmed=ctx_trimmed,
                 )
-                t_prep_done = self._clock()
-                prepare_ms = (t_prep_done - t_deq) * 1000
-                bench.note(
-                    "mt_glossary",
-                    **glossary_bench_fields(
-                        plan,
-                        row=row_id,
-                        seg=seg_id,
-                        provider=getattr(self._mt, "name", ""),
-                        context_sent=ctx_sent,
-                        prepare_ms=prepare_ms,
-                    ),
+                self._fail_mt(row_id, rev, type(e).__name__, draft=provisional, cause=e.__cause__)
+                self._emit(Event("error", seg_id, str(e), meta={"scope": "mt"}))
+                return
+            except Exception as e:
+                t_call_end = self._clock()
+                self._note_mt(
+                    row_id, seg_id, rev, provisional, t_enq, t_deq,
+                    t_prep_done, t_en_start, t_call_end, False,
+                    in_len=len(text),
+                    context_sent=ctx_sent,
+                    context_state=ctx_state,
+                    context_trimmed=ctx_trimmed,
                 )
+                self._fail_mt(row_id, rev, type(e).__name__, draft=provisional, cause=e.__cause__)
+                self._emit(Event("error", seg_id, f"{type(e).__name__}: {e}", meta={"scope": "mt"}))
+                return
+            if en_resolved is not None:
+                out, zero_call = en_resolved
+                t_call_start = t_en_start
+                t_call_end = t_call_start if zero_call else self._clock()
+                stream_id = None
+        if cached_final:
+            t_call_start = self._clock()
+            out = cached_final
+            t_call_end = t_call_start
+            stream_id = None
+        elif en_resolved is not None:
+            pass
+        else:
             # 调用起止直接取时钟：log 构造/写盘发生在 prep_done 与 call_start 之间，
             # 只进 overhead，不会混进 call_ms。
             # 字符计量放在**真正调用前**：入队后被挤掉/过期的草稿没有送给
             # provider，不能算一次翻译调用（P4-07-A）。
             with self._mt_gate_lock:
                 self._usage.add_chars(getattr(self._mt, "name", self.cfg.mt.provider), len(text))
-            self._mt_busy = True
             t_call_start = self._clock()
             if captioned:
                 interval = (self.cfg.interim.interval_s if self.cfg.mt.provider == "deepseek"
                             else LIVE_CAPTION_HISTORY_INTERVAL_S)
                 self._live_caption_history_next_at = t_call_start + interval
             stream_id = None
-            terms = list(plan.hints) if plan is not None and plan.hints else None
             try:
-                if getattr(self._mt, "streaming", False) and not captioned:
-                    self._mt_stream_serial += 1
-                    stream_id = self._mt_stream_serial
+                allow_stream = getattr(self._mt, "streaming", False) and (
+                    not captioned
+                    or (
+                        self._is_chirp3()
+                        and (caps.uses_google_zh_audit(self.cfg) or caps.uses_caption_en_audit(self.cfg))
+                        and not provisional
+                        and not self._book.get(row_id).translation
+                        and not self._has_live_caption_for_row(row_id)
+                        and "…" not in text
+                        and len(live_caption_units(text, self.cfg)) == 1
+                        and (single_caption_sentence(text) if caps.uses_google_zh_audit(self.cfg) else True)
+                    )
+                    or (
+                        caps.uses_qwen_zh_audit(self.cfg)
+                        and not provisional
+                        and not self._book.get(row_id).translation
+                        and not self._has_live_caption_for_row(row_id)
+                        and "…" not in text
+                        and len(live_caption_units(text, self.cfg)) <= 2
+                    )
+                )
+                if caps.uses_reading_first_mai_zh(self.cfg) and self._book.get(row_id).translation:
+                    allow_stream = False
+                if allow_stream:
+                    with self._mt_gate_lock:
+                        self._mt_stream_serial += 1
+                        stream_id = self._mt_stream_serial
                 if stream_id is not None:
                     out = self._read_mt_stream(
                         row_id, seg_id, rev, provisional, text, context,
@@ -3678,10 +4344,9 @@ class Engine:
                     context_state=ctx_state,
                     context_trimmed=ctx_trimmed,
                 )
-                self._mt_busy = False
-                self._fail_mt(row_id, rev, type(e).__name__, draft=provisional)
+                self._fail_mt(row_id, rev, type(e).__name__, draft=provisional, cause=e.__cause__)
                 self._emit(Event("error", seg_id, str(e), meta={"scope": "mt"}))
-                continue
+                return
             except Exception as e:
                 t_call_end = self._clock()
                 self._note_mt(
@@ -3692,58 +4357,54 @@ class Engine:
                     context_state=ctx_state,
                     context_trimmed=ctx_trimmed,
                 )
-                self._mt_busy = False
-                self._fail_mt(row_id, rev, type(e).__name__, draft=provisional)
+                self._fail_mt(row_id, rev, type(e).__name__, draft=provisional, cause=e.__cause__)
                 self._emit(Event("error", seg_id, f"{type(e).__name__}: {e}", meta={"scope": "mt"}))
-                continue
-            self._note_mt(
-                row_id, seg_id, rev, provisional, t_enq, t_deq,
-                t_prep_done, t_call_start, t_call_end, bool(out), len(out or ""),
-                in_len=len(text),
-                context_sent=ctx_sent,
-                context_state=ctx_state,
-                context_trimmed=ctx_trimmed,
-            )
-            # 在途状态要**覆盖到这条作业真正结案**（发布/失败/同文），
-            # 否则停机排空会在"调用已返回、还没发布"的缝里看到 inflight=0，
-            # 提前判 drained，最后一条译文被丢。
-            if not out:
-                if stream_id is not None:
-                    self._close_mt_preview(row_id, stream_id, discard=True)
-                self._mt_busy = False
-                self._fail_mt(row_id, rev, "empty_output", draft=provisional)
-                continue
-
-            # 该不该显示由 Line 决定：草稿不能盖终稿、旧版本不能盖新版本、
-            # 封口之后不再接受草稿。这里只管发。
-            # **原文版本核对与受理在同一把行锁里**：满队时新版可能被拒、或新版
-            # 还在排队，这条旧版译文一旦上屏，观众看到的就是已被原文否定的那句
-            # （"阀门保持开启" 没有 "仅当警报解除"）。核对与写入分开做的话，
-            # 中间原文再长一版，旧译文照样会过检查（A 的第二个并发反例）。
-            ok, reason = self._publish_translation_ex(
-                row_id, out, rev, draft=provisional, timing_id=seg_id,
-                # 草稿同样带送译快照：草稿也可能在原文改写后才回来，
-                # 只靠"草稿不核对"会把它贴到已经不是同一句的正文上。
-                source_text=text,
-            )
+                return
+        self._note_mt(
+            row_id, seg_id, rev, provisional, t_enq, t_deq,
+            t_prep_done, t_call_start, t_call_end, bool(out), len(out or ""),
+            in_len=len(text),
+            context_sent=ctx_sent,
+            context_state=ctx_state,
+            context_trimmed=ctx_trimmed,
+        )
+        # 在途状态要**覆盖到这条作业真正结案**（发布/失败/同文），
+        # 否则停机排空会在"调用已返回、还没发布"的缝里看到 inflight=0，
+        # 提前判 drained，最后一条译文被丢。
+        if not out:
             if stream_id is not None:
-                self._close_mt_preview(row_id, stream_id, discard=not ok)
-            if not ok:
-                self._mt_busy = False
-                if not provisional:
-                    self._note_mt_suppressed(row_id, rev, out, reason=reason)
-                continue
-            if provisional:
-                self._mt_busy = False
-                continue
+                self._close_mt_preview(row_id, stream_id, discard=True)
+            self._fail_mt(row_id, rev, "empty_output", draft=provisional)
+            return
 
-            # 旧 deque 仍然维护：legacy 模式靠它取上下文；snapshot 模式不读它，
-            # 但保留追加的代价只有一次 append，切回 legacy 时不会突然断档。
-            self._context.append((text, out))
-            self._settle(seg_id, out)
-            self._mt_busy = False
+        # 该不该显示由 Line 决定：草稿不能盖终稿、旧版本不能盖新版本、
+        # 封口之后不再接受草稿。这里只管发。
+        # **原文版本核对与受理在同一把行锁里**：满队时新版可能被拒、或新版
+        # 还在排队，这条旧版译文一旦上屏，观众看到的就是已被原文否定的那句
+        # （"阀门保持开启" 没有 "仅当警报解除"）。核对与写入分开做的话，
+        # 中间原文再长一版，旧译文照样会过检查（A 的第二个并发反例）。
+        ok, reason = self._publish_translation_ex(
+            row_id, out, rev, draft=provisional, timing_id=seg_id,
+            # 草稿同样带送译快照：草稿也可能在原文改写后才回来，
+            # 只靠"草稿不核对"会把它贴到已经不是同一句的正文上。
+            source_text=text,
+        )
+        if stream_id is not None:
+            self._close_mt_preview(row_id, stream_id, discard=not ok)
+        if not ok:
+            if not provisional:
+                self._note_mt_suppressed(row_id, rev, out, reason=reason)
+            return
+        if provisional:
+            return
 
-    def _fail_mt(self, row_id: int, rev: int, reason: str, *, draft: bool = False) -> None:
+        # 旧 deque 仍然维护：legacy 模式靠它取上下文；snapshot 模式不读它，
+        # 但保留追加的代价只有一次 append，切回 legacy 时不会突然断档。
+        self._context.append((text, out))
+        self._settle(seg_id, out)
+
+    def _fail_mt(self, row_id: int, rev: int, reason: str, *, draft: bool = False,
+                 cause: BaseException | None = None) -> None:
         """翻译作业没有产出：记终态。
 
         **草稿和定稿必须分开记**：草稿从来没进过 `_mt_inbox`，没有 `mt_submit`；
@@ -3752,6 +4413,9 @@ class Engine:
         """
         kind = "mt_draft_fail" if draft else "mt_fail"
         bench.note(kind, run=self._run_no, row=row_id, rev=rev, reason=reason)
+        if self._mt_audit is not None:
+            self._mt_audit.note(kind, run=self._run_no, row=row_id, rev=rev, reason=reason,
+                                cause=type(cause).__name__ if cause else None)
 
     def _note_mt_suppressed(
         self, row_id: int, rev: int, out: str, *, reason: str = ""
@@ -3773,7 +4437,16 @@ class Engine:
             line = self._book.get(row_id)
             cur = (line.translation or "").strip()
             kind = "mt_dup" if cur and cur == (out or "").strip() else "mt_drop_stale"
-        bench.note(kind, run=self._run_no, row=row_id, rev=rev)
+        self._mt_note(kind, run=self._run_no, row=row_id, rev=rev)
+
+    @property
+    def mt_audit(self) -> MtAudit | None:
+        return self._mt_audit
+
+    def _mt_note(self, kind: str, **fields) -> None:
+        bench.note(kind, **fields)
+        if self._mt_audit is not None:
+            self._mt_audit.note(kind, **fields)
 
     def _note_mt(
         self,
@@ -3833,7 +4506,7 @@ class Engine:
                 )
             )
 
-        bench.note(
+        self._mt_note(
             "mt",
             row=row_id,
             seg=seg_id,
@@ -3855,6 +4528,8 @@ class Engine:
             context_state=context_state,
             context_trimmed=context_trimmed,
         )
+        if self._mt_audit is not None:
+            self._mt_audit.flush()
 
     # ------------------------------------------------------------------ 事件
     def _note_caption_row(self, ev: Event) -> Event | None:
@@ -3897,6 +4572,16 @@ class Engine:
             return None
 
     def _emit(self, ev: Event) -> None:
+        if (ev.kind in ("partial", "final") and ev.seg_id >= self._mai_display[0]
+                and caps.uses_reading_first_mai_zh(self.cfg)):
+            with self._mt_gate_lock:
+                displayed_row, _ = self._mai_display
+                if ev.seg_id >= displayed_row:
+                    if ev.seg_id > displayed_row:
+                        self._drop_one_draft(displayed_row)
+                        if self._mai_draft_job and self._mai_draft_job[0] < ev.seg_id:
+                            self._mai_draft_job = None
+                    self._mai_display = (ev.seg_id, ev.text)
         caption_update = self._note_caption_row(ev)
         # 错误必须留痕：无窗口启动时这些提示只在上飘一下就没了，事后没法查。
         # 写进 logs/app.log（stdout 已被 _ensure_streams 重定向）。

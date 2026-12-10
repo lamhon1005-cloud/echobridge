@@ -514,3 +514,56 @@ def test_renamed_source_word_keeps_the_translation_on_screen(qapp):
     assert shown and shown[0].dst.text().strip() not in ("", "…"), shown[0].dst.text()
     assert "Kapetsky" in " ".join(shown[0].dst.text().split())
     ov.close()
+
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_mai_waits_for_final_paint_even_with_one_visible_row(qapp, monkeypatch, delivered):
+    clock = [100.0]
+    monkeypatch.setattr(O, "monotonic", lambda: clock[0])
+    ov = _board(qapp, history=1, width=480, height=80)
+    ov.cfg.asr.provider, ov.cfg.azure.language, ov.cfg.mt.target_lang = "azure_mai_sdk", "zh", "en"
+    ov.cfg.ui.motion = "off"
+    try:
+        _say(ov, qapp, 1, "final", SHORT_A, rev=1)
+        _say(ov, qapp, 1, "draft_translation", "Draft.", src_rev=1)
+        clock[0] += 4  # A mature draft must not consume the final's opportunity to paint.
+        _say(ov, qapp, 2, "partial", SHORT_B)
+        assert [r.seg_id for r in _visible(ov)] == [1]
+        clock[0] += 1
+        if delivered:
+            _say(ov, qapp, 1, "translation", "First complete translation.", src_rev=1, seq=2)
+            row, = _visible(ov)
+            assert row.seg_id == 1 and row.final_painted_at is not None
+            _say(ov, qapp, 2, "draft_translation", "Next caption.", src_rev=0)
+        else:
+            clock[0] += O.HISTORY_WAIT_MS / 1000
+        ov._flush_layout()
+        assert [r.seg_id for r in _visible(ov)] == [2]
+    finally:
+        ov.close()
+
+
+def test_mai_oversized_final_fits_both_labels_and_restores_type(qapp):
+    ov = _board(qapp, history=1, width=1200, height=267)
+    ov.cfg.asr.provider, ov.cfg.azure.language, ov.cfg.mt.target_lang = "azure_mai_sdk", "zh", "en"
+    ov.cfg.ui.motion = "off"
+    source = SHORT_A * 4
+    target = " ".join(["Every person in this room has heard the closing statement."] * 7)
+    try:
+        _say(ov, qapp, 1, "final", source, rev=1)
+        _say(ov, qapp, 1, "translation", target, src_rev=1)
+        row, = _visible(ov)
+        for height in (267, 1000):
+            ov.resize(1200, height)
+            qapp.processEvents()
+            ov._flush_layout()
+            assert row.src.text().replace("\n", "") == source
+            assert " ".join(row.dst.text().split()) == target
+            assert row.dst.visibleRegion().boundingRect().contains(row.dst.rect())
+            if height == 267:
+                assert row.dst.font().pixelSize() < ov.font_px
+            else:
+                assert row.dst.font().pixelSize() == ov.font_px
+    finally:
+        ov.close()

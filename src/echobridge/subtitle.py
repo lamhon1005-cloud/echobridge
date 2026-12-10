@@ -153,7 +153,7 @@ def live_caption_units(text: str, cfg=None) -> list[str]:
                 and cfg.google.model == "short" and cfg.mt.source_lang == "zh")
     monotonic_zh = (cfg is not None and cfg.mt.source_lang == "zh"
                     and ((cfg.asr.provider == "google" and not short_zh)
-                         or cfg.asr.provider == "gemini_transcribe"))
+                         or cfg.asr.provider in ("gemini_transcribe", "qwen_cloud_asr")))
     # Short 经常把两三个字的临时猜测也标成句号，第二块须留给上一句及其迟译。
     clause_limit = 68 if short_zh else 48
 
@@ -176,6 +176,12 @@ def live_caption_units(text: str, cfg=None) -> list[str]:
                     ends = [mark.end() for mark in pauses if mark.end() >= 12]
                     if ends:
                         cut = ends[-1]
+                    elif cfg is not None and cfg.asr.provider == "qwen_cloud_asr":
+                        from .asr.zh_boundary import word_boundaries
+                        bounds = word_boundaries(clause[:48]) or set(range(1, min(48, len(clause))))
+                        cand = [b for b in sorted(bounds) if 24 <= b <= 42]
+                        if cand:
+                            cut = cand[-1]
                 if not cut:
                     break
                 units.append(clause[:cut].strip())

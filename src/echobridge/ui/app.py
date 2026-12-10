@@ -25,6 +25,7 @@ from ..events import Event
 from ..usage import UsageTracker
 from .background import run_background
 from .fonts import apply_ui_font
+from .mt_paint_audit import MtPaintAudit
 from .overlay import Overlay
 from .panel import PANEL_TITLE, ControlPanel
 from .theme import install_wheel_guard
@@ -46,6 +47,7 @@ class Bridge(QObject):
 
 class Application:
     def __init__(self, cfg: AppConfig) -> None:
+        self._mt_paint_audit = None
         self.cfg = cfg
         self.app = QApplication(sys.argv)
         # 全局装上：滚轮别把下拉/数字框的值滚歪了
@@ -603,6 +605,15 @@ class Application:
             run = (ev.meta or {}).get("run")
             if run is not None and int(run) != self.engine.run_no:
                 return
+        if ev.kind == "status" and ev.text == "started":
+            if self._mt_paint_audit is not None:
+                self._mt_paint_audit.close()
+                self._mt_paint_audit = None
+            ledger = getattr(self.engine, "mt_audit", None)
+            if ledger is not None:
+                self._mt_paint_audit = MtPaintAudit(self.app, ledger, self.panel, self.overlay)
+        if self._mt_paint_audit is not None:
+            self._mt_paint_audit.observe(ev)
         self.panel.apply_event(ev)
         if self.meeting and ev.kind in ("partial","final","translation","draft_translation","sealed","retract"):
             self.meeting.caption(ev,*self.panel.transcript_row(ev.seg_id))

@@ -463,7 +463,7 @@ class UiConfig:
     #: **只影响绘制**：事件、翻译、封口一律不等动画。
     motion: str = "soft"
     #: 滚动时长（毫秒）。期间合并新的显示更新。
-    motion_ms: int = 450
+    motion_ms: int = 720
     #: 左侧字幕内容列占整条字幕带的宽度比例。字号随窗口尺寸缩放。
     content_ratio: float = 0.95
 

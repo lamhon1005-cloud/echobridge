@@ -714,7 +714,65 @@ def uses_live_caption_units(cfg: Any) -> bool:
     pair = (cfg.mt.source_lang, cfg.mt.target_lang)
     if cfg.asr.provider == "google":
         return pair in (("en", "zh"), ("zh", "en"))
+    if cfg.asr.provider == "qwen_cloud_asr":
+        src = (cfg.mt.source_lang or cfg.azure.language or "zh").strip().lower()
+        dst = (cfg.mt.target_lang or "").strip().lower()
+        return (src == "zh" and dst not in ("", "zh")) or (src == "en" and dst not in ("", "en"))
+    if cfg.asr.provider == "azure_mai_sdk":
+        src = (cfg.mt.source_lang or cfg.azure.language or "en").strip().lower()
+        dst = (cfg.mt.target_lang or "").strip().lower()
+        return src == "en" and dst not in ("", "en")
     return cfg.asr.provider == "volc" and pair == ("en", "zh")
+
+
+def uses_reading_first_mai_zh(cfg: Any) -> bool:
+    """Azure MAI 中文阅读优先路径：上游按字数/句数动态分段，行内不拆块、译文整包稳刷。"""
+    if getattr(cfg, "mode", "") != "interp" or cfg.asr.provider != "azure_mai_sdk":
+        return False
+    source = (cfg.azure.language or cfg.mt.source_lang or "zh").strip()
+    return source == "zh" and (cfg.mt.target_lang or "").strip() not in ("", "zh")
+
+
+def uses_gemini_zh_audit(cfg: Any) -> bool:
+    """Gemini 3.5 Transcribe Live 中译英路径：开启逐版本对账、块级版本保护与悬浮绘制优化。"""
+    if getattr(cfg, "mode", "") != "interp" or cfg.asr.provider != "gemini_transcribe":
+        return False
+    source = (cfg.mt.source_lang or cfg.azure.language or "zh").strip().lower()
+    return source == "zh" and (cfg.mt.target_lang or "").strip().lower() not in ("", "zh")
+
+
+def uses_google_zh_audit(cfg: Any) -> bool:
+    """Google Cloud Speech 中译英（句块云端同传）路径：开启逐版本对账、块级版本保护与悬浮绘制优化。"""
+    if not uses_live_caption_units(cfg) or cfg.asr.provider != "google":
+        return False
+    source = (cfg.mt.source_lang or cfg.google.language or "zh").strip().lower()
+    return source == "zh" and (cfg.mt.target_lang or "").strip().lower() not in ("", "zh")
+
+
+def uses_qwen_zh_audit(cfg: Any) -> bool:
+    """千问 3.1 流式识别中译英（句块云端同传）路径：开启逐版本对账、块级版本保护与悬浮绘制优化。"""
+    if not uses_live_caption_units(cfg) or cfg.asr.provider != "qwen_cloud_asr":
+        return False
+    source = (cfg.mt.source_lang or cfg.azure.language or "zh").strip().lower()
+    return source == "zh" and (cfg.mt.target_lang or "").strip().lower() not in ("", "zh")
+
+
+def uses_caption_zh_audit(cfg: Any) -> bool:
+    """句块送译中文中译英审计与绘制优化路径（Gemini / Google / Qwen 3.1）。"""
+    return uses_gemini_zh_audit(cfg) or uses_google_zh_audit(cfg) or uses_qwen_zh_audit(cfg)
+
+
+def uses_caption_en_audit(cfg: Any) -> bool:
+    """句块送译英文英译中审计与绘制优化路径（Gemini / Azure MAI / Qwen 3.1 / Google）。"""
+    if not uses_live_caption_units(cfg):
+        return False
+    if cfg.asr.provider not in ("gemini_transcribe", "azure_mai_sdk", "qwen_cloud_asr", "google"):
+        return False
+    if cfg.asr.provider == "google":
+        source = (cfg.mt.source_lang or cfg.google.language or "en").strip().lower()
+    else:
+        source = (cfg.mt.source_lang or cfg.azure.language or "en").strip().lower()
+    return source == "en" and (cfg.mt.target_lang or "").strip().lower() not in ("", "en")
 
 
 def engine_choices() -> list[tuple[str, str]]:

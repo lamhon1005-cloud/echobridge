@@ -384,8 +384,10 @@ def t_ui_stream(ctx):
     p.sld_stream_font.setValue(24)
     a.app.processEvents()
     eq(a.cfg.ui.stream_font_px, 24, "字号写回配置")
-    # 这条用例自己钉住"中文"，不吃外部配置。
+    # 这条用例自己钉住"中文"与通用引擎，不吃外部配置。
+    prev_provider = p.cfg.asr.provider
     prev_asr_lang, prev_src = p.cfg.asr.language, p.cfg.mt.source_lang
+    p.cfg.asr.provider = "rumble2_flash"
     p.cfg.asr.language, p.cfg.mt.source_lang = "zh", "zh"
     a.app.processEvents()
     # 每块一句：行（RowAssembler）只在真句末换行，界面一块一句，
@@ -443,6 +445,7 @@ def t_ui_stream(ctx):
         "开始按钮越界",
     )
     a.overlay.set_running(False)
+    p.cfg.asr.provider = prev_provider
     p.cfg.asr.language, p.cfg.mt.source_lang = prev_asr_lang, prev_src
     return f"字号 24px、中文 6 句→{len(blocks)} 块、中英文都是每块 1 句、按钮两态正常"
 
@@ -461,6 +464,8 @@ def t_ui_stream_no_dup(ctx):
 
     a = ctx["app"]
     p = a.panel
+    prev_provider = p.cfg.asr.provider
+    p.cfg.asr.provider = "rumble2_flash"
     p.clear_stream()
 
     steps = [
@@ -511,6 +516,7 @@ def t_ui_stream_no_dup(ctx):
         f"每块都该落在句号上：{texts}",
     )
     p.clear_stream()
+    p.cfg.asr.provider = prev_provider
     return f"{len(texts)} 块，无重复、无小写开头、块数只增不减"
 
 

@@ -51,6 +51,7 @@ from .google_options import (
     LOCATIONS as GOOGLE_LOCATIONS,
     MODELS as GOOGLE_MODELS,
     check as google_check,
+    compatible_location as google_compatible_location,
     suggest as google_suggest,
 )
 from .preview import SubtitlePreview
@@ -727,7 +728,7 @@ class SettingsDialog(QDialog):
         form.addRow("Google 模型", self.cmb_g_model)
         form.addRow("Google 区域", area_box)
         form.addRow("可用性", self.lab_google)
-        self.cmb_g_model.currentIndexChanged.connect(self._sync_google_hint)
+        self.cmb_g_model.currentIndexChanged.connect(self._on_google_model_changed)
         self.cmb_g_area.currentIndexChanged.connect(self._sync_google_hint)
         self._ping_rows: list = []
         self.g_rows = [
@@ -741,7 +742,7 @@ class SettingsDialog(QDialog):
         self.ed_gem_key.setPlaceholderText("AIza…（aistudio.google.com/apikey，留空则读 GEMINI_API_KEY）")
         self.cmb_gem_mode = QComboBox()
         self.cmb_gem_mode.addItem("逐字模式 VERBATIM（实时同传推荐）", "VERBATIM")
-        self.cmb_gem_mode.addItem("智能整理 SMART（去口水词、自动整理）", "SMART")
+        self.cmb_gem_mode.addItem("智能整理 SMART（去口水词；多说话人快切时可能精简过渡句）", "SMART")
         self.chk_gem_auto_lang = QCheckBox("自动识别多语种与混说（忽略主面板源语言提示）")
         self.ed_gem_phr = QLineEdit()
         self.ed_gem_phr.setPlaceholderText("热词/专有名词，逗号分隔（最多 1000 条）")
@@ -1213,7 +1214,28 @@ class SettingsDialog(QDialog):
         if idx >= 0:
             cmb.setCurrentIndex(idx)
 
-    def _sync_google_hint(self) -> None:
+    def _on_google_model_changed(self, _index: int | None = None) -> None:
+        model = self.cmb_g_model.currentData()
+        area = self.cmb_g_area.currentData()
+        auto_switched: tuple[str, str] | None = None
+        if model and area:
+            target = google_compatible_location(model, area, self.cfg.mt.source_lang)
+            if target != area:
+                prev = self.cmb_g_area.blockSignals(True)
+                try:
+                    self._select(self.cmb_g_area, target)
+                finally:
+                    self.cmb_g_area.blockSignals(prev)
+                if self.cmb_g_area.currentData() == target:
+                    auto_switched = (area, target)
+        self._sync_google_hint(auto_switched=auto_switched)
+
+    def _sync_google_hint(
+        self,
+        _index: int | None = None,
+        *,
+        auto_switched: tuple[str, str] | None = None,
+    ) -> None:
         model = self.cmb_g_model.currentData()
         area = self.cmb_g_area.currentData()
         if not model or not area:
@@ -1225,6 +1247,9 @@ class SettingsDialog(QDialog):
             text = f"✗ {note}——{google_suggest(model, area)}"
         else:
             text = f"· {note}"
+        if auto_switched is not None:
+            old_area, new_area = auto_switched
+            text += f"（已自动将区域从 {old_area} 切到 {new_area}）"
         if self._ping_rows:
             from ..netprobe import ranked
 
@@ -1309,8 +1334,14 @@ class SettingsDialog(QDialog):
 
         self.ed_g_sa.setText(self.cfg.google.service_account_file)
         self.ed_g_tok.setText(self.cfg.google.access_token)
-        self._select(self.cmb_g_model, self.cfg.google.model or DEFAULT_MODEL)
-        self._select(self.cmb_g_area, self.cfg.google.area or DEFAULT_LOCATION)
+        prev_model = self.cmb_g_model.blockSignals(True)
+        prev_area = self.cmb_g_area.blockSignals(True)
+        try:
+            self._select(self.cmb_g_model, self.cfg.google.model or DEFAULT_MODEL)
+            self._select(self.cmb_g_area, self.cfg.google.area or DEFAULT_LOCATION)
+        finally:
+            self.cmb_g_model.blockSignals(prev_model)
+            self.cmb_g_area.blockSignals(prev_area)
         self._sync_google_hint()
 
         gem = self.cfg.gemini_transcribe

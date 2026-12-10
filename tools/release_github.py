@@ -16,6 +16,7 @@ Release 正文默认取 `docs/DEVLOG.md` **顶部那一条**——发版说明�
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -117,7 +118,9 @@ def client(token: str) -> httpx.Client:
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         },
-        timeout=httpx.Timeout(60.0, read=600.0),
+        # 安装包 90 MB 上下：写超时必须和读超时一样宽。
+        # 2026-12-08 v0.3.7 就是写超时 60s 把上传掐断，Release 停在「已发布但没有附件」。
+        timeout=httpx.Timeout(connect=60.0, read=900.0, write=900.0, pool=60.0),
         follow_redirects=True,
     )
 
@@ -154,26 +157,36 @@ def upload_asset(http: httpx.Client, repo: str, release: dict, asset: Path) -> d
     if old is not None:
         http.delete(f"{API}/repos/{repo}/releases/assets/{old['id']}").raise_for_status()
         print(f"删除旧资产：{asset.name}")
-    print(f"上传 {asset.name}（{asset.stat().st_size / 1048576:.1f} MB）…")
     payload = asset.read_bytes()
+    local_sha = hashlib.sha256(payload).hexdigest()
+    print(f"上传 {asset.name}（{len(payload) / 1048576:.1f} MB）…")
     # 刚建好的 Release 在 uploads 主机上有一小段缓存延迟，偶尔 404；
-    # 也可能遇到 5xx。重试几次比让人重跑一遍整条发布流程便宜得多。
-    for attempt in range(1, 5):
-        response = http.post(
-            f"{UPLOADS}/repos/{repo}/releases/{release['id']}/assets",
-            params={"name": asset.name},
-            content=payload,
-            headers={"Content-Type": "application/octet-stream"},
-        )
+    # 也可能遇到 5xx，或者大文件上传中途超时/断流。重试几次比让人重跑一遍整条发布流程便宜得多。
+    response = None
+    for attempt in range(1, 6):
+        try:
+            response = http.post(
+                f"{UPLOADS}/repos/{repo}/releases/{release['id']}/assets",
+                params={"name": asset.name},
+                content=payload,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            print(f"第 {attempt} 次上传传输异常（{type(exc).__name__}: {exc}），5 秒后重试…")
+            time.sleep(5)
+            continue
         if response.status_code < 400:
             break
         if response.status_code not in (404, 500, 502, 503, 504):
             raise SystemExit(f"上传失败 {response.status_code}：{response.text[:500]}")
-        print(f"第 {attempt} 次上传返回 {response.status_code}，3 秒后重试…")
-        time.sleep(3)
+        print(f"第 {attempt} 次上传返回 {response.status_code}，5 秒后重试…")
+        time.sleep(5)
     else:
-        raise SystemExit(f"上传失败 {response.status_code}：{response.text[:500]}")
+        raise SystemExit("上传多次失败，Release 已建但没有附件——用补传脚本续传，别直接重跑整条流程")
     data = response.json()
+    digest = (data.get("digest") or "").removeprefix("sha256:").strip().lower()
+    if digest and digest != local_sha:
+        raise SystemExit(f"上传后 digest 与本地不一致：{digest} != {local_sha}")
     print(f"资产已上传：{data['name']}  digest={data.get('digest') or '（源未返回）'}")
     return data
 
