@@ -292,10 +292,10 @@ class DashScopeConfig:
 
 @dataclass
 class GeminiTranscribeConfig:
-    """Gemini 3.5 Transcribe Live（Gemini Live API 实时转写）。"""
+    """Gemini Transcribe Live 1（Gemini Live API 实时转写）。"""
 
     api_key: str = field(default="", repr=False)
-    model: str = "gemini-3.5-transcribe-live"
+    model: str = "gemini-transcribe-live-1"
     mode: str = "VERBATIM"           # VERBATIM | SMART
     auto_language: bool = False      # True 时留空 languageCodes，自动识别多语种与混说
     phrases: list[str] = field(default_factory=list)
@@ -738,6 +738,12 @@ class AppConfig:
                     setattr(target, k, v)
         if (cfg.tencent.model or "").strip() == "hy-mt2-pro":
             cfg.tencent.model = TencentMtConfig.model
+        if (cfg.gemini_transcribe.model or "").strip() in (
+            "",
+            "gemini-3.5-transcribe-live",
+            "models/gemini-3.5-transcribe-live",
+        ):
+            cfg.gemini_transcribe.model = GeminiTranscribeConfig.model
         if cfg.asr.provider == "sherpa_online":
             cfg.asr.provider = AsrConfig.provider
         if cfg.asr.provider == "azure_mai":

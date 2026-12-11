@@ -72,7 +72,7 @@
   },
   "gemini_transcribe": {
     "api_key": "",
-    "model": "gemini-3.5-transcribe-live",
+    "model": "gemini-transcribe-live-1",
     "mode": "VERBATIM",
     "auto_language": false,
     "phrases": [],

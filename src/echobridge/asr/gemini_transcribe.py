@@ -1,22 +1,23 @@
-"""Gemini 3.5 Transcribe Live 适配器：Gemini Live API 双向 WebSocket 流式转写。
+"""Gemini Transcribe Live 1 适配器：Gemini Live API 双向 WebSocket 流式转写。
 
 协议依据：`https://aistudio.google.com/docs/live-api/live-transcribe`
 - 端点：`wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
 - 鉴权：请求头 `x-goog-api-key`（避免密钥出现在 URL、代理日志与报错堆栈中）
-- 配置首帧：`setup.model = "models/gemini-3.5-transcribe-live"`、
+- 配置首帧：`setup.model = "models/gemini-transcribe-live-1"`、
   `setup.generationConfig.responseModalities = ["TEXT"]`、
-  `setup.inputAudioTranscription = {languageCodes, mode, [customVocabulary]}`
+  `setup.inputAudioTranscription = {languageCodes, mode, [customVocabulary]}`、
+  `setup.sessionResumption = {[handle]}`（沿用模型默认端点检测，不覆写 VAD 参数）
 - 输入音频：16kHz 16-bit mono PCM，按 100ms（3200 字节 / 1600 帧）攒包 base64 发送；
-  本地 VAD 句尾触发 Hybrid VAD `{"realtimeInput": {"audioStreamEnd": true}}` 零等待定稿。
+  本地停顿与停机时发送 `{"realtimeInput": {"audioStreamEnd": true}}` 通知本段音频结束。
 - 服务端输出：
   - `serverContent.interimInputTranscription.text`：低延迟实时中间假设
   - `serverContent.inputTranscription.text`：定稿文本（VERBATIM 为单段定稿；SMART 为累计全文）
+  - `sessionResumptionUpdate` / `goAway`：长会话句柄更新与连接到期续接
 """
 
 from __future__ import annotations
 
 import base64
-import difflib
 import json
 import re
 import threading
@@ -33,13 +34,17 @@ from ..netprobe import ws_proxy_options
 from .base import join_text
 from .link import Backoff, PendingAudio
 
-MODEL = "gemini-3.5-transcribe-live"
+MODEL = "gemini-transcribe-live-1"
+LEGACY_MODELS = frozenset((
+    "gemini-3.5-transcribe-live",
+    "models/gemini-3.5-transcribe-live",
+))
 DEFAULT_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 
-#: 内部短码 → Gemini 3.5 Transcribe Live 支持的 BCP-47 代码。
+#: 内部短码 → Gemini Transcribe Live 1 支持的 BCP-47 代码。
 LOCALE: dict[str, str] = {
     "zh": "cmn-Hans-CN",
     "en": "en-US",
@@ -53,33 +58,28 @@ LOCALE: dict[str, str] = {
 }
 
 PCM_CHUNK_BYTES = 3200          # 100ms @ 16kHz 16-bit mono（1,600 frames）
-PENDING_MAX_BYTES = 32000 * 3   # 3 秒有界缓冲
-SESSION_ROTATE_S = 540.0        # Live 转写单会话上限 10 分钟，9 分钟主动轮换
-SOFT_CAP_CHARS = 650            # 超长连续无定稿时，遇句末标点提前顺势收口，减少硬撞 900 字劈词
-HARD_CAP_CHARS = 900            # 连续无定稿时的兜底刷尾阈值
-VAD_SILENCE_MS = 500            # 服务端 VAD 停顿阈值，早于本地最小静默阈值以便及时分段
-_CJK_GAP_RE = re.compile(
-    r"(?<=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef])\s+(?=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef])"
-)
-_CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
-_LATIN_QM_EM_GLUE_RE = re.compile(r"(?<=[A-Za-z0-9])([?!])(?=[A-Za-z](?![A-Za-z0-9_-]*=))")
-_LATIN_DOT_GLUE_RE = re.compile(r"(?<=[a-z]{2})\.(?=[A-Z][a-z])")
+PENDING_MAX_BYTES = 32000 * 10  # 10 秒有界缓冲，覆盖代理握手与长会话续接窗口
+SESSION_ROTATE_S = 540.0        # Live 单连接约 10 分钟上限，9 分钟在句界主动续接
+SESSION_HARD_ROTATE_S = 585.0   # 持续无停顿讲话时，距 10 分钟上限 15 秒前强制续接
 _CLOSE_OPCODES = frozenset((8,))
 _CTRL_SKIP_OPCODES = frozenset((9, 10))
 _KEY_QS_RE = re.compile(r"((?:[?&]|\b)(?:key|access_token)=)[^&\s]+", re.IGNORECASE)
 _HDR_KEY_RE = re.compile(r"(x-goog-api-key\s*:\s*)\S+", re.IGNORECASE)
-_HARD_CLOSE_CODES = frozenset((1002, 1003, 1007, 1008, 4001, 4003, 4401, 4403))
-_HARD_ERR_WORDS = (
+_AUTH_CLOSE_CODES = frozenset((4001, 4003, 4401, 4403))
+_HARD_CLOSE_CODES = frozenset((1002, 1003, 1007, 1008)) | _AUTH_CLOSE_CODES
+_AUTH_ERR_WORDS = (
     "api key",
     "api_key",
     "permission_denied",
     "unauthenticated",
     "unauthorized",
     "forbidden",
-    "invalid_argument",
-    "not found",
     "401",
     "403",
+)
+_HARD_ERR_WORDS = _AUTH_ERR_WORDS + (
+    "invalid_argument",
+    "not found",
 )
 
 
@@ -113,13 +113,12 @@ def _slice_after_alnum(full: str, end_pos: int) -> str:
     return full[end_pos:].strip()
 
 
-def _smart_delta(prev: str, full: str) -> str:
-    """在 SMART 模式下从累计全文提取本轮新增文本（不反向导入 subtitle.py）。
+def _normalize_text(text: str) -> str:
+    return re.sub(r"\s*\r?\n+\s*", " ", str(text or "")).strip()
 
-    Gemini SMART 模式可能在后续累计全文里回改早期单字，甚至凝练旧段落导致
-    `len(full) < len(prev)`。先尝试前缀匹配，失败时再按 `prev` 尾部锚点与
-    最后公共块定位边界，避免整轮新话被静默吞掉；纯删减或仅回改旧文仍返回空串。
-    """
+
+def _smart_delta(prev: str, full: str) -> str:
+    """在 SMART 模式下从累计全文提取本轮新增文本，避免重复输出已定稿内容。"""
     p = (prev or "").strip()
     f = (full or "").strip()
     if not f:
@@ -137,57 +136,38 @@ def _smart_delta(prev: str, full: str) -> str:
     if not sf:
         return ""
     if sf.startswith(sp):
-        return _slice_after_alnum(f, pos_f[len(sp) - 1] + 1)
-    # 纯删减/回退（新累计串是旧串前缀）不能当作新内容重发
-    if sp.startswith(sf):
-        return ""
-    # 尾部锚点定位：兼容早期单字纠错及旧段落凝练变短
-    min_anchor = 6 if _CJK_CHAR_RE.search(sp[-12:]) else 10
-    min_anchor = min(min_anchor, len(sp))
-    for anchor_len in range(min(24, len(sp)), min_anchor - 1, -1):
-        tail = sp[-anchor_len:]
-        idx = sf.rfind(tail)
-        if idx >= 0:
-            end_k = idx + anchor_len
-            if end_k >= len(sf):
-                return ""
-            return _slice_after_alnum(f, pos_f[end_k - 1] + 1)
-    # 末句被改写同时追加了新话轮：取最后一段足够长的共享块作为边界
-    min_block = 4 if _CJK_CHAR_RE.search(sp) else 6
-    blocks = difflib.SequenceMatcher(None, sp, sf, autojunk=False).get_matching_blocks()
-    for a, b, size in reversed(blocks):
-        if size < min_block:
-            continue
-        end_p = a + size
-        end_f = b + size
-        if end_f >= len(sf):
+        if len(sf) == len(sp):
             return ""
-        rem_f = len(sf) - end_f
-        rem_p = len(sp) - end_p
-        if rem_f >= 6 and (rem_f > rem_p or rem_p <= 4):
-            return _slice_after_alnum(f, pos_f[end_f - 1] + 1)
-        break
+        return _slice_after_alnum(f, pos_f[len(sp) - 1] + 1)
     return ""
 
 
-def _strip_prev_tail(prev_final: str, interim: str) -> str:
-    """剥掉新话轮 interim 开头偶尔回带的上一话轮定稿尾句（只用于草稿预览）。"""
-    pf = (prev_final or "").strip()
-    im = (interim or "").strip()
-    if not pf or not im:
-        return im
-    sp, _ = _alnum_skeleton(pf)
-    sf, pos_f = _alnum_skeleton(im)
-    if not sp or not sf:
-        return im
-    min_k = 4 if _CJK_CHAR_RE.search(sf[:12]) else 10
-    max_k = min(len(sp), len(sf), 24)
-    for k in range(max_k, min_k - 1, -1):
-        if sp.endswith(sf[:k]):
-            if k >= len(sf):
-                return ""
-            return _slice_after_alnum(im, pos_f[k - 1] + 1)
-    return im
+def _parse_duration_s(value: Any) -> float | None:
+    """解析 Live API goAway.timeLeft（如 '60s' / '5.5s' / '500ms' / dict）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    if isinstance(value, dict):
+        sec = value.get("seconds")
+        nanos = value.get("nanos")
+        if sec is not None or nanos is not None:
+            try:
+                return max(0.0, float(sec or 0) + float(nanos or 0) / 1e9)
+            except (TypeError, ValueError):
+                return None
+        return None
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    try:
+        if s.endswith("ms"):
+            return max(0.0, float(s[:-2].strip()) / 1000.0)
+        if s.endswith("s"):
+            return max(0.0, float(s[:-1].strip()))
+        return max(0.0, float(s))
+    except ValueError:
+        return None
 
 
 def _sanitize_error(text: str, secret: str = "") -> str:
@@ -198,106 +178,6 @@ def _sanitize_error(text: str, secret: str = "") -> str:
     s = _HDR_KEY_RE.sub(r"\1***", s)
     s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", s)
     return s.strip()[:240]
-
-
-def _clean_cjk_spaces(text: str) -> str:
-    """清除 CJK 字符及中文标点之间的多余空白，保留英文与中英边界空格。"""
-    s = (text or "").strip()
-    if not s:
-        return ""
-    return _CJK_GAP_RE.sub("", s).strip()
-
-
-def _fix_latin_punct_spacing(text: str) -> str:
-    """修复 VERBATIM/实时转写偶发的拉丁句末标点粘连（如 bearish?are / amazing.We），排除 URL、小数与缩写。"""
-    s = (text or "").strip()
-    if not s:
-        return ""
-    if "://" in s:
-        parts = s.split(" ")
-        fixed = [p if "://" in p else _fix_latin_punct_spacing(p) for p in parts]
-        return " ".join(fixed)
-    s = _LATIN_QM_EM_GLUE_RE.sub(r"\1 ", s)
-    s = _LATIN_DOT_GLUE_RE.sub(". ", s)
-    return s
-
-
-def _clean_transcript(text: str) -> str:
-    flat = re.sub(r"\s*\r?\n+\s*", " ", str(text or ""))
-    return _fix_latin_punct_spacing(_clean_cjk_spaces(flat))
-
-
-def _recover_smart_swallowed_tail(final_text: str, peak_interim: str) -> str:
-    """SMART 模式定稿反吞段守卫：服务端定稿大幅丢弃本话轮已识别尾段时，提取被吞尾段补发。
-
-    支持两种真实吞段形态：
-    1. 短前文吞长尾（peak 骨架 >= final 的 1.35x 且多出 >= 40 字符）；
-    2. 长前文吞整段尾句（即使相对倍率 < 1.6x，只要在最后共享锚块之后 peak 仍多出 >= 60 字符
-       且至少包含 1 个完整句子，同时兼容 final 末尾补回中间问句的情况）。
-    """
-    ft = (final_text or "").strip()
-    pk = (peak_interim or "").strip()
-    if not ft or not pk or len(pk) - len(ft) < 40:
-        return ""
-    sf, _ = _alnum_skeleton(ft)
-    sp, pos_p = _alnum_skeleton(pk)
-    if len(sf) < 8:
-        return ""
-    ratio_ok = len(sp) >= int(len(sf) * 1.35)
-    abs_ok = len(sp) - len(sf) >= 60
-    if not (ratio_ok or abs_ok):
-        return ""
-    end_k = 0
-    if sp.startswith(sf):
-        end_k = len(sf)
-    else:
-        min_anchor = 6 if _CJK_CHAR_RE.search(sf[-12:]) else 10
-        min_anchor = min(min_anchor, len(sf))
-        search_limit = len(sp) - 25
-        for anchor_len in range(min(24, len(sf)), min_anchor - 1, -1):
-            tail = sf[-anchor_len:]
-            idx = sp.find(tail, 0, max(0, search_limit))
-            if idx >= 0 and idx + anchor_len <= search_limit:
-                prefix_ratio = difflib.SequenceMatcher(
-                    None, sf, sp[: idx + anchor_len], autojunk=False
-                ).ratio()
-                if prefix_ratio >= 0.65:
-                    end_k = idx + anchor_len
-                    break
-        if end_k <= 0:
-            # 兼容 final 末尾补回/润色了一句而把后续多句整段砍掉的形态：
-            # 取最后一段足够长的共享锚块，确认锚块之后 peak 显著长于 final 的尾段。
-            min_block = 6 if _CJK_CHAR_RE.search(sf) else 12
-            blocks = difflib.SequenceMatcher(None, sf, sp, autojunk=False).get_matching_blocks()
-            for a, b, size in reversed(blocks):
-                if size < min_block:
-                    continue
-                end_f = a + size
-                end_p = b + size
-                rem_f = len(sf) - end_f
-                rem_p = len(sp) - end_p
-                if rem_p >= 60 and rem_p >= rem_f + 45 and (rem_f <= 45 or rem_p >= int(rem_f * 2.2)):
-                    prefix_ratio = difflib.SequenceMatcher(
-                        None, sf[:end_f], sp[:end_p], autojunk=False
-                    ).ratio()
-                    if prefix_ratio >= 0.55:
-                        end_k = end_p
-                        break
-    if end_k <= 0 or end_k >= len(sp):
-        return ""
-    recovered = _slice_after_alnum(pk, pos_p[end_k - 1] + 1)
-    if len(recovered) < 25:
-        return ""
-    # 绝对长度触发（比例 < 1.6x）时要求被吞尾段至少包含一句完整句子，避免普通口水词精简误触发
-    if len(sp) < int(len(sf) * 1.6) and not any(p in recovered for p in ".?!。！？"):
-        return ""
-    # 防止 SMART 对末段去口水词改写时被误判为吞段：若 recovered 实词与 final 尾部明显重叠则不是吞段
-    rec_words = {w for w in re.findall(r"[a-z]{3,}", recovered.lower())}
-    if rec_words:
-        tail_words = {w for w in re.findall(r"[a-z]{3,}", ft[-max(len(recovered) + 80, 200) :].lower())}
-        if len(rec_words & tail_words) / len(rec_words) >= 0.35:
-            return ""
-    return recovered
 
 
 def _parse_close_payload(data: bytes | bytearray | str | None) -> tuple[int, str]:
@@ -314,7 +194,7 @@ def _parse_close_payload(data: bytes | bytearray | str | None) -> tuple[int, str
 
 
 class GeminiTranscribeAsr:
-    """Gemini 3.5 Transcribe Live 双向 WebSocket 流式识别适配器。"""
+    """Gemini Transcribe Live 1 双向 WebSocket 流式识别适配器。"""
 
     name = "gemini_transcribe"
     uses_server_turns = True
@@ -332,7 +212,7 @@ class GeminiTranscribeAsr:
     ) -> None:
         if not cfg.ready():
             raise RuntimeError(
-                "Gemini 3.5 Transcribe Live 需要 Gemini API Key。\n"
+                "Gemini Transcribe Live 1 需要 Gemini API Key。\n"
                 "请到 aistudio.google.com/apikey 申请，或设置环境变量 GEMINI_API_KEY。"
             )
         self.asr = asr
@@ -355,6 +235,9 @@ class GeminiTranscribeAsr:
         self._hard_failed = False
         self._opened_at = 0.0
         self._rotate_needed = False
+        self._goaway_deadline = 0.0
+        self._resume_handle = ""
+        self._connect_used_handle = False
 
         self._ready = threading.Event()
         self._turn_done_ev = threading.Event()
@@ -365,18 +248,15 @@ class GeminiTranscribeAsr:
 
         self._turns: deque[str] = deque()
         self._interim = ""
-        self._turn_peak_interim = ""
-        self._turn_peak_skel = ""
         self._smart_prev = ""
-        self._smart_recovered_tail = ""
-        self._last_final_text = ""
+        self._just_resumed = False
+        self._resume_dedup_text = ""
+        self._last_emitted_final = ""
         self._cur_seg = 0
         self._awaiting: deque[tuple[int, float]] = deque()
-        self._awaiting_peaks: dict[int, str] = {}
         self._awaiting_seg: int | None = None
         self._awaiting_since = 0.0
         self._sink = None
-        self._last_cap_at = 0.0
         self._last_partial_t = 0.0
         self._decode_ms = 0.0
 
@@ -384,8 +264,7 @@ class GeminiTranscribeAsr:
         if now is not None:
             ttl = self.server_turn_grace_s + 1.5
             while self._awaiting and now - self._awaiting[0][1] > ttl:
-                expired_seg, _ = self._awaiting.popleft()
-                self._awaiting_peaks.pop(expired_seg, None)
+                self._awaiting.popleft()
         if self._awaiting:
             self._awaiting_seg, self._awaiting_since = self._awaiting[0]
         else:
@@ -395,6 +274,14 @@ class GeminiTranscribeAsr:
     # ------------------------------------------------------------------ 协议构造
     def _api_key(self) -> str:
         return self.cfg.resolved_key()
+
+    def _resolved_model(self) -> str:
+        model = (self.cfg.model or "").strip()
+        if not model or model in LEGACY_MODELS:
+            model = MODEL
+        if not model.startswith("models/"):
+            model = f"models/{model}"
+        return model
 
     def url(self) -> str:
         raw = (self.cfg.url or "").strip() or DEFAULT_URL
@@ -422,10 +309,7 @@ class GeminiTranscribeAsr:
             return []
         return [LOCALE.get(lang, lang)]
 
-    def setup_frame(self) -> dict[str, Any]:
-        model = (self.cfg.model or MODEL).strip() or MODEL
-        if not model.startswith("models/"):
-            model = f"models/{model}"
+    def setup_frame(self, *, resume_handle: str | None = None) -> dict[str, Any]:
         transcription: dict[str, Any] = {
             "languageCodes": self._language_codes(),
             "mode": self._mode(),
@@ -433,18 +317,14 @@ class GeminiTranscribeAsr:
         vocab = [str(p).strip() for p in (self.cfg.phrases or []) if str(p).strip()][:1000]
         if vocab:
             transcription["customVocabulary"] = vocab
+        handle = (self._resume_handle if resume_handle is None else resume_handle).strip()
+        resumption: dict[str, Any] = {"handle": handle} if handle else {}
         return {
             "setup": {
-                "model": model,
+                "model": self._resolved_model(),
                 "generationConfig": {"responseModalities": ["TEXT"]},
                 "inputAudioTranscription": transcription,
-                "realtimeInputConfig": {
-                    "automaticActivityDetection": {
-                        "disabled": False,
-                        "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-                        "silenceDurationMs": VAD_SILENCE_MS,
-                    }
-                },
+                "sessionResumption": resumption,
             }
         }
 
@@ -463,7 +343,7 @@ class GeminiTranscribeAsr:
     def stream_end_frame() -> dict[str, Any]:
         return {"realtimeInput": {"audioStreamEnd": True}}
 
-    # ------------------------------------------------------------------ 建连与轮换
+    # ------------------------------------------------------------------ 建连与续接
     def warmup(self, seconds: float = 0.0) -> float:
         self._kick_connect()
         return 0.0
@@ -494,9 +374,28 @@ class GeminiTranscribeAsr:
         with self._send_lock:
             ws.send(raw)
 
+    def _requeue_front(self, items: list[bytes]) -> None:
+        """发送中断时把未发出的音频/结束标记保序放回待发队列最前面。"""
+        if not items:
+            return
+        with self._state_lock:
+            newer = self._pending.take()
+            for chunk in items:
+                if chunk:
+                    self._pending.push(chunk)
+                else:
+                    self._pending.mark_end()
+            for chunk in newer:
+                if chunk:
+                    self._pending.push(chunk)
+                else:
+                    self._pending.mark_end()
+
     def _connect_worker(self) -> None:
         ws = None
         ok = False
+        used_handle = False
+        retry_fresh = False
         try:
             import websocket
 
@@ -513,26 +412,41 @@ class GeminiTranscribeAsr:
             with self._state_lock:
                 if self._closed:
                     return
+                resume_handle = self._resume_handle
+                used_handle = bool(resume_handle)
+                self._connect_used_handle = used_handle
                 self._ws = ws
                 self._opened = False
                 self._opened_at = time.monotonic()
                 self._rotate_needed = False
+                self._goaway_deadline = 0.0
                 self._ready.clear()
                 self._alive = True
             with self._final_lock:
-                # 新会话会重新开始 SMART 累计串，清空旧前缀以免误判
-                self._smart_prev = ""
-                self._smart_recovered_tail = ""
-                self._turn_peak_interim = ""
-                self._turn_peak_skel = ""
-                self._awaiting_peaks.clear()
-                self._last_final_text = ""
-            self._send_json(ws, self.setup_frame())
+                if used_handle:
+                    self._just_resumed = True
+                    self._resume_dedup_text = self._last_emitted_final
+                else:
+                    # 全新会话会重新开始 SMART 累计串，清空旧前缀以免误判
+                    self._smart_prev = ""
+                    self._just_resumed = False
+                    self._resume_dedup_text = ""
+            self._send_json(ws, self.setup_frame(resume_handle=resume_handle))
             threading.Thread(
                 target=self._receive, args=(ws,), name="gemini-asr-rx", daemon=True
             ).start()
             if not self._ready.wait(8.0) or not self._opened or not self._alive or self._closed:
-                if self._alive and not self._closed and not self._hard_failed:
+                with self._state_lock:
+                    if used_handle and not self._opened and not self._hard_failed and not self._closed:
+                        # 续接句柄失效时回退为新会话立即重连，避免整条链路卡死
+                        self._resume_handle = ""
+                        retry_fresh = True
+                if retry_fresh:
+                    with self._final_lock:
+                        self._smart_prev = ""
+                        self._just_resumed = False
+                        self._resume_dedup_text = ""
+                elif self._alive and not self._closed and not self._hard_failed:
                     self._report_error("Gemini Live 转写未收到会话启动确认（setupComplete）。")
                 return
             if hasattr(ws, "settimeout"):
@@ -551,16 +465,27 @@ class GeminiTranscribeAsr:
                         ok = True
                         self._backoff.ok()
                         return
+                frames: list[bytes] = []
                 for is_audio, group in groupby(chunks, key=bool):
                     if not is_audio:
-                        self._send_json(ws, self.stream_end_frame())
+                        frames.append(b"")
                         continue
                     blob = b"".join(group)
                     for i in range(0, len(blob), PCM_CHUNK_BYTES):
-                        with self._state_lock:
-                            if self._closed or not self._alive or self._ws is not ws:
-                                return
-                        self._send_json(ws, self.audio_frame(blob[i : i + PCM_CHUNK_BYTES]))
+                        frames.append(blob[i : i + PCM_CHUNK_BYTES])
+                for idx, item in enumerate(frames):
+                    with self._state_lock:
+                        if self._closed or not self._alive or self._ws is not ws:
+                            self._requeue_front(frames[idx:])
+                            return
+                    try:
+                        if item:
+                            self._send_json(ws, self.audio_frame(item))
+                        else:
+                            self._send_json(ws, self.stream_end_frame())
+                    except Exception:
+                        self._requeue_front(frames[idx:])
+                        raise
         except Exception as exc:
             if not self._closed:
                 status = getattr(exc, "status_code", None)
@@ -581,12 +506,17 @@ class GeminiTranscribeAsr:
                         self._alive = False
                     self._connecting = False
                     self._flushing = False
+                    self._connect_used_handle = False
                 if ws is not None:
                     try:
                         ws.close()
                     except Exception:
                         pass
-                self._backoff.fail()
+                if retry_fresh:
+                    self._backoff.ok()
+                    self._kick_connect()
+                else:
+                    self._backoff.fail()
 
     def _maybe_rotate(self) -> None:
         with self._state_lock:
@@ -598,20 +528,29 @@ class GeminiTranscribeAsr:
                 or self._ws is None
             ):
                 return
-            due = self._rotate_needed or (
-                self._opened_at > 0 and time.monotonic() - self._opened_at >= SESSION_ROTATE_S
-            )
+            now = time.monotonic()
+            age = now - self._opened_at if self._opened_at > 0 else 0.0
+            due = self._rotate_needed or age >= SESSION_ROTATE_S
             if not due:
                 return
+            urgent = (
+                (self._goaway_deadline > 0 and now >= self._goaway_deadline)
+                or age >= SESSION_HARD_ROTATE_S
+            )
             with self._final_lock:
                 busy = bool(self._interim) or self._awaiting_seg is not None
-            if busy or self._audio_since_end:
+            if (busy or self._audio_since_end) and not urgent:
                 return
+            if self._pcm_buf:
+                self._pending.push(bytes(self._pcm_buf))
+                self._pcm_buf.clear()
             old_ws = self._ws
             self._ws = None
             self._alive = False
             self._opened = False
             self._rotate_needed = False
+            self._goaway_deadline = 0.0
+            self._backoff.ok()
         try:
             old_ws.close()
         except Exception:
@@ -628,14 +567,26 @@ class GeminiTranscribeAsr:
                     if opcode in _CLOSE_OPCODES:
                         code, reason = _parse_close_payload(raw)
                         if not self._closed and code not in (0, 1000):
-                            is_hard = code in _HARD_CLOSE_CODES or any(
-                                w in reason.lower() for w in _HARD_ERR_WORDS
+                            low = reason.lower()
+                            is_auth = code in _AUTH_CLOSE_CODES or any(
+                                w in low for w in _AUTH_ERR_WORDS
                             )
-                            if is_hard:
-                                with self._state_lock:
+                            is_hard = code in _HARD_CLOSE_CODES or any(
+                                w in low for w in _HARD_ERR_WORDS
+                            )
+                            with self._state_lock:
+                                resume_rejected = (
+                                    not self._opened
+                                    and self._connect_used_handle
+                                    and not is_auth
+                                )
+                                if resume_rejected:
+                                    self._resume_handle = ""
+                                elif is_hard:
                                     self._hard_failed = True
-                            detail = f"：{reason}" if reason else ""
-                            self._report_error(f"Gemini Live 连接关闭（{code}{detail}）。")
+                            if not resume_rejected:
+                                detail = f"：{reason}" if reason else ""
+                                self._report_error(f"Gemini Live 连接关闭（{code}{detail}）。")
                         break
                     if opcode in _CTRL_SKIP_OPCODES:
                         continue
@@ -676,129 +627,123 @@ class GeminiTranscribeAsr:
                 code, msg = "", str(err)
             text = f"Gemini Live 服务端错误（{code}）：{msg}" if code else f"Gemini Live 服务端错误：{msg}"
             low = f"{code} {msg}".lower()
+            is_auth = any(w in low for w in _AUTH_ERR_WORDS)
+            is_hard = any(w in low for w in _HARD_ERR_WORDS)
             with self._state_lock:
-                if any(w in low for w in _HARD_ERR_WORDS):
+                resume_rejected = (
+                    not self._opened and self._connect_used_handle and not is_auth
+                )
+                if resume_rejected:
+                    self._resume_handle = ""
+                elif is_hard:
                     self._hard_failed = True
                 self._alive = False
                 self._ready.set()
                 self._turn_done_ev.set()
-            self._report_error(text)
+            if not resume_rejected:
+                self._report_error(text)
             return
 
         if "setupComplete" in obj:
             with self._state_lock:
                 self._opened = True
                 self._ready.set()
-            return
 
-        if "goAway" in obj:
+        sru = obj.get("sessionResumptionUpdate")
+        if isinstance(sru, dict):
+            new_handle = str(sru.get("newHandle") or "").strip()
+            if sru.get("resumable") is True and new_handle:
+                with self._state_lock:
+                    self._resume_handle = new_handle
+
+        got_goaway = "goAway" in obj
+        if got_goaway:
+            goaway = obj.get("goAway")
+            left = _parse_duration_s(goaway.get("timeLeft") if isinstance(goaway, dict) else None)
+            deadline = time.monotonic() + (max(0.0, left - 2.0) if left is not None else 5.0)
             with self._state_lock:
                 self._rotate_needed = True
-            self._maybe_rotate()
-            return
+                self._goaway_deadline = (
+                    min(self._goaway_deadline, deadline)
+                    if self._goaway_deadline > 0
+                    else deadline
+                )
 
         sc = obj.get("serverContent")
         if not isinstance(sc, dict):
+            if got_goaway:
+                self._maybe_rotate()
             return
 
         interim_obj = sc.get("interimInputTranscription")
         final_obj = sc.get("inputTranscription")
         turn_done = bool(sc.get("turnComplete") or sc.get("generationComplete"))
         interim_text = (
-            _clean_transcript(str(interim_obj.get("text") or ""))
+            _normalize_text(interim_obj.get("text"))
             if isinstance(interim_obj, dict)
             else ""
         )
 
         sink_call: tuple[Any, int, str] | None = None
-        need_cap_end = False
         now = time.perf_counter()
 
         if isinstance(final_obj, dict):
-            raw_final = _clean_transcript(str(final_obj.get("text") or ""))
+            raw_final = _normalize_text(final_obj.get("text"))
             with self._final_lock:
                 self._sync_awaiting_locked(now)
                 smart_mode = self._mode() == "SMART"
                 if smart_mode:
-                    final_text = _smart_delta(self._smart_prev, raw_final)
-                    self._smart_prev = raw_final
-                    if final_text and self._smart_recovered_tail:
-                        sr, _ = _alnum_skeleton(self._smart_recovered_tail)
-                        sf_now, pos_now = _alnum_skeleton(final_text)
-                        if sr and sf_now:
-                            if sf_now.startswith(sr):
-                                final_text = (
-                                    _slice_after_alnum(final_text, pos_now[len(sr) - 1] + 1)
-                                    if len(sf_now) > len(sr)
-                                    else ""
-                                )
-                            else:
-                                final_text = _strip_prev_tail(self._smart_recovered_tail, final_text)
-                        self._smart_recovered_tail = ""
+                    if self._just_resumed:
+                        self._just_resumed = False
+                        self._resume_dedup_text = ""
+                        prev_smart = self._smart_prev
+                        final_text = _smart_delta(prev_smart, raw_final)
+                        if not final_text and raw_final and prev_smart:
+                            sp, _ = _alnum_skeleton(prev_smart)
+                            sf, _ = _alnum_skeleton(raw_final)
+                            if sf and sp and not sp.startswith(sf):
+                                # 续接后服务端若未携带旧累计全文，则按新段直接接收不漏字
+                                final_text = raw_final
+                        self._smart_prev = raw_final
+                    else:
+                        final_text = _smart_delta(self._smart_prev, raw_final)
+                        self._smart_prev = raw_final
                 else:
                     final_text = raw_final
+                    if self._just_resumed:
+                        self._just_resumed = False
+                        if final_text and self._resume_dedup_text and final_text == self._resume_dedup_text:
+                            final_text = ""
+                        self._resume_dedup_text = ""
+
                 owner = self._awaiting.popleft()[0] if self._awaiting else None
                 self._sync_awaiting_locked()
-                peak_interim = (
-                    self._awaiting_peaks.pop(owner, "") if owner is not None else ""
-                ) or self._turn_peak_interim
-                self._turn_peak_interim = ""
-                self._turn_peak_skel = ""
-                swallowed = (
-                    _recover_smart_swallowed_tail(final_text, peak_interim)
-                    if (smart_mode and final_text and peak_interim)
-                    else ""
-                )
                 if final_text:
-                    self._last_final_text = swallowed or final_text
+                    self._last_emitted_final = final_text
                     if owner is not None and self._sink is not None:
                         sink_call = (self._sink, owner, final_text)
                         # 新话轮草稿已先到时，上一话轮迟到定稿不能抹掉当前话轮草稿
                         if owner < self._cur_seg and self._interim:
-                            prev_skel, _ = _alnum_skeleton(final_text)
-                            im_skel, _ = _alnum_skeleton(self._interim)
-                            if im_skel and (prev_skel.startswith(im_skel) or prev_skel.endswith(im_skel)):
+                            if self._interim == final_text or final_text.endswith(self._interim):
                                 self._interim = ""
-                            else:
-                                self._interim = _strip_prev_tail(final_text, self._interim)
                         else:
                             self._interim = ""
                     else:
                         self._interim = ""
                         self._turns.append(final_text)
-                    if swallowed:
-                        self._smart_recovered_tail = swallowed
-                        self._turns.append(swallowed)
-                else:
+                elif owner is None or owner >= self._cur_seg:
                     self._interim = ""
                 if interim_text and interim_text != final_text and not final_text.endswith(interim_text):
-                    self._interim = _strip_prev_tail(self._last_final_text, interim_text)
-                    if self._interim:
-                        im_skel, _ = _alnum_skeleton(self._interim)
-                        self._turn_peak_interim = self._interim
-                        self._turn_peak_skel = im_skel
+                    self._interim = interim_text
                 self._turn_done_ev.set()
         else:
             with self._final_lock:
                 self._sync_awaiting_locked(now)
                 if interim_text:
-                    cleaned_interim = _strip_prev_tail(self._last_final_text, interim_text)
-                    self._interim = cleaned_interim
-                    if cleaned_interim:
-                        cur_skel, _ = _alnum_skeleton(cleaned_interim)
-                        if len(cur_skel) >= len(self._turn_peak_skel):
-                            self._turn_peak_interim = cleaned_interim
-                            self._turn_peak_skel = cur_skel
-                        if self._last_partial_t:
-                            self._decode_ms = (now - self._last_partial_t) * 1000.0
-                        self._last_partial_t = now
-                        cap_hit = (
-                            len(cleaned_interim) >= HARD_CAP_CHARS
-                            or (len(cleaned_interim) >= SOFT_CAP_CHARS and cleaned_interim[-1] in ".?!。！？")
-                        )
-                        if cap_hit and now - self._last_cap_at >= 1.5:
-                            self._last_cap_at = now
-                            need_cap_end = True
+                    self._interim = interim_text
+                    if self._last_partial_t:
+                        self._decode_ms = (now - self._last_partial_t) * 1000.0
+                    self._last_partial_t = now
                 if turn_done:
                     self._turn_done_ev.set()
 
@@ -808,9 +753,7 @@ class GeminiTranscribeAsr:
                 sink(owner, text, "")
             except Exception:
                 pass
-        if need_cap_end:
-            self.notify_speech_end()
-        if turn_done:
+        if turn_done or got_goaway:
             self._maybe_rotate()
 
     # ------------------------------------------------------------------ 音频与接口
@@ -832,7 +775,7 @@ class GeminiTranscribeAsr:
             return self._interim
 
     def notify_speech_end(self) -> None:
-        """Hybrid VAD：仅在送过有效语音后刷出尾包并发送 audioStreamEnd。"""
+        """仅在送过有效语音后刷出尾包并发送 audioStreamEnd。"""
         with self._state_lock:
             if self._closed or not self._audio_since_end:
                 return
@@ -847,15 +790,25 @@ class GeminiTranscribeAsr:
             tail = bytes(self._pcm_buf)
             self._pcm_buf.clear()
             self._audio_since_end = False
+        sent_tail = False
         try:
             if tail:
                 self._send_json(ws, self.audio_frame(tail))
+                sent_tail = True
             self._send_json(ws, self.stream_end_frame())
         except Exception as exc:
             with self._state_lock:
                 if self._ws is ws:
                     self._alive = False
+                if tail and not sent_tail:
+                    self._pending.push(tail)
+                self._pending.mark_end()
             self._report_error(f"Gemini Live 发送结束信号失败（{type(exc).__name__}）：{exc}")
+            try:
+                ws.close()
+            except Exception:
+                pass
+            self._kick_connect()
 
     def accept(self, samples: np.ndarray) -> str:
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -887,18 +840,24 @@ class GeminiTranscribeAsr:
         if need_connect:
             self._kick_connect()
         elif ws is not None and chunks_to_send:
-            for chunk in chunks_to_send:
+            for idx, chunk in enumerate(chunks_to_send):
                 try:
                     self._send_json(ws, self.audio_frame(chunk))
                 except Exception as exc:
                     with self._state_lock:
                         if self._ws is ws:
                             self._alive = False
+                        for rem in chunks_to_send[idx:]:
+                            self._pending.push(rem)
+                        if self._pcm_buf:
+                            self._pending.push(bytes(self._pcm_buf))
+                            self._pcm_buf.clear()
                     self._report_error(f"Gemini Live 推送音频失败（{type(exc).__name__}）：{exc}")
                     try:
                         ws.close()
                     except Exception:
                         pass
+                    self._kick_connect()
                     break
         self._maybe_rotate()
         return self._current_text()
@@ -918,10 +877,6 @@ class GeminiTranscribeAsr:
                     sid = int(seg_id)
                     if all(existing != sid for existing, _ in self._awaiting):
                         self._awaiting.append((sid, t0))
-                    if self._turn_peak_interim:
-                        self._awaiting_peaks[sid] = self._turn_peak_interim
-                        self._turn_peak_interim = ""
-                        self._turn_peak_skel = ""
                     self._sync_awaiting_locked()
                     # 旧段已收口等待迟到定稿，清空其残余草稿，避免下一段起段立刻继承旧句
                     self._interim = ""
@@ -934,7 +889,6 @@ class GeminiTranscribeAsr:
     def result(self) -> str:
         """供 probe-engine 等单次调用取全部累积结果。"""
         t0 = time.perf_counter()
-        has_pending_audio = False
         with self._state_lock:
             has_pending_audio = bool(self._audio_since_end or self._pcm_buf)
         if has_pending_audio:

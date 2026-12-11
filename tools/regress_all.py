@@ -535,7 +535,11 @@ def t_ui_overlay_matches_stream(ctx):
     p = a.panel
     p.clear_stream()
     # 这条用例的素材是英文，语种当场钉死，别吃前面用例留下的状态。
-    p.cfg.asr.language = p.cfg.mt.source_lang = "en"
+    # `azure.language` 是「当前源语言」的规范存放处，`uses_reading_first_mai_zh()`
+    # 优先读它：只钉 asr/mt 两处时，本机配置停在 azure_mai_sdk + zh 会让这条用例
+    # 走进 MAI 中文「整行一块」路径（那是该路径的预期行为，不是 bug）。
+    prev_azure_lang = p.cfg.azure.language
+    p.cfg.asr.language = p.cfg.mt.source_lang = p.cfg.azure.language = "en"
 
     ov = Overlay(p.cfg)
     ov.resize(int(p.cfg.ui.overlay_width), 320)
@@ -586,6 +590,7 @@ def t_ui_overlay_matches_stream(ctx):
         truth(s.endswith("."), f"块没停在句号上：{s!r}")
 
     p.clear_stream()
+    p.cfg.azure.language = prev_azure_lang
     ov.deleteLater()
     return f"两边各 {len(ps)} 块，逐块一致，块首大写、块尾句号"
 

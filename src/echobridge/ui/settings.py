@@ -736,13 +736,13 @@ class SettingsDialog(QDialog):
             self.cmb_g_model, area_box, self.lab_google,
         ]
 
-        # ---- Gemini 3.5 Transcribe Live ----
+        # ---- Gemini Transcribe Live 1 ----
         self.ed_gem_key = QLineEdit()
         self.ed_gem_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.ed_gem_key.setPlaceholderText("AIza…（aistudio.google.com/apikey，留空则读 GEMINI_API_KEY）")
         self.cmb_gem_mode = QComboBox()
         self.cmb_gem_mode.addItem("逐字模式 VERBATIM（实时同传推荐）", "VERBATIM")
-        self.cmb_gem_mode.addItem("智能整理 SMART（去口水词；多说话人快切时可能精简过渡句）", "SMART")
+        self.cmb_gem_mode.addItem("智能整理 SMART（去口水词、自动整理）", "SMART")
         self.chk_gem_auto_lang = QCheckBox("自动识别多语种与混说（忽略主面板源语言提示）")
         self.ed_gem_phr = QLineEdit()
         self.ed_gem_phr.setPlaceholderText("热词/专有名词，逗号分隔（最多 1000 条）")
@@ -760,8 +760,8 @@ class SettingsDialog(QDialog):
         gem_lay.addWidget(self.btn_gem_test)
         gem_lay.addWidget(self.lab_gem, 1)
         self.lab_gem_hint = QLabel(
-            "使用 gemini-3.5-transcribe-live 实时转写（支持 Hybrid VAD 与热词偏置；"
-            "单次会话 10 分钟限制将自动轮换，国内网络通常需代理）。"
+            "使用 gemini-transcribe-live-1 实时转写（支持自动检测与热词偏置；"
+            "单次连接约 10 分钟限制将自动续接，国内网络通常需代理）。"
         )
         self.lab_gem_hint.setObjectName("sub")
         self.lab_gem_hint.setWordWrap(True)
@@ -1608,7 +1608,7 @@ class SettingsDialog(QDialog):
                         raw = raw.decode("utf-8", "replace")
                     obj = json.loads(raw)
                     if isinstance(obj, dict) and "setupComplete" in obj:
-                        return "连接成功，gemini-3.5-transcribe-live 会话已就绪。"
+                        return "连接成功，gemini-transcribe-live-1 会话已就绪。"
                     if isinstance(obj, dict) and "error" in obj:
                         err = obj.get("error") or {}
                         msg = err.get("message") if isinstance(err, dict) else str(err)

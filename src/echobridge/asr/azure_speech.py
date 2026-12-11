@@ -14,19 +14,13 @@
 
 from __future__ import annotations
 
-import math
-import re
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
-from difflib import SequenceMatcher
 
 import numpy as np
 
 from ..config import MAI_SDK_REGIONS, AppConfig, AzureConfig
-from ..subtitle import strip_head
-from .zh_boundary import word_boundaries
 from .base import end_piece, join_text, merge_overlap
 from .link import PendingAudio, owner_of
 
@@ -45,223 +39,25 @@ MAI_RECONNECT_COOLDOWN_S = 8.0
 #: 后台重建期间保留的音频缓冲上限（3 秒 @ 16kHz 16-bit 单声道）。
 MAI_RECONNECT_BUFFER_BYTES = 32000 * 3
 
-#: MAI 中文定稿的句末标点。**服务端不给**，本地补。
+#: MAI 中文定稿的兜底句末标点（`mai_finish`）。
 #:
-#: 实测（`test video/quality_samples/zh-fin-120s.wav` 与 `speech_zh.wav`，
-#: 2026-12-07）：中文 `recognized` 的全文**一个标点都没有**，而同一段音频的
-#: 英文 `recognized` 标点齐全。中间结果（`recognizing`）里偶尔带标点，
-#: 定稿反而全丢——所以不能靠"等它自己给"。
-#:
-#: 服务端开关逐个试过，**全部无效**：`OutputFormat.Detailed`、
-#: `RequestPunctuationBoundary`、`RequestSentenceBoundary`、
-#: `Speech_SegmentationStrategy=Semantic/Time`、`enable_dictation()`、
-#: `PostProcessingOption`、词级时间戳、2.5 模型名（服务端报
-#: `Unknown speech.context.model.name`）。换 region 也没用（其它三个区
-#: 401，凭证只对 eastus2 有效）。
-#:
-#: 后果：中文一行 141 字没有句号，`sentence_state()` 恒为 `NONE`——
-#: 字幕永不封口、译文按句对齐凑不齐句数，翻译层拿到的也是一整段没有句界的
-#: 中文。补一个句末标点就能让整条链路重新看见句界（见 `mai_finish`）。
+#: MAI 英文 `recognized` 标点完备；中文表现因语境而异——停顿清晰时多数自带标点，
+#: 口语连说时整段定稿可能无标点。仅在真正 `recognized` 定稿末尾无标点时补 `。`，
+#: 让下游 `sentence_state()` 看见句界并正常封口；绝不对未定稿草稿中途切分补标点。
 
 
-#: 多短的 SDK 句段算「没说完的碎片」。实测同一段 75 秒中文里，MAI 切出的
-#: 句段长度是 4 / 12 / 17 / 40 / 71 / 90 / 141 字——前三个是半句
-#: （"所以我刚才我们也讲就是说"），后面才是完整句子。20 字正好卡在两者之间。
-MAI_FRAGMENT_MAX_CHARS = 20
+#: 极保守短碎片阈值：仅当中文 `recognized` 定稿 `<=10` 字且末尾无句末标点时才暂挂，
+#: 避免把明显没说完的短残片（如 `"所以我们说"` / `"朋友他"`）拆成孤立行；
+#: 自带句末标点的完整短句（如 `"谎言是犯罪的手段。"` / `"朋友他。"`）直接放行。
+MAI_FRAGMENT_MAX_CHARS = 10
 
 #: 短碎片最多挂这么久（秒）。到了就当一条完整句段交出去，不无限等下一条。
-#: 实测相邻句段的间隔在 0.4–1.5 秒之间，1.2 秒能覆盖绝大多数合并机会，
-#: 又不至于让一句话的落句/译文明显变慢。
 MAI_FRAGMENT_HOLD_S = 1.2
-
-#: MAI 中译英阅读优先：字数/句数动态聚合与长连说软切参数。
-MAI_ZH_GROUP_TARGET_CHARS = 36
-MAI_ZH_GROUP_MAX_CHARS = 58
-MAI_ZH_GROUP_MAX_SENTENCES = 5
-MAI_ZH_GROUP_IDLE_S = 1.6
-MAI_ZH_GROUP_MAX_HOLD_S = 5.5
-MAI_SOFT_CUT_MIN_CHARS = 28
-MAI_SOFT_CUT_TARGET_CHARS = 44
-MAI_SOFT_CUT_HARD_CHARS = 60
-MAI_SOFT_CUT_TAIL_GUARD = 6
-MAI_BREATH_PAUSE_MS = 160.0
-
-_MAI_ZH_SENT_END = re.compile(r"[。！？!?…]+[\"'”’」』）)\]】》]*")
-_MAI_ZH_CLAUSE_START = re.compile(
-    r"(?:你只要|我只要|是因为|我们之所以|他们之所以|大家之所以|我当然|我认为|我觉得|我相信|可是呢|但是呢|"
-    r"可是|但是|不过|然而|所以|因此|于是|因为|之所以|如果|假如|要是|只要|哪怕|即便|"
-    r"虽然|尽管|而且|并且|另外|此外|同时|其实|当然|也就是说|换句话说|再来|那么|那可是|"
-    r"一方面|另一方面|首先|其次|最后)"
-)
-_MAI_DANGLING_BEFORE_COMMA = re.compile(
-    r"(?:但是|可是|不过|然而|所以|因此|于是|因为|如果|假如|要是|虽然|尽管|而且|并且|另外|其实|当然|比如|例如|也就是说|换句话说)$"
-)
-_MAI_OPEN_END = re.compile(
-    r"(?:就是说|也就是说|但是|可是|不过|因为|所以|如果|虽然|而且|并且|或者|以及|关于|对于|根据|按照|在.+之后)$"
-)
 
 
 def _is_cjk_text(text: str) -> bool:
     """这段文本是不是中文（含中英混排）。MAI 英文句段一律不合并、不补标点。"""
     return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
-
-
-def _is_content_char(ch: str) -> bool:
-    return ("\u4e00" <= ch <= "\u9fff") or ch.isalnum()
-
-
-def _count_zh_sentences(text: str) -> int:
-    t = (text or "").strip()
-    if not t:
-        return 0
-    count = sum(1 for _ in _MAI_ZH_SENT_END.finditer(t))
-    tail = _MAI_ZH_SENT_END.split(t)[-1].strip()
-    if tail:
-        count += 1
-    return max(1, count)
-
-
-def _should_punct_before_merge(text: str) -> bool:
-    t = (text or "").strip()
-    if not t:
-        return False
-    tail = t.rstrip("\"'”’」』）)]】》")
-    if not tail or tail[-1] in "。！？!?….，、；：,;:":
-        return False
-    if len(t) <= 12 or _MAI_OPEN_END.search(tail):
-        return False
-    return True
-
-
-_MAI_OPEN_WORD = re.compile(r"[是在把被和与的了]$")
-_MAI_PARALLEL = re.compile(r"仍然|依然|仍旧|既要|又要|既会|也会")
-
-
-def _safe_weak_cut(text: str, pos: int) -> bool:
-    # 语气词只降低弱切点的权重；SDK 的真句号始终优先。
-    head, tail = text[:pos], text[pos:]
-    if _MAI_OPEN_WORD.search(head) or _MAI_OPEN_END.search(head):
-        return False
-    if head.endswith("老") and tail.startswith("婆"):
-        return False
-    return not (head[-1:].isascii() and head[-1:].isalnum()
-                and tail[:1].isascii() and tail[:1].isalnum())
-
-
-def _pick_mai_zh_soft_cut(
-    text: str,
-    *,
-    min_chars: int = MAI_SOFT_CUT_MIN_CHARS,
-    soft_chars: int = MAI_SOFT_CUT_TARGET_CHARS,
-    hard_chars: int = MAI_SOFT_CUT_HARD_CHARS,
-    tail_guard: int = MAI_SOFT_CUT_TAIL_GUARD,
-    pause_marks: Sequence[int] = (),
-) -> int:
-    """为 MAI 未落定稿的中文超长草稿挑一个稳定切点（0 表示暂不切）。"""
-    if not _is_cjk_text(text) or len(text) < soft_chars or len(text) <= min_chars + tail_guard:
-        return 0
-    limit = min(len(text) - tail_guard, hard_chars)
-    if limit < 22:
-        return 0
-
-    # 1. 句末标点优先：前面已有完整句且总长度达到软阈值。
-    sent_ends = [m.end() for m in _MAI_ZH_SENT_END.finditer(text[:limit]) if m.end() >= 22]
-    if sent_ends:
-        return sent_ends[-1]
-
-    valid_pauses = [p for p in pause_marks if min_chars <= p <= limit]
-    # 排比开头可以稍早于字数目标；保住「你只要……仍然……仍然……」整体。
-    comma_ends = []
-    parallel = False
-    for m in re.finditer(r"[，；,;]", text[:limit]):
-        head = text[:m.start()]
-        tail = text[m.end():]
-        if _MAI_PARALLEL.match(tail) and _MAI_PARALLEL.search(head):
-            parallel = True
-            continue
-        if m.end() >= min_chars and not _MAI_DANGLING_BEFORE_COMMA.search(head):
-            comma_ends.append(m.end())
-    if len(text) >= soft_chars + 4 and comma_ends and not parallel:
-        return comma_ends[-1]
-
-    if parallel or len(text) >= soft_chars + 6 or valid_pauses:
-        lower = 12 if parallel else min_chars
-        candidates = [m.start() for m in _MAI_ZH_CLAUSE_START.finditer(text)
-                      if lower <= m.start() <= limit and _safe_weak_cut(text, m.start())]
-        if candidates:
-            near = [p for p in candidates if any(abs(p - mark) <= 6 for mark in valid_pauses)]
-            return min(near or candidates, key=lambda p: abs(p - soft_chars))
-    if len(text) >= soft_chars + 4 and comma_ends:
-        return comma_ends[-1]
-
-    hard = len(text) >= hard_chars + tail_guard
-    if hard or (len(text) >= hard_chars - 6 and valid_pauses):
-        # 裸气口和硬兜底前多留几个字，避免下一次停顿只剩一个短尾。
-        limit = min(limit, len(text) - max(tail_guard, 10))
-        target = valid_pauses[-1] if valid_pauses else limit
-        # 气口来自异步 partial 的字符数，只能为附近的真实词界提供权重。
-        boundaries = word_boundaries(text)
-        candidates = [p for p in range(min_chars, limit + 1) if _safe_weak_cut(text, p)
-                      and (boundaries is None or p in boundaries)]
-        if candidates:
-            return min(candidates, key=lambda p: (abs(p - target), -p))
-        if hard:
-            # 病理输入（如超长标识符）仍必须有界；优先使用可用词界。
-            return limit
-    return 0
-
-
-def _strip_soft_prefix(committed: str, full: str) -> str:
-    """从同一话轮后续草稿/定稿中剥掉已软提交的前缀，容忍少量同音字改写。"""
-    def _clean_tail(s: str) -> str:
-        return s.lstrip(" \t\r\n，,。；;、")
-
-    committed = (committed or "").strip()
-    full = (full or "").strip()
-    if not committed:
-        return full
-    if not full:
-        return ""
-    if full.startswith(committed):
-        return _clean_tail(full[len(committed):])
-    stripped = strip_head(committed, full)
-    if stripped != full:
-        return _clean_tail(stripped)
-
-    c_chars = [ch for ch in committed if _is_content_char(ch)]
-    f_items = [(i, ch) for i, ch in enumerate(full) if _is_content_char(ch)]
-    if not c_chars or not f_items:
-        return full
-    c_str = "".join(c_chars)
-    f_str = "".join(ch for _, ch in f_items)
-
-    if len(c_chars) >= 4:
-        lo = max(0, len(c_chars) - 16)
-        hi = min(len(f_items), len(c_chars) + 16)
-        for k in (min(6, len(c_chars)), 4):
-            if len(c_chars) < k:
-                continue
-            anchor = c_str[-k:]
-            pos_in_f = f_str.find(anchor, lo, hi)
-            if pos_in_f >= 0:
-                end_idx = pos_in_f + k
-                if SequenceMatcher(None, c_str, f_str[:end_idx], autojunk=False).ratio() >= 0.70:
-                    cut_pos = f_items[end_idx - 1][0] + 1
-                    return _clean_tail(full[cut_pos:])
-
-        win = f_str[: min(len(f_str), len(c_chars) + 14)]
-        matcher = SequenceMatcher(None, c_str, win, autojunk=False)
-        blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
-        if blocks:
-            last = blocks[-1]
-            est_end = min(len(f_items), last.b + last.size + max(0, len(c_chars) - (last.a + last.size)))
-            if est_end > 0 and SequenceMatcher(None, c_str, f_str[:est_end], autojunk=False).ratio() >= 0.72:
-                cut_pos = f_items[est_end - 1][0] + 1
-                return _clean_tail(full[cut_pos:])
-
-    if len(f_items) <= len(c_chars) + 2 and SequenceMatcher(None, c_str, f_str, autojunk=False).ratio() >= 0.72:
-        return ""
-    return full
 
 
 def mai_finish(text: str) -> str:
@@ -660,7 +456,7 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
     keep_server_turn_open = True
     server_turn_grace_s = 3.0
 
-    def __init__(self, az: AzureConfig, on_error=None, *, zh_reading_group: bool = False) -> None:
+    def __init__(self, az: AzureConfig, on_error=None) -> None:
         self._turns: deque[tuple[float, float, str]] = deque()
         self._turn_history: dict[int, dict[float, str]] = {}
         self._draft_start_ms = -1.0
@@ -668,24 +464,9 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
         self._draft_synthetic = False
         self._retired_draft_ids: deque[str] = deque(maxlen=64)
         self._handoff_ms: float | None = None
-        #: 挂起中的短碎片（起始/结束/原文）与挂起时刻。
+        #: 挂起中的极短无标点中文碎片（起始/结束/原文）与挂起时刻。
         self._held: tuple[float, float, str] | None = None
         self._held_at = 0.0
-        self._zh_reading_group = bool(zh_reading_group)
-        self._held_sentences = 0
-        self._held_last_t = 0.0
-        self._last_partial_t = 0.0
-        #: 同一话轮长连说软切的前缀与交接偏移，防止后续草稿/定稿重复或误判给已关闭旧段。
-        self._soft_cut_rid = ""
-        self._soft_cut_prefix = ""
-        self._soft_cut_handoff_ms = 0.0
-        # 下一话轮的 partial 可能先于旧话轮的 recognized。按 SDK ID 保存仍待剥离的前缀。
-        self._pending_soft_prefixes: dict[str, tuple[str, float]] = {}
-        self._soft_native_boundary: tuple[float, float] | None = None
-        self._peak_db = -60.0
-        self._pause_peak_db = -60.0
-        self._breath_pause_ms = 0.0
-        self._pause_marks: list[int] = []
         # 偏移连续性与断流/静默停流自愈（在 super().__init__ 前初始化，兼容测试 mock）。
         self._closed = False
         self._samples = 0
@@ -773,12 +554,6 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
         # 下一句的草稿可能已经到了，本地换段时保留 SDK 的结果。
         self._samples = 0
 
-    def _after_soft_boundary(self, start_ms: float) -> float:
-        boundary = self._soft_native_boundary
-        if boundary and boundary[0] <= start_ms < boundary[1]:
-            return boundary[1]
-        return start_ms
-
     def _late_owner_locked(self, start_ms: float) -> int | None:
         owner = owner_of(self._seg_marks, start_ms)
         if owner == self._seg and self._handoff_ms is not None and start_ms >= self._handoff_ms:
@@ -799,24 +574,6 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
                 self._stalled_speech_ms = 0.0
             if result_id and result_id in self._retired_draft_ids:
                 return
-            if result_id and result_id in self._pending_soft_prefixes:
-                # 这个话轮已有后继草稿；只等它的定稿，不再用过期草稿抢占显示行。
-                return
-            if result_id and self._soft_cut_rid and result_id != self._soft_cut_rid:
-                self._pending_soft_prefixes[self._soft_cut_rid] = (
-                    self._soft_cut_prefix, self._soft_cut_handoff_ms)
-                if len(self._pending_soft_prefixes) > 12:
-                    self._pending_soft_prefixes.pop(next(iter(self._pending_soft_prefixes)))
-                self._soft_cut_rid = ""
-                self._soft_cut_prefix = ""
-                self._soft_cut_handoff_ms = 0.0
-                self._pause_marks.clear()
-            visible_text = text
-            matched_soft = bool(self._soft_cut_prefix) and (
-                (result_id and result_id == self._soft_cut_rid) or not self._soft_cut_rid
-            )
-            if matched_soft and visible_text:
-                visible_text = _strip_soft_prefix(self._soft_cut_prefix, visible_text)
             if raw_start_ms <= 0.0:
                 # MAI 的 recognizing 可以全段都没有 offset（即使 duration 非零）。按结果 ID
                 # 保持草稿归属，且不让未退休草稿的合成起点落到当前活跃段起点之前。
@@ -832,17 +589,11 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
             else:
                 synthetic = False
                 start_ms = self._abs_mai_offset_locked(raw_start_ms, dur_ms, advance_last=False)
-                start_ms = self._after_soft_boundary(start_ms)
-                if matched_soft:
-                    start_ms = max(start_ms, self._soft_cut_handoff_ms)
-            if visible_text and self._late_owner_locked(start_ms) is None:
+            if text and self._late_owner_locked(start_ms) is None:
                 self._draft_result_id = result_id
                 self._draft_start_ms = start_ms
                 self._draft_synthetic = synthetic
-                self._partial = visible_text
-                self._last_partial_t = time.perf_counter()
-                if self._zh_reading_group and _is_cjk_text(visible_text):
-                    self._maybe_soft_cut_locked()
+                self._partial = text
 
     def _on_recognized(self, evt) -> None:
         result = evt.result
@@ -862,27 +613,6 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
             if dur_ms > 0:
                 self._last_confirmed_end_ms = max(self._last_confirmed_end_ms or 0.0, end_ms)
             self._note_recovered_text("final", raw_start_ms, dur_ms)
-            matched_soft = bool(self._soft_cut_prefix) and (
-                (result_id and result_id == self._soft_cut_rid) or not self._soft_cut_rid
-            )
-            saved = self._pending_soft_prefixes.pop(result_id, None)
-            if matched_soft:
-                saved = (self._soft_cut_prefix, self._soft_cut_handoff_ms)
-                self._soft_cut_rid = ""
-                self._soft_cut_prefix = ""
-                self._soft_cut_handoff_ms = 0.0
-            if saved:
-                prefix, handoff = saved
-                text = _strip_soft_prefix(prefix, text)
-                # 软切时的已送音频可以领先于 SDK 的真实句尾。这个区间内的
-                # 下一句话在时间上已经排在该句之后，不能再按旧 mark 写回前行。
-                if dur_ms > 0 and end_ms < handoff:
-                    self._soft_native_boundary = (end_ms, handoff)
-                start_ms = max(start_ms, handoff)
-            elif raw_start_ms > 0:
-                start_ms = self._after_soft_boundary(start_ms)
-            end_ms = max(start_ms, end_ms)
-            self._pause_marks.clear()
             late_owner = self._late_owner_locked(start_ms)
             if result_id:
                 self._retired_draft_ids.append(result_id)
@@ -891,8 +621,6 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
             if same_draft:
                 self._partial = ""
                 self._draft_synthetic = False
-            if not text:
-                return
             if late_owner is None:
                 self._absorb_turn_locked(start_ms, end_ms, text)
                 return
@@ -938,9 +666,11 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
 
     def _reconnect_worker(self, reason: str) -> None:
         detail = (f" trigger_audio_ms={self._recovery_trigger_ms:.0f} "
-                  f"last_confirmed_end_ms={self._last_confirmed_end_ms}") if self._zh_reading_group else ""
-        stamp = f"[{time.strftime('%H:%M:%S')}] " if self._zh_reading_group else ""
-        print(f"{stamp}[azure_mai_sdk] 检测到{reason}，正在后台重建识别会话...{detail}", flush=True)
+                  f"last_confirmed_end_ms={self._last_confirmed_end_ms}")
+        print(
+            f"[{time.strftime('%H:%M:%S')}] [azure_mai_sdk] 检测到{reason}，正在后台重建识别会话...{detail}",
+            flush=True,
+        )
         with self._lock:
             if self._closed:
                 self._reconnecting = False
@@ -951,7 +681,7 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
             self._stream = None
             self._session_gen += 1
             gen = self._session_gen
-            self._await_recovery_text = self._zh_reading_group
+            self._await_recovery_text = True
 
         for obj, method in ((old_rec, "stop_continuous_recognition"), (old_stream, "close")):
             if obj is not None:
@@ -995,13 +725,6 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
                     self._stalled_speech_ms = 0.0
                     self._silent_run_ms = 0.0
                     self._last_sdk_text = ""
-                    self._pending_soft_prefixes.clear()
-                    self._soft_native_boundary = None
-                    self._soft_cut_rid = ""
-                    self._soft_cut_prefix = ""
-                    self._soft_cut_handoff_ms = 0.0
-                    self._pause_marks.clear()
-                    self._breath_pause_ms = 0.0
                     self._reconnecting = False
             if aborted:
                 for obj, method in ((new_rec, "stop_continuous_recognition"), (new_stream, "close")):
@@ -1010,12 +733,9 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
                     except Exception:
                         pass
                 return
-            coverage = (f" coverage_end_ms={coverage_end:.0f} buffer_dropped_ms={dropped:.0f}"
-                        if self._zh_reading_group else "")
             print(
-                (f"[{time.strftime('%H:%M:%S')}] " if self._zh_reading_group else "")
-                + f"[azure_mai_sdk] 会话重建完成（补发 {total_bytes / 32.0:.0f}ms 音频，"
-                f"基点 {self._offset_base:.0f}ms）{coverage}",
+                f"[{time.strftime('%H:%M:%S')}] [azure_mai_sdk] 会话重建完成（补发 {total_bytes / 32.0:.0f}ms 音频，"
+                f"基点 {self._offset_base:.0f}ms） coverage_end_ms={coverage_end:.0f} buffer_dropped_ms={dropped:.0f}",
                 flush=True,
             )
         except Exception as e:
@@ -1035,30 +755,12 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         dur_ms = arr.size / 16.0
         rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64)))) if arr.size else 0.0
-        db = 20.0 * math.log10(max(rms, 1e-7))
         pcm = _to_pcm16(arr)
         now = time.perf_counter()
         spawn_reason = ""
         with self._lock:
             self._samples += arr.size
             self._sent_ms += dur_ms
-            self._peak_db = max(db, self._peak_db - 0.004 * dur_ms)
-            if not self._breath_pause_ms:
-                self._pause_peak_db = self._peak_db
-            drop = 9.0 if self._breath_pause_ms else 12.0
-            if self._pause_peak_db - db >= drop:
-                self._breath_pause_ms += dur_ms
-                if self._zh_reading_group and self._breath_pause_ms >= MAI_BREATH_PAUSE_MS and self._partial:
-                    combined = self._combined_draft_locked()
-                    if _is_cjk_text(combined):
-                        mark = len(combined)
-                        if mark >= MAI_SOFT_CUT_MIN_CHARS and (not self._pause_marks or self._pause_marks[-1] != mark):
-                            self._pause_marks.append(mark)
-                            if len(self._pause_marks) > 8:
-                                del self._pause_marks[0]
-                        self._maybe_soft_cut_locked()
-            else:
-                self._breath_pause_ms = 0.0
             if rms >= MAI_VOICE_RMS_FLOOR:
                 self._silent_run_ms = 0.0
                 self._stalled_speech_ms += dur_ms
@@ -1104,122 +806,32 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
         with self._lock:
             return self._display_locked()
 
-    def _combined_draft_locked(self) -> str:
-        partial = "" if self._late_owner_locked(self._draft_start_ms) is not None else self._partial
-        if self._held is not None:
-            return join_text([self._held[2], partial])
-        return partial
-
-    def _maybe_soft_cut_locked(self) -> bool:
-        """长连说未落定稿时，按句末/逗号/话语起点/本地气口软切已稳定前缀。"""
-        if not self._partial or self._late_owner_locked(self._draft_start_ms) is not None:
-            return False
-        did_cut = False
-        for _ in range(4):
-            prefix_base = self._held[2] if self._held is not None else ""
-            combined = join_text([prefix_base, self._partial]) if prefix_base else self._partial
-            if not _is_cjk_text(combined):
-                break
-            cut = _pick_mai_zh_soft_cut(combined, pause_marks=self._pause_marks)
-            if cut <= 0:
-                break
-            if prefix_base:
-                sep_len = len(combined) - len(prefix_base) - len(self._partial)
-                if cut <= len(prefix_base):
-                    self._turns.append(self._held)
-                    self._held = None
-                    self._held_sentences = 0
-                    shift = len(prefix_base) + sep_len
-                    self._pause_marks = [m - shift for m in self._pause_marks if m > shift]
-                    did_cut = True
-                    continue
-                consumed_len = max(0, cut - len(prefix_base) - sep_len)
-                start_ms = self._held[0]
-                self._held = None
-                self._held_sentences = 0
-            else:
-                consumed_len = cut
-                start_ms = self._draft_start_ms if self._draft_start_ms >= 0 else self._sent_ms
-            commit_text = combined[:cut].strip()
-            consumed_partial = self._partial[:consumed_len]
-            if commit_text:
-                self._turns.append((start_ms, self._sent_ms, commit_text))
-            if consumed_partial:
-                self._soft_cut_prefix = (
-                    join_text([self._soft_cut_prefix, consumed_partial])
-                    if self._soft_cut_prefix
-                    else consumed_partial
-                )
-                self._soft_cut_rid = self._draft_result_id
-                self._soft_cut_handoff_ms = self._sent_ms
-            raw_rem = self._partial[consumed_len:]
-            rem = raw_rem.lstrip(" \t\r\n，,。；;、")
-            shift = cut + (len(raw_rem) - len(rem))
-            self._partial = rem
-            self._draft_start_ms = self._sent_ms
-            self._pause_marks = [m - shift for m in self._pause_marks if m > shift]
-            did_cut = True
-        return did_cut
-
-    # ------------------------------------------------------------ 短碎片合并 / 阅读优先聚合
+    # ------------------------------------------------------------ 极保守短碎片合并
     @staticmethod
     def _is_fragment(text: str) -> bool:
-        """这条 SDK 句段是不是「明显没说完的短碎片」。
+        """这条 SDK 句段是不是「极短且无句末标点的未完残片」。
 
-        只看两件事，都很保守：
-        1. **够短**（`MAI_FRAGMENT_MAX_CHARS` 以内）。实测 MAI 把中文切成
-           4 / 12 / 17 字的半句（"所以我刚才我们也讲就是说"、
-           "我们在这个点我相信看这种市场评论的"），而正常一句是 40–141 字。
-        2. **末尾不是句末标点**。MAI 中文定稿本来就不给标点，所以这一条几乎
-           恒真；留着是为了不误伤 `朋友他。` 这种服务端自己给了句号的短句。
+        仅挂起 `<= MAI_FRAGMENT_MAX_CHARS`（10 字）且末尾不含句末标点的中文残片
+        （如 `"所以我们说"`、`"朋友他"`）；自带句末标点的完整短句（如 `"谎言是犯罪的手段。"`、
+        `"朋友他。"`）和更长的原生话轮一律直接放行，不破坏模型自身标点与分段。
         """
         t = (text or "").strip()
         if not t or len(t) > MAI_FRAGMENT_MAX_CHARS:
             return False
-        return t[-1] not in "。！？!?…"
+        tail = t.rstrip("\"'”’」』）)]】》")
+        if not tail:
+            return False
+        return tail[-1] not in "。！？!?…"
 
     def _absorb_turn_locked(self, start_ms: float, end_ms: float, text: str) -> None:
-        """收下一条 SDK 句段：短碎片先挂起，等下一条来了并成一条再交。
-
-        **只挂中文短碎片**（英文 MAI 自带标点、句界可靠，一个字都不动）。
-        阅读优先模式（`_zh_reading_group=True`）按字数与句数双预算聚合：
-        短句可攒 3–5 句、中句 2–3 句、长句 1–2 句封段。
-        """
+        """收下一条 SDK 句段：仅极短无标点中文残片暂挂合并，其余原生话轮直接交付。"""
         # 已超时的旧碎片先放行，避免相隔很久后的下一句被硬粘到一起。
         self._flush_held_locked()
         if not _is_cjk_text(text):
             if self._held is not None:
                 self._turns.append(self._held)
                 self._held = None
-                self._held_sentences = 0
             self._turns.append((start_ms, end_ms, text))
-            return
-        if self._zh_reading_group:
-            now = time.perf_counter()
-            text_sents = _count_zh_sentences(text)
-            held_since = 0.0
-            if self._held is not None:
-                h_start, h_end, h_text = self._held
-                if len(h_text) + len(text) > MAI_ZH_GROUP_MAX_CHARS and len(h_text) >= 18:
-                    self._turns.append(self._held)
-                    self._held = None
-                    self._held_sentences = 0
-                else:
-                    h_sep = mai_finish(h_text) if _should_punct_before_merge(h_text) else h_text
-                    text = join_text([h_sep, text])
-                    start_ms, end_ms = h_start, max(h_end, end_ms)
-                    text_sents = self._held_sentences + text_sents
-                    held_since = self._held_at
-                    self._held = None
-                    self._held_sentences = 0
-            if len(text) >= MAI_ZH_GROUP_TARGET_CHARS or text_sents >= MAI_ZH_GROUP_MAX_SENTENCES:
-                self._turns.append((start_ms, end_ms, text))
-                self._held_sentences = 0
-                return
-            self._held = (start_ms, end_ms, text)
-            self._held_sentences = text_sents
-            self._held_at = held_since or now
-            self._held_last_t = now
             return
         held_since = self._held_at if self._held is not None else 0.0
         if self._held is not None:
@@ -1238,20 +850,10 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
         """挂起的短碎片到点（或被强制）就当一条完整句段交出去。"""
         if self._held is None:
             return False
-        if not force:
-            now = time.perf_counter()
-            if self._zh_reading_group:
-                # 下一句正在说（存在活跃草稿）时不中途抽走 _held，避免原文跳行。
-                if self._partial:
-                    return False
-                idle = now - max(self._held_last_t, self._last_partial_t)
-                if idle < MAI_ZH_GROUP_IDLE_S and now - self._held_at < MAI_ZH_GROUP_MAX_HOLD_S:
-                    return False
-            elif now - self._held_at < MAI_FRAGMENT_HOLD_S:
-                return False
+        if not force and time.perf_counter() - self._held_at < MAI_FRAGMENT_HOLD_S:
+            return False
         self._turns.append(self._held)
         self._held = None
-        self._held_sentences = 0
         return True
 
     def _display_locked(self) -> str:
@@ -1296,12 +898,6 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
                 return
             self._closed = True
             self._held = None
-            self._held_sentences = 0
-            self._soft_cut_rid = ""
-            self._soft_cut_prefix = ""
-            self._soft_cut_handoff_ms = 0.0
-            self._pause_marks.clear()
-            self._breath_pause_ms = 0.0
             self._need_reconnect = False
             self._session_gen += 1
             rec = getattr(self, "_rec", None)
@@ -1326,9 +922,4 @@ def build_mai_sdk(cfg: AppConfig, on_error=None) -> AzureMaiSdkAsr:
         region=region,
         language=lang,
     )
-    zh_reading_group = (
-        cfg.mode == "interp"
-        and lang == "zh"
-        and (cfg.mt.target_lang or "").strip() not in ("", "zh")
-    )
-    return AzureMaiSdkAsr(az, on_error, zh_reading_group=zh_reading_group)
+    return AzureMaiSdkAsr(az, on_error)

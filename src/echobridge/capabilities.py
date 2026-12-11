@@ -339,8 +339,8 @@ AZURE_MAI_SDK_SENTENCE = SubtitlePolicy(
     tail_grace_ms=2200,
 )
 
-#: Gemini 3.5 Transcribe Live（`asr/gemini_transcribe.py`）：Live API 实时转写，
-#: 回合制（`uses_server_turns=True`），本地 VAD 句尾触发 Hybrid VAD `audioStreamEnd`。
+#: Gemini Transcribe Live 1（`asr/gemini_transcribe.py`）：Live API 实时转写，
+#: 回合制（`uses_server_turns=True`），本地 VAD 句尾触发 `audioStreamEnd`。
 GEMINI_TRANSCRIBE_SENTENCE = SubtitlePolicy(
     punct_end=False,
     min_silence_ms_cjk=650,
@@ -439,9 +439,9 @@ LOCAL_ASR = ("rumble2_flash", "qwen3_asr")
 ASR_CAPS: dict[str, AsrCap] = {
     "gemini_transcribe": AsrCap(
         key="gemini_transcribe",
-        short="Gemini 3.5 Transcribe Live",
+        short="Gemini Transcribe Live 1",
         badge="推荐",
-        pricing="免费层可在账户配额内使用。付费层按输入和输出 Token 结算，按官方典型用量估算约 0.54 美元/小时。",
+        pricing="免费层可在账户配额内使用。付费层按输入和输出 Token 结算，按官方典型用量估算约 0.38 美元/小时。",
         langs=("zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"),
         needs=("gemini_transcribe.api_key",),
         subtitle=GEMINI_TRANSCRIBE_SENTENCE,
@@ -726,7 +726,7 @@ def uses_live_caption_units(cfg: Any) -> bool:
 
 
 def uses_reading_first_mai_zh(cfg: Any) -> bool:
-    """Azure MAI 中文阅读优先路径：上游按字数/句数动态分段，行内不拆块、译文整包稳刷。"""
+    """Azure MAI 中文同传路径：上游遵循原生话轮（仅极保守短碎片合并），下游保留草稿节流、终译优先与双窗整块防闪回。"""
     if getattr(cfg, "mode", "") != "interp" or cfg.asr.provider != "azure_mai_sdk":
         return False
     source = (cfg.azure.language or cfg.mt.source_lang or "zh").strip()
@@ -734,7 +734,7 @@ def uses_reading_first_mai_zh(cfg: Any) -> bool:
 
 
 def uses_gemini_zh_audit(cfg: Any) -> bool:
-    """Gemini 3.5 Transcribe Live 中译英路径：开启逐版本对账、块级版本保护与悬浮绘制优化。"""
+    """Gemini Transcribe Live 1 中译英路径：开启逐版本对账、块级版本保护与悬浮绘制优化。"""
     if getattr(cfg, "mode", "") != "interp" or cfg.asr.provider != "gemini_transcribe":
         return False
     source = (cfg.mt.source_lang or cfg.azure.language or "zh").strip().lower()

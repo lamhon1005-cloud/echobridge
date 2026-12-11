@@ -108,7 +108,7 @@ def _bootstrap() -> None:
     # Google Cloud Speech-to-Text（gRPC 流式）。原来走 v1 WebSocket，
     # 那个端点 2026-10 实测已被 Google 关闭（任何凭据都 400），换成官方 SDK。
     register_asr("google", "echobridge.asr.google_grpc", "build")
-    # Gemini 3.5 Transcribe Live（Gemini Live API 双向 WebSocket 流式转写）
+    # Gemini Transcribe Live 1（Gemini Live API 双向 WebSocket 流式转写）
     register_asr("gemini_transcribe", "echobridge.asr.gemini_transcribe", "build")
 
     register_mt("passthrough", "echobridge.mt.base", "build")

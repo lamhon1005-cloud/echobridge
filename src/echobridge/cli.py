@@ -117,7 +117,7 @@ def cmd_doctor(_args) -> int:
         if cfg.gemini_transcribe.ready():
             mode = (cfg.gemini_transcribe.mode or "VERBATIM").strip().upper()
             _p(
-                f"      ✓ Gemini 3.5 Transcribe Live  模型={cfg.gemini_transcribe.model}"
+                f"      ✓ Gemini Transcribe Live 1  模型={cfg.gemini_transcribe.model}"
                 f"  模式={mode}  热词 {len(cfg.gemini_transcribe.phrases)} 条"
             )
         else:

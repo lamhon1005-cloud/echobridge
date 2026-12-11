@@ -220,30 +220,30 @@ def test_mai_late_chinese_final_is_punctuated(mai_sdk):
 
 
 def test_mai_short_chinese_fragments_merge_into_one_turn(mai_sdk):
-    """实测 MAI 把中文切成 12/17 字的半句，合并后才是完整一句。"""
+    """极保守短碎片合并：<=10 字且无句末标点的残片合并到下一句；>10 字直接交付。"""
     mai_sdk.set_segment(1)
-    mai_sdk._on_recognized(_sdk_result("所以我刚才我们也讲就是说", 100, 1000, "final"))
-    # 碎片挂起：先不报句段，引擎继续等
+    mai_sdk._on_recognized(_sdk_result("所以我刚才说", 100, 1000, "final"))
+    # 6 字无标点残片挂起：先不报句段，引擎继续等
     assert not mai_sdk.take_sentence_flag()
     mai_sdk._on_recognized(_sdk_result("我们在这个点我相信看这种市场评论的", 1100, 2200, "final"))
-    # 合并后已超过碎片阈值：当场交付，不再等第三条
+    # 合并后超过 10 字：当场交付，不再等第三条
     assert mai_sdk.take_sentence_flag()
     assert mai_sdk.take_final(1) == (
-        "所以我刚才我们也讲就是说我们在这个点我相信看这种市场评论的。",
+        "所以我刚才说我们在这个点我相信看这种市场评论的。",
         "",
     )
 
 
 def test_mai_held_fragment_stays_on_screen(mai_sdk):
-    """挂起期间已定稿的碎片必须继续上屏，不能凭空消失。"""
+    """挂起期间已定稿的短残片必须继续上屏，不能凭空消失。"""
     mai_sdk.set_segment(1)
-    mai_sdk._on_recognized(_sdk_result("所以我刚才我们也讲就是说", 100, 1000, "final"))
+    mai_sdk._on_recognized(_sdk_result("所以我刚才说", 100, 1000, "final"))
     mai_sdk._on_recognizing(_sdk_result("我们在这个点", 1100))
-    assert mai_sdk._display_locked() == "所以我刚才我们也讲就是说我们在这个点"
+    assert mai_sdk._display_locked() == "所以我刚才说我们在这个点"
 
 
 def test_mai_long_chinese_turn_is_delivered_immediately(mai_sdk):
-    """够长的中文句段不挂起，当场交付。"""
+    """超过 10 字的中文句段不挂起，当场交付。"""
     mai_sdk.set_segment(1)
     text = "我们都知道就是说A股它有每年都有很多交易的机会所以我们说这个A股3800左右我们会看到一个比较好的建仓的机会"
     mai_sdk._on_recognized(_sdk_result(text, 100, 1000, "final"))
@@ -252,19 +252,29 @@ def test_mai_long_chinese_turn_is_delivered_immediately(mai_sdk):
 
 
 def test_mai_fragment_with_own_period_is_not_held(mai_sdk):
-    """服务端自己给了句号的短句不挂起（"朋友他。" 那种）。"""
+    """服务端自己给了句末标点的短句（含引号收尾）一律不挂起。"""
     mai_sdk.set_segment(1)
     mai_sdk._on_recognized(_sdk_result("朋友他。", 100, 1000, "final"))
     assert mai_sdk.take_sentence_flag()
     assert mai_sdk.take_final(1) == ("朋友他。", "")
 
+    mai_sdk.set_segment(2)
+    mai_sdk._on_recognized(_sdk_result("谎言是犯罪的手段。", 1100, 2000, "final"))
+    assert mai_sdk.take_sentence_flag()
+    assert mai_sdk.take_final(2) == ("谎言是犯罪的手段。", "")
+
+    mai_sdk.set_segment(3)
+    mai_sdk._on_recognized(_sdk_result("他说“好的。”", 2100, 2800, "final"))
+    assert mai_sdk.take_sentence_flag()
+    assert mai_sdk.take_final(3) == ("他说“好的。”", "")
+
 
 def test_mai_held_fragment_is_flushed_on_take_final(mai_sdk):
-    """落句/停机时挂起的碎片必须交出去，不能永远卡住。"""
+    """落句/停机时挂起的短残片必须交出去，不能永远卡住。"""
     mai_sdk.set_segment(1)
-    mai_sdk._on_recognized(_sdk_result("所以我刚才我们也讲就是说", 100, 1000, "final"))
+    mai_sdk._on_recognized(_sdk_result("所以我刚才说", 100, 1000, "final"))
     assert not mai_sdk.take_sentence_flag()
-    assert mai_sdk.take_final(1) == ("所以我刚才我们也讲就是说。", "")
+    assert mai_sdk.take_final(1) == ("所以我刚才说。", "")
 
 
 def test_mai_held_fragment_times_out(mai_sdk, monkeypatch):
@@ -272,11 +282,11 @@ def test_mai_held_fragment_times_out(mai_sdk, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr("echobridge.asr.azure_speech.time.perf_counter", lambda: clock[0])
     mai_sdk.set_segment(1)
-    mai_sdk._on_recognized(_sdk_result("所以我刚才我们也讲就是说", 100, 1000, "final"))
+    mai_sdk._on_recognized(_sdk_result("所以我刚才说", 100, 1000, "final"))
     assert not mai_sdk.take_sentence_flag()
     clock[0] += 1.3          # 超过 MAI_FRAGMENT_HOLD_S
     assert mai_sdk.take_sentence_flag()
-    assert mai_sdk.take_final(1) == ("所以我刚才我们也讲就是说。", "")
+    assert mai_sdk.take_final(1) == ("所以我刚才说。", "")
 
 
 def test_mai_english_turns_never_merge(mai_sdk):
@@ -289,25 +299,25 @@ def test_mai_english_turns_never_merge(mai_sdk):
 
 
 def test_mai_chinese_fragment_merges_before_english_turn(mai_sdk):
-    """挂起的中文碎片遇到英文句段：先交中文，再交英文，不串在一起。"""
+    """挂起的中文短残片遇到英文句段：先交中文，再交英文，不串在一起。"""
     mai_sdk.set_segment(1)
-    mai_sdk._on_recognized(_sdk_result("所以我刚才我们也讲就是说", 100, 1000, "final"))
+    mai_sdk._on_recognized(_sdk_result("所以我刚才说", 100, 1000, "final"))
     mai_sdk._on_recognized(_sdk_result("Good morning everyone!", 1100, 2200, "final"))
-    assert mai_sdk.take_final(1) == ("所以我刚才我们也讲就是说。", "")
+    assert mai_sdk.take_final(1) == ("所以我刚才说。", "")
     assert mai_sdk.take_final(1) == ("Good morning everyone!", "")
 
 
 def test_mai_held_fragment_stays_visible_on_subsequent_segments(mai_sdk):
-    """第 2 段起 `_draft_start_ms` 仍残留旧段时间戳时，挂起碎片不得被屏蔽成空串。"""
+    """第 2 段起 `_draft_start_ms` 仍残留旧段时间戳时，挂起残片不得被屏蔽成空串。"""
     mai_sdk.set_segment(1)
     mai_sdk._on_recognizing(_sdk_result("各位同事今天上午", 100))
     mai_sdk._on_recognized(_sdk_result("各位同事今天上午我们讨论三件事第一第三季度的安全检查结果", 100, 1000, "final"))
     assert mai_sdk.take_final(1)[0].endswith("。")
 
     mai_sdk.set_segment(2)
-    mai_sdk._on_recognized(_sdk_result("所以我刚才我们也讲就是说", 1500, 500, "final"))
+    mai_sdk._on_recognized(_sdk_result("所以我刚才说", 1500, 500, "final"))
     with mai_sdk._lock:
-        assert mai_sdk._display_locked() == "所以我刚才我们也讲就是说"
+        assert mai_sdk._display_locked() == "所以我刚才说"
 
 
 def test_mai_expired_held_fragment_does_not_merge_into_later_turn(mai_sdk, monkeypatch):
@@ -485,7 +495,6 @@ def test_mai_reconnect_worker_replays_buffered_audio_and_aligns_offset(mai_sdk, 
         mai_sdk.accept(chunk)
         return new_stream, new_rec
 
-    mai_sdk._zh_reading_group = True
     monkeypatch.setattr(mai_sdk, "_open_recognizer", fake_open)
     mai_sdk._reconnecting = True
     mai_sdk._need_reconnect = False
@@ -511,13 +520,15 @@ def test_mai_reconnect_worker_replays_buffered_audio_and_aligns_offset(mai_sdk, 
     assert "recovered=final" in diagnostic
 
 
-# ---------------------------------------------------------------- 阅读优先：长连说软切 / 自适应聚合 / 抗闪回
+# ---------------------------------------------------------------- 上游去软切去合句 / 下游调度保留
 
-def test_mai_zh_long_unpunctuated_speech_soft_cuts_without_duplication_or_late_overwrite(mai_sdk):
-    """复现 zh-jiebian 00:52 134 字无标点长连说：软切为 3 段，且最终 recognized 绝不覆写已关闭旧段。"""
-    mai_sdk._zh_reading_group = True
+def test_mai_zh_long_unpunctuated_speech_never_soft_cuts_upstream(mai_sdk):
+    """超长无标点中文连说与换气停顿期间，上游不得提前软切草稿，完整保留到真实 recognized 定稿。"""
+    import numpy as np
+
     rewritten = []
     mai_sdk.bind_final_sink(lambda seg, src, dst: rewritten.append((seg, src)))
+    mai_sdk._stream = SimpleNamespace(write=lambda _b: None, close=lambda: None)
     mai_sdk.set_segment(1)
     mai_sdk._sent_ms = 40000.0
     mai_sdk._seg_marks[1] = 40000.0
@@ -530,108 +541,57 @@ def test_mai_zh_long_unpunctuated_speech_soft_cuts_without_duplication_or_late_o
         "可是我对人类非常有信心我认为罪恶永远会自行找到出路"
     )
 
-    finals = []
-    seg_id = 1
-    for end in range(18, len(full_134) + 1, 10):
-        mai_sdk._sent_ms += 1800.0
+    voice = np.full(3200, 0.08, dtype=np.float32)    # 200ms 有声
+    breath = np.full(3200, 0.002, dtype=np.float32)  # 200ms 换气停顿
+    for end in range(18, len(full_134) + 1, 14):
+        mai_sdk.accept(voice)
         mai_sdk._on_recognizing(_sdk_result(full_134[:end], 40000, result_id="r12"))
-        while mai_sdk.take_sentence_flag():
-            got = mai_sdk.take_final(seg_id)
-            assert got is not None
-            finals.append((seg_id, got[0]))
-            seg_id += 1
-            mai_sdk.set_segment(seg_id)
-            mai_sdk.reset()
+        mai_sdk.accept(breath)
+        assert not mai_sdk.take_sentence_flag(), "未落定稿的长草稿不得提前软切"
+        assert mai_sdk._display_locked() == full_134[:end]
 
-    # 最终 SDK recognized 带着整段起始 offset=40000ms（早于当前 seg_id），且含 1 处同音字修订（消弭→消灭）。
     revised_full = full_134.replace("消弭", "消灭")
-    mai_sdk._sent_ms += 1500.0
     mai_sdk._on_recognized(_sdk_result(revised_full, 40000, 68000, "final", "r12"))
-    while mai_sdk.take_sentence_flag():
-        got = mai_sdk.take_final(seg_id)
-        assert got is not None
-        finals.append((seg_id, got[0]))
-        seg_id += 1
-        mai_sdk.set_segment(seg_id)
-
-    assert rewritten == [], f"最终 recognized 不得把已软切的前置段覆写成整段：{rewritten}"
-    assert 3 <= len(finals) <= 4, finals
-    for _sid, text in finals:
-        assert 20 <= len(text) <= 66, f"单段字数应落在舒适阅读区间：{len(text)} -> {text}"
-        assert text.endswith("。")
-    merged = "".join(t.rstrip("。") for _sid, t in finals)
-    assert "罪恶永远会自行找到出路" in merged
-    assert merged.count("我当然很难想象") == 1
-    assert merged.count("我们之所以不能想象") == 1
+    assert rewritten == []
+    assert mai_sdk.take_sentence_flag()
+    assert mai_sdk.take_final(1) == (revised_full + "。", "")
 
 
-def test_mai_zh_reading_group_adapts_by_length_and_sentence_count(monkeypatch):
-    """阅读优先聚合：短句聚 3–5 句（含带句号的「巧取难。」）、中句 2–3 句、长句 1–2 句，且不中途抽行。"""
-    def fake_sdk(self, az, on_error=None, *, model=""):
-        self._sdk = SimpleNamespace(ResultReason=SimpleNamespace(RecognizedSpeech="final"))
-        self._lock = threading.Lock()
-        self._sent_ms = 0.0
-        self._seg_marks = {}
-        self._closed_segs = set()
-        self._partial = ""
-        self._sink = None
+def test_mai_zh_punctuated_short_and_medium_turns_deliver_immediately(mai_sdk):
+    """自带标点的短句与 >10 字话轮不动态合句；仅 <=10 字无标点残片做保守合并。"""
+    mai_sdk.set_segment(1)
+    for idx, sent in enumerate(
+        (
+            "可是，请大家了解一件事。",
+            "谎言是犯罪的手段。",
+            "的确，我承认，在不能说谎了之后，巧取难。",
+            "我们在这个点我相信看这种市场评论的",
+        ),
+        start=1,
+    ):
+        mai_sdk.set_segment(idx)
+        mai_sdk._on_recognized(_sdk_result(sent, idx * 3000, idx * 3000 + 2000, "final", f"s{idx}"))
+        assert mai_sdk.take_sentence_flag(), f"不应挂起合句：{sent}"
+        got, _ = mai_sdk.take_final(idx)
+        expected = sent if sent.endswith("。") else sent + "。"
+        assert got == expected
 
-    monkeypatch.setattr(AzureSpeechAsr, "__init__", fake_sdk)
-    clock = [1000.0]
-    monkeypatch.setattr("echobridge.asr.azure_speech.time.perf_counter", lambda: clock[0])
-
-    asr = AzureMaiSdkAsr(AzureConfig(language="zh"), zh_reading_group=True)
-    asr.set_segment(1)
-
-    # 1. 短句（含自带句号的 4 字「巧取难。」）先聚合不单独切出
-    asr._on_recognized(_sdk_result("的确，我承认，在不能说谎了之后。", 100, 1500, "final", "s1"))
-    assert not asr.take_sentence_flag()
-    asr._on_recognized(_sdk_result("巧取难。", 1600, 2200, "final", "s2"))
-    assert not asr.take_sentence_flag()
-    # 下一句正在说（有活跃 partial）时，即便超过 1.6s 也不中途抽走 _held
-    clock[0] += 2.0
-    asr._on_recognizing(_sdk_result("那可是没有办法", 2300, result_id="s3"))
-    assert not asr.take_sentence_flag()
-    # 第 3 句到达使累计超过 38 字 → 立刻封段
-    asr._on_recognized(_sdk_result("那可是没有办法，不能巧取那就豪夺。", 2300, 4200, "final", "s3"))
-    assert asr.take_sentence_flag()
-    got, _ = asr.take_final(1)
-    assert got == "的确，我承认，在不能说谎了之后。巧取难。那可是没有办法，不能巧取那就豪夺。"
-
-    # 2. 极短句最多攒 5 句即封段（即使不足 38 字）
-    asr.set_segment(2)
-    for idx, short in enumerate(("好的。", "明白。", "没错。", "同意。", "继续。"), start=1):
-        clock[0] += 0.3
-        asr._on_recognized(_sdk_result(short, 5000 + idx * 400, 5200 + idx * 400, "final", f"k{idx}"))
-        if idx < 5:
-            assert not asr.take_sentence_flag()
-    assert asr.take_sentence_flag()
-    got2, _ = asr.take_final(2)
-    assert got2 == "好的。明白。没错。同意。继续。"
-
-    # 3. 真正停顿 >1.6s（无活跃 partial）自动兜底封段
-    asr.set_segment(3)
-    clock[0] += 0.2
-    asr._on_recognized(_sdk_result("没有谎言，恐怕就会没有犯罪。", 8000, 9500, "final", "p1"))
-    assert not asr.take_sentence_flag()
-    clock[0] += 1.7
-    assert asr.take_sentence_flag()
-    assert asr.take_final(3) == ("没有谎言，恐怕就会没有犯罪。", "")
-
-    # 4. 英文始终不参与中文聚合
-    asr.set_segment(4)
-    asr._on_recognized(_sdk_result("Yes.", 10000, 10500, "final", "e1"))
-    assert asr.take_sentence_flag()
-    assert asr.take_final(4) == ("Yes.", "")
+    # <=10 字且无标点的残片（如 "朋友他"）仍保守合并到紧随其后的话轮
+    mai_sdk.set_segment(5)
+    mai_sdk._on_recognized(_sdk_result("朋友他", 20000, 20600, "final", "stub"))
+    assert not mai_sdk.take_sentence_flag()
+    mai_sdk._on_recognized(_sdk_result("一定不是长期的价值投资者", 20700, 23000, "final", "cont"))
+    assert mai_sdk.take_sentence_flag()
+    assert mai_sdk.take_final(5) == ("朋友他一定不是长期的价值投资者。", "")
 
 
-def test_build_mai_sdk_enables_reading_group_only_for_zh_interp(monkeypatch):
+def test_build_mai_sdk_constructs_native_turn_adapter_for_zh_and_en(monkeypatch):
     from echobridge.asr.azure_speech import build_mai_sdk
 
     seen = []
 
-    def fake_init(self, az, on_error=None, *, zh_reading_group=False):
-        seen.append((az.language, zh_reading_group))
+    def fake_init(self, az, on_error=None):
+        seen.append((az.language, az.region, az.api_key))
 
     monkeypatch.setattr(AzureMaiSdkAsr, "__init__", fake_init)
 
@@ -651,7 +611,7 @@ def test_build_mai_sdk_enables_reading_group_only_for_zh_interp(monkeypatch):
     cfg.azure.language = cfg.mt.source_lang = "zh"
     build_mai_sdk(cfg)
 
-    assert seen == [("zh", True), ("en", False), ("zh", False)]
+    assert seen == [("zh", "eastus2", "k"), ("en", "eastus2", "k"), ("zh", "eastus2", "k")]
 
 
 def test_mai_zh_reading_first_engine_throttles_drafts_and_uses_atomic_mt():
@@ -877,21 +837,6 @@ def test_mai_english_with_embedded_chinese_never_soft_cuts(mai_sdk):
     assert mai_sdk._partial == text.strip()
 
 
-def test_mai_weak_cut_preserves_chinese_words_and_parallel_clauses():
-    from echobridge.asr.azure_speech import _pick_mai_zh_soft_cut
-
-    prefix = "它好歹得是个漂亮的世界我们生活在今天你们现在坐在这个场上全世界每一刻都有偷窃性骚扰都有人在殴打"
-    text = prefix + "老婆在这个霸凌同学没有人能够消除它的"
-    cut = _pick_mai_zh_soft_cut(text, pause_marks=[len(prefix) + 1])
-    assert 28 <= cut < len(text) and cut != len(prefix) + 1
-    prefix = "我当然很难想象说哎呀都不能说谎了人还能怎么犯罪我们之所以不能想象"
-    text = prefix + "是因为我们一直生活在一个有谎言的世界里所以更新的犯罪形式"
-    assert _pick_mai_zh_soft_cut(text[:51]) == len(prefix)
-    prefix = "可是我对人类非常有信心我认为罪恶永远会自行找到出路"
-    text = prefix + "你只要仍然会愤怒，仍然会嫉妒，仍然想要不属于你的东西，不能说谎"
-    assert _pick_mai_zh_soft_cut(text) == len(prefix)
-
-
 def test_mai_deepseek_blocked_draft_does_not_hold_final_or_next_row(tmp_path):
     import json
     from echobridge.events import Event
@@ -960,32 +905,23 @@ def test_mai_deepseek_blocked_draft_does_not_hold_final_or_next_row(tmp_path):
 
 
 
-def test_mai_soft_cut_next_native_turn_cannot_rewrite_earlier_row(mai_sdk):
-    """复现先收到下一话轮草稿、随后 SDK 句尾落在本地软切 mark 之前。"""
-    mai_sdk._zh_reading_group = True
+def test_mai_consecutive_native_turns_never_rewrite_earlier_row_in_views(mai_sdk):
+    """原生连续话轮依次落句后，双视图中的旧行绝不被迟到草稿或旧译文覆写。"""
     rewrites = []
     mai_sdk.bind_final_sink(lambda seg, src, dst: rewrites.append((seg, src)))
     mai_sdk.set_segment(24)
     mai_sdk._sent_ms = 12000
-    prefix = "它好歹得是个漂亮的世界我们生活在今天你们现在坐在这个场上全世界每一刻都有偷窃性骚扰都有"
-    tail = "人在殴打老婆在这个霸凌同学"
+    first_src = "它好歹得是个漂亮的世界我们生活在今天你们现在坐在这个场上全世界每一刻都有偷窃性骚扰都有人在殴打老婆在这个霸凌同学"
     next_turn = "没有人能够消除它的我不认为有了没有了谎言这些东西都会消失。"
-    # 软切位置只代表已提交的文本。12000ms 是当时已送达 SDK 的音频量。
-    mai_sdk._turns.append((1000, 12000, prefix))
-    mai_sdk._soft_cut_rid = "first"
-    mai_sdk._soft_cut_prefix = prefix
-    mai_sdk._soft_cut_handoff_ms = 12000
+    mai_sdk._on_recognized(_sdk_result(first_src, 1000, 11000, "final", "first"))
     first = mai_sdk.take_final(24)[0]
-    assert first.rstrip("。") == prefix
+    assert first == first_src + "。"
     mai_sdk.set_segment(25)
     mai_sdk._on_recognizing(_sdk_result(next_turn[:8], 0, result_id="next"))
-    mai_sdk._on_recognized(_sdk_result(prefix + tail, 1000, 11000, "final", "first"))
     mai_sdk._on_recognized(_sdk_result(next_turn, 11100, 15000, "final", "next"))
     assert not rewrites
-    combined = mai_sdk.take_final(25)[0]
-    assert combined.startswith(tail)
-    assert next_turn in combined
-    assert prefix not in combined
+    second = mai_sdk.take_final(25)[0]
+    assert second == next_turn
 
     # Exercise the same two row IDs through the UI event contract. Use distinct
     # local translations so a stale reply or a swapped destination is observable.
@@ -1005,7 +941,7 @@ def test_mai_soft_cut_next_native_turn_cannot_rewrite_earlier_row(mai_sdk):
         for view in (panel, overlay):
             view.resize(1200, 600)
             view.show()
-            for row_id, source in ((24, first), (25, combined)):
+            for row_id, source in ((24, first), (25, second)):
                 view.apply_event(Event("final", row_id, source, meta=dict(seg=row_id, rev=1, vid=2)))
                 view.apply_event(Event("translation", row_id, translations[row_id],
                                        meta=dict(seg=row_id, src_rev=1, seq=2, cover_text=source)))
@@ -1016,7 +952,7 @@ def test_mai_soft_cut_next_native_turn_cannot_rewrite_earlier_row(mai_sdk):
         overlay._flush_layout()
         app.processEvents()
         for view in (panel, overlay):
-            for row_id, source in ((24, first), (25, combined)):
+            for row_id, source in ((24, first), (25, second)):
                 item, = view._blocks[row_id]
                 assert item.src.text().replace("\n", "") == source
                 assert " ".join(item.dst.text().split()) == translations[row_id]

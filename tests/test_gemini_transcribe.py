@@ -1,4 +1,4 @@
-"""Gemini 3.5 Transcribe Live 离线协议、状态机、代理、引擎与 UI 回归测试。"""
+"""Gemini Transcribe Live 1 离线协议、状态机、代理、引擎与 UI 回归测试。"""
 
 from __future__ import annotations
 
@@ -26,13 +26,12 @@ from echobridge.asr.gemini_transcribe import (
     LOCALE,
     MODEL,
     PCM_CHUNK_BYTES,
-    VAD_SILENCE_MS,
+    SESSION_HARD_ROTATE_S,
     GeminiTranscribeAsr,
-    _clean_cjk_spaces,
     _parse_close_payload,
+    _parse_duration_s,
     _sanitize_error,
     _smart_delta,
-    _strip_prev_tail,
 )
 from echobridge.audio.vad import VadResult
 from echobridge.config import AppConfig, CREDENTIAL_FIELDS, clear_credentials
@@ -56,9 +55,13 @@ def test_registered_and_policy_isolated():
     asr = build_asr(_cfg("en"))
     assert isinstance(asr, GeminiTranscribeAsr)
     assert asr.name == "gemini_transcribe"
+    assert MODEL == "gemini-transcribe-live-1"
     assert "gemini_transcribe" in providers.list_asr()
     assert "gemini_transcribe" in caps.ASR_CAPS
-    assert "gemini_transcribe" in {k for _, k in caps.engine_choices()}
+    assert caps.ASR_CAPS["gemini_transcribe"].short == "Gemini Transcribe Live 1"
+    assert caps.label_of("gemini_transcribe") == "Gemini Transcribe Live 1"
+    gemini_keys = [k for _, k in caps.engine_choices() if "gemini" in k]
+    assert gemini_keys == ["gemini_transcribe"]
     assert not caps.has_builtin_translation("gemini_transcribe")
 
     pol = caps.subtitle_policy("gemini_transcribe")
@@ -130,6 +133,47 @@ def test_credentials_env_fallback_redaction_and_migration(tmp_path, monkeypatch)
     assert "gemini" not in migrated.to_dict()
 
 
+def test_legacy_35_config_migrates_automatically_preserving_credentials_and_options(tmp_path):
+    legacy_payload = {
+        "mode": "interp",
+        "asr": {"provider": "gemini_transcribe"},
+        "mt": {"provider": "deepseek", "source_lang": "en", "target_lang": "zh"},
+        "gemini_transcribe": {
+            "api_key": "AIza-legacy-35-key-001",
+            "model": "gemini-3.5-transcribe-live",
+            "mode": "SMART",
+            "auto_language": True,
+            "phrases": ["EchoBridge", "Kubernetes"],
+            "url": "wss://proxy.example.com/live",
+        },
+    }
+    p = tmp_path / "legacy_35.json"
+    p.write_text(json.dumps(legacy_payload, ensure_ascii=False), encoding="utf-8")
+
+    loaded = AppConfig.load(p)
+    assert loaded.asr.provider == "gemini_transcribe"
+    assert loaded.gemini_transcribe.model == "gemini-transcribe-live-1"
+    assert loaded.gemini_transcribe.api_key == "AIza-legacy-35-key-001"
+    assert loaded.gemini_transcribe.mode == "SMART"
+    assert loaded.gemini_transcribe.auto_language is True
+    assert loaded.gemini_transcribe.phrases == ["EchoBridge", "Kubernetes"]
+    assert loaded.gemini_transcribe.url == "wss://proxy.example.com/live"
+
+    # 带 models/ 前缀或空模型的旧配置也自动迁移，自定义模型保留原值
+    m_prefixed = AppConfig.from_dict({"gemini_transcribe": {"model": "models/gemini-3.5-transcribe-live"}})
+    assert m_prefixed.gemini_transcribe.model == "gemini-transcribe-live-1"
+    m_empty = AppConfig.from_dict({"gemini_transcribe": {"model": ""}})
+    assert m_empty.gemini_transcribe.model == "gemini-transcribe-live-1"
+    m_custom = AppConfig.from_dict({"gemini_transcribe": {"model": "gemini-transcribe-live-custom"}})
+    assert m_custom.gemini_transcribe.model == "gemini-transcribe-live-custom"
+
+    # 即使绕过 from_dict 直接传入旧模型名，setup_frame 也会落到 gemini-transcribe-live-1
+    direct_cfg = _cfg("zh", key="AIza-direct-key")
+    direct_cfg.gemini_transcribe.model = "gemini-3.5-transcribe-live"
+    asr = build_asr(direct_cfg)
+    assert asr.setup_frame()["setup"]["model"] == "models/gemini-transcribe-live-1"
+
+
 # ------------------------------------------------------------------ 系统代理
 def test_ws_proxy_options_reads_windows_proxy_and_respects_env(monkeypatch):
     monkeypatch.setattr(netprobe.sys, "platform", "win32")
@@ -171,14 +215,10 @@ def test_setup_frame_language_mapping_and_options(lang: str, expected: str):
 
     setup = asr.setup_frame()["setup"]
     assert setup["model"] == f"models/{MODEL}"
+    assert setup["model"] == "models/gemini-transcribe-live-1"
     assert setup["generationConfig"] == {"responseModalities": ["TEXT"]}
-    assert setup["realtimeInputConfig"] == {
-        "automaticActivityDetection": {
-            "disabled": False,
-            "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-            "silenceDurationMs": VAD_SILENCE_MS,
-        }
-    }
+    assert setup["sessionResumption"] == {}
+    assert "realtimeInputConfig" not in setup
     tx = setup["inputAudioTranscription"]
     assert tx["languageCodes"] == [expected]
     assert tx["mode"] == "VERBATIM"
@@ -608,6 +648,8 @@ def test_settings_dialog_supports_gemini_transcribe(qapp, monkeypatch):
 
     dlg = SettingsDialog(cfg, None, on_update=lambda _r: None)
     assert ("asr", "gemini_transcribe") in dlg._nav_items
+    assert "Gemini Transcribe Live 1" in dlg._nav_items[("asr", "gemini_transcribe")].text(0)
+    assert "gemini-transcribe-live-1" in dlg.lab_gem_hint.text()
     assert dlg.ed_gem_key.echoMode().name == "Password"
     assert dlg.ed_gem_key.text() == "AIza-initial-secret-999"
     assert dlg.cmb_gem_mode.currentData() == "SMART"
@@ -643,23 +685,324 @@ def test_settings_dialog_supports_gemini_transcribe(qapp, monkeypatch):
     dlg.deleteLater()
 
 
-# ------------------------------------------------------------------ 字幕对齐与悬浮条回归
-def test_clean_cjk_spaces_and_handle_normalization():
-    assert _clean_cjk_spaces("我们现在 将要 进行的是 最后的 结辩环节。") == "我们现在将要进行的是最后的结辩环节。"
-    assert _clean_cjk_spaces("Hello world, this is Mayo Clinic.") == "Hello world, this is Mayo Clinic."
-    assert _clean_cjk_spaces("这是 CAD 冠状动脉 疾病。") == "这是 CAD 冠状动脉疾病。"
-
-    asr = build_asr(_cfg("zh"))
-    asr.set_segment(1)
-    asr._handle({"serverContent": {"interimInputTranscription": {"text": "好的， 我们 首先"}}})
-    assert asr._current_text() == "好的，我们首先"
-    asr._handle({
+# ------------------------------------------------------------------ 字幕去重与长会话续接回归
+def test_live_subtitles_no_duplicates_verbatim_smart_and_resume():
+    # 1) VERBATIM：中间草稿 -> 定稿 -> turnComplete 只产出 1 条定稿，同帧重复 interim 不残留
+    asr_v = build_asr(_cfg("en"))
+    asr_v.set_segment(1)
+    asr_v._handle({"serverContent": {"interimInputTranscription": {"text": "Hello wor"}}})
+    asr_v._handle({
         "serverContent": {
-            "inputTranscription": {"text": "好的， 我们 首先 有请 反方。"},
+            "interimInputTranscription": {"text": "Hello world."},
+            "inputTranscription": {"text": "Hello world."},
             "turnComplete": True,
         }
     })
-    assert asr.take_final(1) == ("好的，我们首先有请反方。", "")
+    assert asr_v.take_final(1) == ("Hello world.", "")
+    assert asr_v.take_final(1) is None
+    assert asr_v._current_text() == ""
+
+    # 2) VERBATIM 续接后若服务端重放上一句定稿，不重复输出；后续新话正常输出
+    with asr_v._final_lock:
+        asr_v._just_resumed = True
+        asr_v._resume_dedup_text = asr_v._last_emitted_final
+    asr_v._handle({"serverContent": {"inputTranscription": {"text": "Hello world."}}})
+    assert asr_v.take_final(2) is None
+    asr_v._handle({"serverContent": {"inputTranscription": {"text": "Next sentence."}}})
+    assert asr_v.take_final(2) == ("Next sentence.", "")
+
+    # 3) SMART：多轮累计不重复、重复帧与回退编辑不重复
+    cfg_s = _cfg("en")
+    cfg_s.gemini_transcribe.mode = "SMART"
+    asr_s = build_asr(cfg_s)
+    asr_s.set_segment(1)
+    asr_s._handle({"serverContent": {"inputTranscription": {"text": "Turn one."}}})
+    asr_s._handle({"serverContent": {"inputTranscription": {"text": "Turn one."}}})
+    asr_s._handle({"serverContent": {"inputTranscription": {"text": "Turn one. Turn two."}}})
+    asr_s._handle({"serverContent": {"inputTranscription": {"text": "Turn one."}}})
+    assert asr_s.take_final(1) == ("Turn one.", "")
+    assert asr_s.take_final(2) == ("Turn two.", "")
+    assert asr_s.take_final(3) is None
+
+    # 4) SMART 续接：无论服务端延续累计串还是重置累计串，都不重复也不漏字
+    with asr_s._final_lock:
+        asr_s._smart_prev = "Turn one. Turn two."
+        asr_s._just_resumed = True
+    asr_s._handle({"serverContent": {"inputTranscription": {"text": "Turn one. Turn two. Turn three."}}})
+    assert asr_s.take_final(3) == ("Turn three.", "")
+
+    with asr_s._final_lock:
+        asr_s._just_resumed = True
+    asr_s._handle({"serverContent": {"inputTranscription": {"text": "Turn four after fresh buffer."}}})
+    assert asr_s.take_final(4) == ("Turn four after fresh buffer.", "")
+
+
+def test_long_session_resumption_goaway_and_pending_audio_no_drop(monkeypatch):
+    import websocket
+
+    assert _parse_duration_s("60s") == 60.0
+    assert _parse_duration_s("500ms") == 0.5
+    assert _parse_duration_s({"seconds": 12, "nanos": 500_000_000}) == 12.5
+
+    sockets: list[object] = []
+
+    class Socket:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.events: queue.Queue = queue.Queue()
+            self.sent: list[dict] = []
+            self.closed = False
+            self.setup_seen = threading.Event()
+            self.may_open = threading.Event()
+            self.got_audio = threading.Event()
+
+        def send(self, payload: str) -> None:
+            obj = json.loads(payload)
+            self.sent.append(obj)
+            if "setup" in obj:
+                self.setup_seen.set()
+                assert self.may_open.wait(2.0)
+                self.events.put((2, json.dumps({"setupComplete": {}}).encode("utf-8")))
+                if self.idx == 1:
+                    self.events.put((
+                        2,
+                        json.dumps({
+                            "sessionResumptionUpdate": {
+                                "newHandle": "handle-session-01",
+                                "resumable": True,
+                            }
+                        }).encode("utf-8"),
+                    ))
+                    # 非可续接空更新不能抹掉已保存句柄
+                    self.events.put((
+                        2,
+                        json.dumps({
+                            "sessionResumptionUpdate": {
+                                "newHandle": "",
+                                "resumable": False,
+                            }
+                        }).encode("utf-8"),
+                    ))
+            elif "realtimeInput" in obj and "audio" in obj["realtimeInput"]:
+                self.got_audio.set()
+                if self.idx == 2:
+                    self.events.put((
+                        2,
+                        json.dumps({
+                            "serverContent": {
+                                "inputTranscription": {"text": "续接后的完整字幕。"},
+                                "turnComplete": True,
+                            }
+                        }).encode("utf-8"),
+                    ))
+
+        def recv_data(self, control_frame: bool = True):
+            return self.events.get(timeout=3)
+
+        def close(self) -> None:
+            self.closed = True
+            self.events.put((8, (1000).to_bytes(2, "big")))
+
+    def fake_connect(*_args, **_kwargs):
+        s = Socket(len(sockets) + 1)
+        if s.idx == 1:
+            s.may_open.set()
+        sockets.append(s)
+        return s
+
+    monkeypatch.setattr(websocket, "create_connection", fake_connect)
+    asr = build_asr(_cfg("zh"))
+    try:
+        # 1) 连接 1 建连并接收第一句 + sessionResumptionUpdate 句柄
+        asr.accept(np.full(1600, 0.2, dtype=np.float32))
+        deadline = threading.Event()
+        for _ in range(80):
+            if sockets and asr._resume_handle == "handle-session-01" and not asr._flushing:
+                break
+            deadline.wait(0.02)
+        assert asr._resume_handle == "handle-session-01"
+        assert sockets[0].sent[0]["setup"]["sessionResumption"] == {}
+
+        sockets[0].events.put((
+            2,
+            json.dumps({
+                "serverContent": {
+                    "inputTranscription": {"text": "第一段字幕。"},
+                    "turnComplete": True,
+                }
+            }).encode("utf-8"),
+        ))
+        for _ in range(50):
+            if asr.take_sentence_flag():
+                break
+            deadline.wait(0.02)
+        assert asr.take_final(1) == ("第一段字幕。", "")
+
+        # 2) 在连接 1 残留半包音频（<3200B）时收到 goAway（持续讲话且已到强制续接窗口），
+        #    残包 + 握手期间新音频必须全部保序补发到连接 2，不丢字节
+        asr.accept(np.full(800, 0.25, dtype=np.float32))  # 1600B 留在 _pcm_buf
+        sockets[0].events.put((2, json.dumps({"goAway": {"timeLeft": "1s"}}).encode("utf-8")))
+        for _ in range(80):
+            if len(sockets) >= 2 and sockets[1].setup_seen.is_set():
+                break
+            deadline.wait(0.02)
+        assert len(sockets) == 2
+        assert sockets[0].closed
+        assert sockets[1].sent[0]["setup"]["sessionResumption"] == {"handle": "handle-session-01"}
+
+        # 连接 2 握手尚未 setupComplete 时持续喂入音频（1600B），放行后合并 3200B 完整送达
+        asr.accept(np.full(800, 0.3, dtype=np.float32))
+        sockets[1].may_open.set()
+        assert sockets[1].got_audio.wait(2.0)
+        for _ in range(50):
+            if asr.take_sentence_flag():
+                break
+            deadline.wait(0.02)
+        sent_bytes = sum(
+            len(base64.b64decode(m["realtimeInput"]["audio"]["data"]))
+            for m in sockets[1].sent
+            if "realtimeInput" in m and "audio" in m["realtimeInput"]
+        )
+        assert sent_bytes == 3200
+        assert asr.dropped_ms == 0.0
+        assert asr.take_final(2) == ("续接后的完整字幕。", "")
+    finally:
+        for s in sockets:
+            s.may_open.set()
+        asr.close()
+
+
+def test_expired_resumption_handle_falls_back_to_fresh_session_and_preserves_audio(monkeypatch):
+    import websocket
+
+    sockets: list[object] = []
+
+    class Socket:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.events: queue.Queue = queue.Queue()
+            self.sent: list[dict] = []
+            self.closed = False
+            self.got_audio = threading.Event()
+
+        def send(self, payload: str) -> None:
+            obj = json.loads(payload)
+            self.sent.append(obj)
+            if "setup" in obj:
+                if obj["setup"]["sessionResumption"].get("handle") == "expired-handle":
+                    # 模拟句柄过期被服务端在 setup 阶段以 1008 拒绝
+                    self.events.put((8, (1008).to_bytes(2, "big") + b"session handle not found"))
+                else:
+                    self.events.put((2, json.dumps({"setupComplete": {}}).encode("utf-8")))
+            elif "realtimeInput" in obj and "audio" in obj["realtimeInput"]:
+                self.got_audio.set()
+
+        def recv_data(self, control_frame: bool = True):
+            return self.events.get(timeout=3)
+
+        def close(self) -> None:
+            self.closed = True
+            self.events.put((8, (1000).to_bytes(2, "big")))
+
+    def fake_connect(*_args, **_kwargs):
+        s = Socket(len(sockets) + 1)
+        sockets.append(s)
+        return s
+
+    errors: list[str] = []
+    monkeypatch.setattr(websocket, "create_connection", fake_connect)
+    asr = build_asr(_cfg("en"), on_error=errors.append)
+    asr._resume_handle = "expired-handle"
+    try:
+        asr.accept(np.full(1600, 0.25, dtype=np.float32))
+        deadline = threading.Event()
+        for _ in range(100):
+            if len(sockets) >= 2 and sockets[1].got_audio.is_set():
+                break
+            deadline.wait(0.02)
+        assert len(sockets) == 2
+        assert sockets[0].sent[0]["setup"]["sessionResumption"] == {"handle": "expired-handle"}
+        assert sockets[1].sent[0]["setup"]["sessionResumption"] == {}
+        assert not asr._hard_failed
+        assert errors == []
+        assert asr.dropped_ms == 0.0
+    finally:
+        asr.close()
+
+
+def test_send_failure_requeues_unsent_audio_and_hard_rotate_triggers_during_continuous_speech(monkeypatch):
+    import websocket
+
+    sockets: list[object] = []
+
+    class FlakySocket:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.events: queue.Queue = queue.Queue()
+            self.sent: list[dict] = []
+            self.closed = False
+            self.got_audio = threading.Event()
+
+        def send(self, payload: str) -> None:
+            obj = json.loads(payload)
+            if self.idx == 1 and "realtimeInput" in obj and "audio" in obj["realtimeInput"]:
+                raise OSError("socket reset mid-send")
+            self.sent.append(obj)
+            if "setup" in obj:
+                self.events.put((2, json.dumps({"setupComplete": {}}).encode("utf-8")))
+            elif "realtimeInput" in obj and "audio" in obj["realtimeInput"]:
+                self.got_audio.set()
+
+        def recv_data(self, control_frame: bool = True):
+            return self.events.get(timeout=3)
+
+        def close(self) -> None:
+            self.closed = True
+            self.events.put((8, (1000).to_bytes(2, "big")))
+
+    def fake_connect(*_args, **_kwargs):
+        s = FlakySocket(len(sockets) + 1)
+        sockets.append(s)
+        return s
+
+    monkeypatch.setattr(websocket, "create_connection", fake_connect)
+    asr = build_asr(_cfg("en"))
+    try:
+        asr.warmup()
+        deadline = threading.Event()
+        for _ in range(50):
+            if sockets and asr._opened and not asr._flushing:
+                break
+            deadline.wait(0.02)
+        assert len(sockets) == 1
+
+        # 连接 1 推音频中途抛错，未发出的 3200B 音频必须回队并由连接 2 完整送出
+        asr._backoff.ok()
+        asr.accept(np.full(1600, 0.3, dtype=np.float32))
+        for _ in range(100):
+            if len(sockets) >= 2 and sockets[1].got_audio.is_set():
+                break
+            deadline.wait(0.02)
+        assert len(sockets) == 2
+        audio_bytes = sum(
+            len(base64.b64decode(m["realtimeInput"]["audio"]["data"]))
+            for m in sockets[1].sent
+            if "realtimeInput" in m and "audio" in m["realtimeInput"]
+        )
+        assert audio_bytes == PCM_CHUNK_BYTES
+
+        # 持续讲话到达 SESSION_HARD_ROTATE_S 时强制轮换到连接 3
+        with asr._state_lock:
+            asr._opened_at -= SESSION_HARD_ROTATE_S + 1.0
+            asr._audio_since_end = True
+        asr.accept(np.full(800, 0.2, dtype=np.float32))
+        for _ in range(100):
+            if len(sockets) >= 3 and sockets[2].got_audio.is_set():
+                break
+            deadline.wait(0.02)
+        assert len(sockets) == 3
+    finally:
+        asr.close()
 
 
 def test_live_caption_routing_and_zh_monotonic_split():
@@ -847,55 +1190,8 @@ def test_panel_and_overlay_align_merged_sentences_without_drift_or_ellipsis(qapp
 
 
 
-# ------------------------------------------------------------------ Gemini 中译英三层优化回归
-def test_smart_delta_handles_historical_edits_condensation_and_tail_rewrite():
-    # 1) 早期单字纠错（反方 -> 正方）同时追加新话轮
-    prev = (
-        "我们现在将要进行的是最后的辩环节。首先由反方进行辩。"
-        "的确，我承认，在不能说谎了之后。"
-    )
-    full = (
-        "我们现在将要进行的是最后的辩环节。首先由正方进行辩。"
-        "的确，我承认，在不能说谎了之后。"
-        "那可是没有办法，人要达成欲望、发泄仇恨、消灭嫉妒，不能巧取那就豪夺。"
-    )
-    assert _smart_delta(prev, full) == "那可是没有办法，人要达成欲望、发泄仇恨、消灭嫉妒，不能巧取那就豪夺。"
-
-    # 2) 旧段落被凝练导致 len(full) < len(prev)，同时尾部追加了全新内容
-    prev2 = (
-        "谎言是犯罪的手段。谎言不是犯罪的动机。一个没有谎言的世界里，人跟人会不会有差距？"
-        "还是会有差距。会不会有匮乏？会不会有嫉妒？人会不会愤怒？会不会有仇恨？这些都是消除不了的。"
-        "我可以把一个大厅拍起来很广阔，可以把一个男的拍起来比较高，侧个脸让女朋友看起来脸小一点。"
-    )
-    full2 = (
-        "谎言是犯罪的手段，不是犯罪的动机。人依然有差距与仇恨。"
-        "我可以把一个大厅拍起来很广阔，可以把一个男的拍起来比较高，侧个脸让女朋友看起来脸小一点。"
-        "这都是取景。你拍一部电影，几十个小时。"
-    )
-    assert len(full2) < len(prev2)
-    assert _smart_delta(prev2, full2) == "这都是取景。你拍一部电影，几十个小时。"
-
-    # 3) 末句被改写同时追加新话轮
-    prev3 = "你一定能够想到方法去得到。\n\n对方说我们在讲犯罪，你们在讲劈腿，在讲小说。我们在讲美。"
-    full3 = (
-        "你一定能够想到方法去得到。\n\n对方说，是。拍照的时候取景其实也是撒谎。"
-        "不同的取景就是对现实的某些挑选。我可以把一个大厅拍起来很广阔。"
-    )
-    delta3 = _smart_delta(prev3, full3)
-    assert "拍照的时候取景其实也是撒谎" in delta3
-    assert "大厅拍起来很广阔" in delta3
-
-    # 4) 纯删减或仅改写末尾一词（无新增内容）仍返回空串
-    assert _smart_delta("First sentence. Second.", "First sentence.") == ""
-    assert _smart_delta("Hello world. How are you?", "Hello world. How are they?") == ""
-
-
-def test_strip_prev_tail_and_interleaved_turn_ownership():
-    prev_final = "可是，就算它是个罪恶的世界，它好歹得是个漂亮的世界。"
-    assert _strip_prev_tail(prev_final, "个漂亮的世界。") == ""
-    assert _strip_prev_tail(prev_final, "个漂亮的世界，我们生活在今天") == "我们生活在今天"
-    assert _strip_prev_tail(prev_final, "我们生活在今天") == "我们生活在今天"
-
+# ------------------------------------------------------------------ 话轮归属与中译英对齐回归
+def test_interleaved_turn_ownership_without_duplicate_or_draft_loss():
     # 新话轮草稿先到（间隔 > 0.35s），上一话轮定稿后到：
     # 1) 不应把上一话轮归属清掉导致串行；
     # 2) 上一话轮迟到定稿通过 sink 回填 seg 1，且不能抹掉 seg 2 已到达的草稿。
@@ -1176,99 +1472,4 @@ def test_gemini_zh_overlay_shrink_blocks_preserves_visible_slot_for_final_hold(q
     assert id(ov._blocks[11][1]) in ov._visible_ids
     ov.close()
 
-
-# ------------------------------------------------------------------ Gemini 英译中 T4 专项回归
-def test_fix_latin_punct_spacing_handles_verbatim_glue_and_skips_urls_and_abbrevs():
-    from echobridge.asr.gemini_transcribe import _clean_transcript, _fix_latin_punct_spacing
-
-    assert _fix_latin_punct_spacing("people are bearish?are they wrong") == "people are bearish? are they wrong"
-    assert _fix_latin_punct_spacing("innovation is amazing.We have a JV.") == "innovation is amazing. We have a JV."
-    assert _fix_latin_punct_spacing("that's great!Now let's continue.") == "that's great! Now let's continue."
-    # 排除 URL、小数、单字母缩写与常规称谓
-    assert _fix_latin_punct_spacing("Visit https://aistudio.google.com/app?key=abc now.") == (
-        "Visit https://aistudio.google.com/app?key=abc now."
-    )
-    assert _fix_latin_punct_spacing("U.S.Economy grew 1.5% under Dr.Smith.") == (
-        "U.S.Economy grew 1.5% under Dr.Smith."
-    )
-    assert _clean_transcript("中国 创新 很强，bearish?are you sure.") == "中国创新很强，bearish? are you sure."
-
-
-def test_smart_mode_recovers_swallowed_tail_and_prevents_duplicate_replay():
-    cfg = _cfg("en")
-    cfg.gemini_transcribe.mode = "SMART"
-    asr = GeminiTranscribeAsr(cfg.asr, cfg.gemini_transcribe, source_lang="en")
-    asr.set_segment(2)
-
-    q_head = "How do you look at the Chinese market? Are people too bearish right now?"
-    swallowed = (
-        "So, we're about to celebrate 40 years in Hong Kong. "
-        "We've had a JV in China for over 20 years. "
-        "You know, the innovation that's happening in China is amazing."
-    )
-    peak_interim = f"{q_head} {swallowed}"
-
-    # 1) 中间结果完整识别出 215+ 字符
-    asr._handle({"serverContent": {"interimInputTranscription": {"text": peak_interim}}})
-    assert asr._current_text() == peak_interim
-
-    # 2) 定稿瞬间服务端 SMART 自主砍掉后 3 句 145+ 字符，只剩 70 字符提问
-    asr._handle({"serverContent": {"inputTranscription": {"text": q_head}}})
-    assert asr.take_final(2) == (q_head, "")
-    # 守卫必须把被吞掉的 3 句补发到队列中
-    recovered = asr.take_final(3)
-    assert recovered is not None
-    assert "40 years in Hong Kong" in recovered[0]
-    assert "innovation that's happening in China is amazing" in recovered[0]
-
-    # 3) 若下一轮服务端把刚才补发过的尾段又拼回累计串，防重锚点不得重复下发
-    next_sentence = "And robotics is accelerating fast."
-    asr._handle({"serverContent": {"inputTranscription": {"text": f"{q_head} {swallowed} {next_sentence}"}}})
-    assert asr.take_final(4) == (next_sentence, "")
-
-
-def test_smart_mode_minor_condensation_does_not_false_trigger_tail_recovery():
-    from echobridge.asr.gemini_transcribe import _recover_smart_swallowed_tail
-
-    peak = "Um, well, I think the market is basically very strong right now."
-    final = "I think the market is very strong right now."
-    assert _recover_smart_swallowed_tail(final, peak) == ""
-
-    # 真实长段吞尾复现（504c -> 358c，比例 1.41x，且 final 末尾补回了问句）
-    peak_real = (
-        "Can I ask you about China? It's, you know, this time last year, many people at the same "
-        "conference said it was a good opportunity. It remains a good opportunity and is structurally "
-        "bullish. It's still a good opportunity, but the market doesn't seem to be responding. "
-        "Just your sense, are we too bearish? Are we just not patient enough? "
-        "So, we're about to celebrate next year we'll celebrate 40 years in Hong Kong. "
-        "We've had a JV in China for over 20 years. "
-        "You know, the innovation that's happening in China is amazing."
-    )
-    final_real = (
-        "Can I ask you about China? This time last year, many people at the same conference said "
-        "it was a good opportunity. It remains a good opportunity and is structurally bullish. "
-        "It's still a good opportunity, but the market doesn't seem to be responding. "
-        "Just your sense, are we too bearish? Are we just not patient enough? "
-        "How do you look at the Chinese market?"
-    )
-    rec = _recover_smart_swallowed_tail(final_real, peak_real)
-    assert "40 years in Hong Kong" in rec
-    assert "JV in China for over 20 years" in rec
-    assert "innovation that's happening in China is amazing" in rec
-
-    # 长段末尾去口水词改写（1080c -> 978c，末段语义已在 final 中保留）不得误触发补发重复
-    prefix_long = "The robotics and EV battery sector is growing rapidly across global supply chains. " * 10
-    peak_filler = (
-        prefix_long
-        + "You're really seeing it. What could change that perception then. I mean, is it something "
-        "that they need to do for the consumer? I mean I I I do think that you know that stimulus "
-        "getting the consumer to spend is going to be very important in China. Interestingly, for China,"
-    )
-    final_clean = (
-        prefix_long
-        + "You're really seeing it. Is it something that they need to do? "
-        "I do think the consumer is key. Getting the consumer stimulus and spending is going to be "
-        "very important in China. Interestingly, for China,"
-    )
-    assert _recover_smart_swallowed_tail(final_clean, peak_filler) == ""
 
