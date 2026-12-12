@@ -21,6 +21,7 @@ from collections import deque
 import numpy as np
 
 from ..config import MAI_SDK_REGIONS, AppConfig, AzureConfig
+from ..subtitle import ends_with_sentence
 from .base import end_piece, join_text, merge_overlap
 from .link import PendingAudio, owner_of
 
@@ -818,10 +819,7 @@ class AzureMaiSdkAsr(AzureSpeechAsr):
         t = (text or "").strip()
         if not t or len(t) > MAI_FRAGMENT_MAX_CHARS:
             return False
-        tail = t.rstrip("\"'”’」』）)]】》")
-        if not tail:
-            return False
-        return tail[-1] not in "。！？!?…"
+        return not ends_with_sentence(t)
 
     def _absorb_turn_locked(self, start_ms: float, end_ms: float, text: str) -> None:
         """收下一条 SDK 句段：仅极短无标点中文残片暂挂合并，其余原生话轮直接交付。"""

@@ -269,6 +269,21 @@ def test_mai_fragment_with_own_period_is_not_held(mai_sdk):
     assert mai_sdk.take_final(3) == ("他说“好的。”", "")
 
 
+@pytest.mark.parametrize("text", ["好的.", "他说“OK.”", "共3.5元."])
+def test_mai_preserves_native_ascii_period_and_turn_boundary(mai_sdk, text):
+    mai_sdk.set_segment(1)
+    mai_sdk._on_recognized(_sdk_result(text, 100, 1000, "final"))
+    mai_sdk._on_recognized(_sdk_result("下一句。", 1100, 1800, "final"))
+    assert mai_sdk.take_final(1) == (text, "")
+    mai_sdk.set_segment(2)
+    assert mai_sdk.take_final(2) == ("下一句。", "")
+
+
+def test_mai_decimal_and_abbreviation_do_not_end_a_fragment(mai_sdk):
+    assert mai_sdk._is_fragment("金额3.5")
+    assert mai_sdk._is_fragment("请问 Dr.")
+
+
 def test_mai_held_fragment_is_flushed_on_take_final(mai_sdk):
     """落句/停机时挂起的短残片必须交出去，不能永远卡住。"""
     mai_sdk.set_segment(1)

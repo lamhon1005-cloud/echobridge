@@ -308,6 +308,89 @@ def test_smart_mode_delta_and_reconnect_reset():
     assert asr.take_final(2) == ("Fresh turn.", "")
 
 
+@pytest.mark.parametrize("prev, revised, added", [
+    ("首先由反方进行辩论。的确，在不能说谎了之后。",
+     "首先由正方进行辩论。的确，在不能说谎了之后。", "“那怎么办？”"),
+    ("会有差距吗？当然会有差距。侧个脸让女朋友看起来脸小一点。",
+     "有差距。侧个脸让女朋友看起来脸小一点。", "这都是取景。"),
+    ("你一定能够想到方法去得到。对方说我们在讲犯罪，你们在讲小说。我们在讲美。",
+     "你一定能够想到方法去得到。对方说，是。", "拍照的时候取景其实也是撒谎。不同的取景就是对现实的某些挑选。"),
+    ("The team will meat at the office tomorrow.",
+     "The team will meet at the office tomorrow. ", "$5.50 per person!"),
+    ("Hello world. How are you?", "Hello world. How are they? ", "“Ready?”"),
+    ("今天是周二。", "今天是周三。", "我们开始吧。"),
+    ("各位好，今天有会。", "大家好，今天有会。", "请进。"),
+    ("公司收入为三百万。", "公司收入为四百万。", "明年呢？"),
+], ids=["correction", "condensed", "rewritten", "currency", "quotes", "weekday", "greeting", "number"])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_smart_history_edit_only_delivers_native_new_text(prev, revised, added, resumed):
+    cfg = _cfg()
+    cfg.gemini_transcribe.mode = "SMART"
+    asr = build_asr(cfg)
+    asr._handle({"serverContent": {"inputTranscription": {"text": prev}}})
+    assert asr.take_final(1) == (prev, "")
+    asr._just_resumed = resumed
+    asr._handle({"serverContent": {"inputTranscription": {"text": revised + added}}})
+    assert asr.take_final(2) == (added, "")
+    assert not asr.take_sentence_flag()
+
+
+def test_smart_rollback_or_edit_does_not_replay_delivered_text():
+    cfg = _cfg()
+    cfg.gemini_transcribe.mode = "SMART"
+    asr = build_asr(cfg)
+    for text in ("First.", "First. How are you?", "First.", "First. How are you?"):
+        asr._handle({"serverContent": {"inputTranscription": {"text": text}}})
+    asr._just_resumed = True
+    asr._handle({"serverContent": {"inputTranscription": {"text": "First. How are they?"}}})
+    asr._handle({"serverContent": {"inputTranscription": {"text": "First. How are they? Next!"}}})
+    assert list(asr._turns) == ["First.", "How are you?", "Next!"]
+
+
+def test_smart_short_correction_becomes_reference_without_emitting_a_turn():
+    cfg = _cfg()
+    cfg.gemini_transcribe.mode = "SMART"
+    asr = build_asr(cfg)
+    for text in ("小王。", "老王。", "老王。稍等！"):
+        asr._handle({"serverContent": {"inputTranscription": {"text": text}}})
+    assert list(asr._turns) == ["小王。", "稍等！"]
+    assert _smart_delta("We arrived.", "It's $5.50. OK?", resumed=True) == "It's $5.50. OK?"
+    assert _smart_delta("开会。", "开会。开会。") == "开会。"
+    assert _smart_delta(
+        "We agreed on this. In the end we agreed on this.",
+        "We agreed on this. In the end we agreed on that. Next!",
+    ) == "Next!"
+
+
+@pytest.mark.parametrize("mode", ["VERBATIM", "SMART"])
+def test_replayed_final_preserves_late_owner_and_live_draft(mode):
+    cfg = _cfg()
+    cfg.gemini_transcribe.mode = mode
+    asr = build_asr(cfg)
+    late = []
+    asr.bind_final_sink(lambda *args: late.append(args))
+    asr.set_segment(1)
+    asr._handle({"serverContent": {"inputTranscription": {"text": "第一句。"}}})
+    assert asr.take_final(1) == ("第一句。", "")
+    asr.set_segment(2)
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": "第二"}}})
+    assert asr.take_final(2) is None
+    asr.set_segment(3)
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": "第三句还在说"}}})
+    asr._just_resumed = True
+    asr._resume_dedup_text = asr._last_emitted_final
+    asr._handle({"serverContent": {"inputTranscription": {"text": ""}}})
+    asr._handle({"serverContent": {"inputTranscription": {"text": "第一句。"},
+                                   "interimInputTranscription": {"text": "第一句。"}}})
+    assert asr._awaiting_seg == 2
+    assert asr._current_text() == "第三句还在说"
+    text = "第一句。第二句。" if mode == "SMART" else "第二句。"
+    asr._handle({"serverContent": {"inputTranscription": {"text": text}}})
+    assert late == [(2, "第二句。", "")]
+    assert asr._current_text() == "第三句还在说"
+    assert not asr.take_sentence_flag()
+
+
 def test_close_payload_parsing_and_error_sanitization():
     key = "AIzaVerySecretApiKey123456"
     payload = (1008).to_bytes(2, "big") + f"Invalid key={key} in setup".encode("utf-8")
@@ -1003,6 +1086,84 @@ def test_send_failure_requeues_unsent_audio_and_hard_rotate_triggers_during_cont
         assert len(sockets) == 3
     finally:
         asr.close()
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_goaway_during_direct_send_preserves_pcm_order(monkeypatch, fail):
+    asr = build_asr(_cfg())
+    sent = []
+    rotations = []
+    monkeypatch.setattr(asr, "_kick_connect", lambda: rotations.append(asr._pending.take()))
+
+    class Socket:
+        def send(self, raw):
+            # 发送 100ms 时收到强制续接，此时还有 20ms 在本地攒包。
+            asr._handle({"goAway": {"timeLeft": "1s"}}, ws=self)
+            if fail:
+                raise OSError("send interrupted")
+            sent.append(base64.b64decode(json.loads(raw)["realtimeInput"]["audio"]["data"]))
+
+        def close(self):
+            pass
+
+    asr._ws = Socket()
+    asr._alive = asr._opened = True
+    pcm = np.linspace(-0.5, 0.5, 1920, dtype=np.float32)
+    asr.accept(pcm)
+    assert len(rotations) == 1
+    assert b"".join(sent + rotations[0]) == (pcm * 32767).astype("<i2").tobytes()
+    assert asr.dropped_ms == 0
+
+
+@pytest.mark.parametrize("failed_index", [0, 1])
+def test_goaway_during_tail_retries_only_unsent_frames(monkeypatch, failed_index):
+    asr = build_asr(_cfg())
+    retried = []
+    sent = []
+    monkeypatch.setattr(asr, "_kick_connect", lambda: retried.extend(asr._pending.take()))
+
+    class Socket:
+        def send(self, raw):
+            if len(sent) == failed_index:
+                asr._handle({"goAway": {"timeLeft": "1s"}}, ws=self)
+                raise OSError("interrupted")
+            sent.append(base64.b64decode(json.loads(raw)["realtimeInput"]["audio"]["data"]))
+
+        def close(self):
+            pass
+
+    asr._ws = Socket()
+    asr._alive = asr._opened = True
+    pcm = np.full(320, 0.5, dtype=np.float32)
+    asr.accept(pcm)
+    asr.notify_speech_end()
+    assert sent + retried == [(pcm * 32767).astype("<i2").tobytes(), b""]
+
+
+def test_old_socket_cannot_poison_resumption(monkeypatch):
+    errors = []
+    asr = build_asr(_cfg(), on_error=errors.append)
+    monkeypatch.setattr(asr, "_kick_connect", lambda: None)
+
+    class OldSocket:
+        def recv_data(self, control_frame):
+            asr._handle({"goAway": {"timeLeft": "1s"}}, ws=self)
+            return 8, (1008).to_bytes(2, "big") + b"old session ended"
+
+        def close(self):
+            pass
+
+    ws = asr._ws = OldSocket()
+    asr._alive = asr._opened = True
+    asr._resume_handle = "valid"
+    asr._receive(ws)
+    assert asr._ws is None
+    asr._handle({"error": {"code": 403}}, ws=ws)
+    asr._handle({"serverContent": {"inputTranscription": {"text": "过期"}}}, ws=ws)
+    assert not asr._hard_failed
+    assert asr._resume_handle == "valid"
+    assert not asr.take_sentence_flag()
+    assert not errors
 
 
 def test_live_caption_routing_and_zh_monotonic_split():

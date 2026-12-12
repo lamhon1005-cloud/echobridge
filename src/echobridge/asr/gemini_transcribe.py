@@ -31,6 +31,7 @@ import numpy as np
 
 from ..config import AsrConfig, GeminiTranscribeConfig
 from ..netprobe import ws_proxy_options
+from ..subtitle import SENT_END, ends_with_sentence
 from .base import join_text
 from .link import Backoff, PendingAudio
 
@@ -107,18 +108,31 @@ def _alnum_skeleton(text: str) -> tuple[str, list[int]]:
     return "".join(chars), positions
 
 
-def _slice_after_alnum(full: str, end_pos: int) -> str:
-    while end_pos < len(full) and not full[end_pos].isalnum():
-        end_pos += 1
-    return full[end_pos:].strip()
+def _after_history(full: str, end_pos: int) -> str:
+    # 只越过紧贴旧文的分隔符和收尾符号，保留新话轮的开引号、负号、币种等。
+    tail = full[end_pos:].lstrip(",.;:!?，。；：！？、…”’」』）)]】》")
+    if tail.startswith(('" ', "' ")):
+        tail = tail[1:]
+    return tail.strip()
 
 
 def _normalize_text(text: str) -> str:
     return re.sub(r"\s*\r?\n+\s*", " ", str(text or "")).strip()
 
 
-def _smart_delta(prev: str, full: str) -> str:
-    """在 SMART 模式下从累计全文提取本轮新增文本，避免重复输出已定稿内容。"""
+def _revised_end(full: str, start: int) -> int:
+    """找被改写句子的原生句末，跳过小数点和缩写。"""
+    for i in range(start, len(full)):
+        if full[i] in SENT_END:
+            return i + 1
+        if full[i] == "." and (i + 1 == len(full) or full[i + 1].isspace() or full[i + 1] in '"”’'):
+            if ends_with_sentence(full[max(0, i - 16):i + 1]):
+                return i + 1
+    return 0
+
+
+def _smart_delta(prev: str, full: str, *, resumed: bool = False) -> str:
+    """只在 SMART 累计定稿中定位已交付边界，按原文下标截取新增内容。"""
     p = (prev or "").strip()
     f = (full or "").strip()
     if not f:
@@ -128,18 +142,50 @@ def _smart_delta(prev: str, full: str) -> str:
     if f == p:
         return ""
     if f.startswith(p):
-        return f[len(p):].lstrip(" ,.;:!?，。；：！？、\n\r\t").strip()
+        return _after_history(f, len(p))
     sp, _ = _alnum_skeleton(p)
     sf, pos_f = _alnum_skeleton(f)
     if not sp:
         return f
-    if not sf:
+    if not sf or sp.startswith(sf):
         return ""
     if sf.startswith(sp):
-        if len(sf) == len(sp):
-            return ""
-        return _slice_after_alnum(f, pos_f[len(sp) - 1] + 1)
-    return ""
+        return _after_history(f, pos_f[len(sp) - 1] + 1)
+
+    common = 0
+    for before, after in zip(sp, sf):
+        if before != after:
+            break
+        common += 1
+
+    # 历史纠错、缩写：找旧文末尾仍完整保留的片段。限制查找次数，避免对
+    # 长会话的累计全文做二次复杂度的全局对齐。
+    min_match = 6 if re.search(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]", sp[-12:]) else 10
+    for size in range(min(32, len(sp)), min_match - 1, -1):
+        # 公共前缀里可能也出现过同一句，不能将它当作被改写的末句。
+        index = sf.rfind(sp[-size:], common)
+        if index >= 0:
+            return _after_history(f, pos_f[index + size - 1] + 1)
+
+    # 旧末句也改了：跳过被改写的部分，等模型自己的句末再取新话。
+    # 仅改词、无明确边界时不拼入草稿，也不把旧文重新发给翻译。
+    end = _revised_end(f, pos_f[common])
+    if common >= min_match:
+        return _after_history(f, end) if end else ""
+
+    # 很短的历史可能只有日期、数字或称呼发生变化。只比较句首和句尾，
+    # 避免把续接后碰巧同几个字开头的独立话轮误当成旧文。
+    if end and len(sp) <= 32:
+        revised, _ = _alnum_skeleton(f[:end])
+        matched = common
+        for before, after in zip(reversed(sp[common:]), reversed(revised[common:])):
+            if before != after:
+                break
+            matched += 1
+        if matched >= 4 and matched * 3 >= 2 * max(len(sp), len(revised)):
+            return _after_history(f, end)
+    # 续接后历史已被服务端清空，第一条独立定稿原样交付。
+    return f if resumed else ""
 
 
 def _parse_duration_s(value: Any) -> float | None:
@@ -231,6 +277,7 @@ class GeminiTranscribeAsr:
         self._opened = False
         self._connecting = False
         self._flushing = False
+        self._sending = False
         self._closed = False
         self._hard_failed = False
         self._opened_at = 0.0
@@ -525,6 +572,7 @@ class GeminiTranscribeAsr:
                 or not self._alive
                 or self._connecting
                 or self._flushing
+                or self._sending
                 or self._ws is None
             ):
                 return
@@ -575,6 +623,8 @@ class GeminiTranscribeAsr:
                                 w in low for w in _HARD_ERR_WORDS
                             )
                             with self._state_lock:
+                                if ws is not self._ws or not self._alive:
+                                    break
                                 resume_rejected = (
                                     not self._opened
                                     and self._connect_used_handle
@@ -616,8 +666,6 @@ class GeminiTranscribeAsr:
                 self._turn_done_ev.set()
 
     def _handle(self, obj: dict[str, Any], *, ws=None) -> None:
-        if ws is not None and self._ws is not None and ws is not self._ws:
-            return
         if "error" in obj:
             err = obj.get("error") or {}
             if isinstance(err, dict):
@@ -630,6 +678,8 @@ class GeminiTranscribeAsr:
             is_auth = any(w in low for w in _AUTH_ERR_WORDS)
             is_hard = any(w in low for w in _HARD_ERR_WORDS)
             with self._state_lock:
+                if ws is not None and (ws is not self._ws or not self._alive):
+                    return
                 resume_rejected = (
                     not self._opened and self._connect_used_handle and not is_auth
                 )
@@ -644,24 +694,24 @@ class GeminiTranscribeAsr:
                 self._report_error(text)
             return
 
-        if "setupComplete" in obj:
-            with self._state_lock:
+        got_goaway = "goAway" in obj
+        with self._state_lock:
+            if ws is not None and (ws is not self._ws or not self._alive):
+                return
+            if "setupComplete" in obj:
                 self._opened = True
                 self._ready.set()
 
-        sru = obj.get("sessionResumptionUpdate")
-        if isinstance(sru, dict):
-            new_handle = str(sru.get("newHandle") or "").strip()
-            if sru.get("resumable") is True and new_handle:
-                with self._state_lock:
+            sru = obj.get("sessionResumptionUpdate")
+            if isinstance(sru, dict) and sru.get("resumable") is True:
+                new_handle = str(sru.get("newHandle") or "").strip()
+                if new_handle:
                     self._resume_handle = new_handle
 
-        got_goaway = "goAway" in obj
-        if got_goaway:
-            goaway = obj.get("goAway")
-            left = _parse_duration_s(goaway.get("timeLeft") if isinstance(goaway, dict) else None)
-            deadline = time.monotonic() + (max(0.0, left - 2.0) if left is not None else 5.0)
-            with self._state_lock:
+            if got_goaway:
+                goaway = obj.get("goAway")
+                left = _parse_duration_s(goaway.get("timeLeft") if isinstance(goaway, dict) else None)
+                deadline = time.monotonic() + (max(0.0, left - 2.0) if left is not None else 5.0)
                 self._rotate_needed = True
                 self._goaway_deadline = (
                     min(self._goaway_deadline, deadline)
@@ -687,65 +737,45 @@ class GeminiTranscribeAsr:
         sink_call: tuple[Any, int, str] | None = None
         now = time.perf_counter()
 
-        if isinstance(final_obj, dict):
-            raw_final = _normalize_text(final_obj.get("text"))
-            with self._final_lock:
-                self._sync_awaiting_locked(now)
-                smart_mode = self._mode() == "SMART"
-                if smart_mode:
-                    if self._just_resumed:
-                        self._just_resumed = False
-                        self._resume_dedup_text = ""
-                        prev_smart = self._smart_prev
-                        final_text = _smart_delta(prev_smart, raw_final)
-                        if not final_text and raw_final and prev_smart:
-                            sp, _ = _alnum_skeleton(prev_smart)
-                            sf, _ = _alnum_skeleton(raw_final)
-                            if sf and sp and not sp.startswith(sf):
-                                # 续接后服务端若未携带旧累计全文，则按新段直接接收不漏字
-                                final_text = raw_final
+        raw_final = _normalize_text(final_obj.get("text")) if isinstance(final_obj, dict) else ""
+        with self._final_lock:
+            if ws is not None and ws is not self._ws:
+                return
+            self._sync_awaiting_locked(now)
+            final_text = ""
+            if raw_final:
+                if self._mode() == "SMART":
+                    final_text = _smart_delta(self._smart_prev, raw_final, resumed=self._just_resumed)
+                    # 回退帧不能把已交付边界退回去。纯纠错可作为下轮参考，不另发一行。
+                    if final_text or (
+                        not self._smart_prev.startswith(raw_final)
+                        and not _alnum_skeleton(self._smart_prev)[0].startswith(_alnum_skeleton(raw_final)[0])
+                    ):
                         self._smart_prev = raw_final
-                    else:
-                        final_text = _smart_delta(self._smart_prev, raw_final)
-                        self._smart_prev = raw_final
-                else:
+                elif not (self._just_resumed and raw_final == self._resume_dedup_text):
                     final_text = raw_final
-                    if self._just_resumed:
-                        self._just_resumed = False
-                        if final_text and self._resume_dedup_text and final_text == self._resume_dedup_text:
-                            final_text = ""
-                        self._resume_dedup_text = ""
+                self._just_resumed = False
+                self._resume_dedup_text = ""
 
+            # 空包、回退和续接重放均未产生新定稿，不能占用等待回填的段号或抹掉下一句。
+            if final_text:
                 owner = self._awaiting.popleft()[0] if self._awaiting else None
                 self._sync_awaiting_locked()
-                if final_text:
-                    self._last_emitted_final = final_text
-                    if owner is not None and self._sink is not None:
-                        sink_call = (self._sink, owner, final_text)
-                        # 新话轮草稿已先到时，上一话轮迟到定稿不能抹掉当前话轮草稿
-                        if owner < self._cur_seg and self._interim:
-                            if self._interim == final_text or final_text.endswith(self._interim):
-                                self._interim = ""
-                        else:
-                            self._interim = ""
-                    else:
+                self._last_emitted_final = final_text
+                if owner is not None and self._sink is not None:
+                    sink_call = (self._sink, owner, final_text)
+                    if owner >= self._cur_seg or final_text.endswith(self._interim):
                         self._interim = ""
-                        self._turns.append(final_text)
-                elif owner is None or owner >= self._cur_seg:
+                else:
                     self._interim = ""
-                if interim_text and interim_text != final_text and not final_text.endswith(interim_text):
-                    self._interim = interim_text
+                    self._turns.append(final_text)
+            if interim_text and not raw_final.endswith(interim_text):
+                self._interim = interim_text
+                if self._last_partial_t:
+                    self._decode_ms = (now - self._last_partial_t) * 1000.0
+                self._last_partial_t = now
+            if final_text or turn_done:
                 self._turn_done_ev.set()
-        else:
-            with self._final_lock:
-                self._sync_awaiting_locked(now)
-                if interim_text:
-                    self._interim = interim_text
-                    if self._last_partial_t:
-                        self._decode_ms = (now - self._last_partial_t) * 1000.0
-                    self._last_partial_t = now
-                if turn_done:
-                    self._turn_done_ev.set()
 
         if sink_call is not None:
             sink, owner, text = sink_call
@@ -774,6 +804,32 @@ class GeminiTranscribeAsr:
                 return self._turns[0]
             return self._interim
 
+    def _send_live(self, ws, frames: list[bytes]) -> None:
+        """管线线程直发，空帧是结束标记。整批发送或回队后才允许接收线程轮换。"""
+        try:
+            for idx, item in enumerate(frames):
+                self._send_json(ws, self.audio_frame(item) if item else self.stream_end_frame())
+        except Exception as exc:
+            with self._state_lock:
+                if self._ws is ws:
+                    self._alive = False
+                if self._pcm_buf:
+                    frames.append(bytes(self._pcm_buf))
+                    self._pcm_buf.clear()
+                self._requeue_front(frames[idx:])
+                self._sending = False
+            action = "推送音频" if item else "发送结束信号"
+            self._report_error(f"Gemini Live {action}失败（{type(exc).__name__}）：{exc}")
+            try:
+                ws.close()
+            except Exception:
+                pass
+            self._kick_connect()
+        else:
+            with self._state_lock:
+                self._sending = False
+            self._maybe_rotate()
+
     def notify_speech_end(self) -> None:
         """仅在送过有效语音后刷出尾包并发送 audioStreamEnd。"""
         with self._state_lock:
@@ -790,25 +846,8 @@ class GeminiTranscribeAsr:
             tail = bytes(self._pcm_buf)
             self._pcm_buf.clear()
             self._audio_since_end = False
-        sent_tail = False
-        try:
-            if tail:
-                self._send_json(ws, self.audio_frame(tail))
-                sent_tail = True
-            self._send_json(ws, self.stream_end_frame())
-        except Exception as exc:
-            with self._state_lock:
-                if self._ws is ws:
-                    self._alive = False
-                if tail and not sent_tail:
-                    self._pending.push(tail)
-                self._pending.mark_end()
-            self._report_error(f"Gemini Live 发送结束信号失败（{type(exc).__name__}）：{exc}")
-            try:
-                ws.close()
-            except Exception:
-                pass
-            self._kick_connect()
+            self._sending = True
+        self._send_live(ws, [tail, b""] if tail else [b""])
 
     def accept(self, samples: np.ndarray) -> str:
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -836,30 +875,15 @@ class GeminiTranscribeAsr:
                 while len(self._pcm_buf) >= PCM_CHUNK_BYTES:
                     chunks_to_send.append(bytes(self._pcm_buf[:PCM_CHUNK_BYTES]))
                     del self._pcm_buf[:PCM_CHUNK_BYTES]
+                if chunks_to_send:
+                    self._sending = True
 
         if need_connect:
             self._kick_connect()
         elif ws is not None and chunks_to_send:
-            for idx, chunk in enumerate(chunks_to_send):
-                try:
-                    self._send_json(ws, self.audio_frame(chunk))
-                except Exception as exc:
-                    with self._state_lock:
-                        if self._ws is ws:
-                            self._alive = False
-                        for rem in chunks_to_send[idx:]:
-                            self._pending.push(rem)
-                        if self._pcm_buf:
-                            self._pending.push(bytes(self._pcm_buf))
-                            self._pcm_buf.clear()
-                    self._report_error(f"Gemini Live 推送音频失败（{type(exc).__name__}）：{exc}")
-                    try:
-                        ws.close()
-                    except Exception:
-                        pass
-                    self._kick_connect()
-                    break
-        self._maybe_rotate()
+            self._send_live(ws, chunks_to_send)
+        else:
+            self._maybe_rotate()
         return self._current_text()
 
     def take_sentence_flag(self) -> bool:
