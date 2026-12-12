@@ -43,6 +43,7 @@ from ..config import AppConfig, UiConfig
 from ..events import Event
 from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_caption_units, open_tail
 from .caption import (
+    SpokenCaptions,
     CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target,
     exact_caption_targets, final_caption_layout, local_caption_groups, short_caption, store_caption, translation_fits,
     uses_local_mt,
@@ -393,6 +394,7 @@ class Overlay(QWidget):
         #: 迟到旧原文/旧译文的拦截台账（与主面板共用同一份判据）
         self._order = RowOrderGuard()
         self._src_raw: dict[int, tuple[str, bool]] = {}
+        self._spoken = SpokenCaptions()
         self._dst_raw: dict[int, tuple[str, bool]] = {}
         self._dst_source: dict[int, str] = {}
         self._azure_evidence: dict[int, AzureSentenceEvidence] = {}
@@ -1001,6 +1003,7 @@ class Overlay(QWidget):
         self._flat.clear()
         self._order = RowOrderGuard()
         self._src_raw.clear()
+        self._spoken.clear()
         self._dst_raw.clear()
         self._dst_source.clear()
         self._azure_evidence.clear()
@@ -1122,7 +1125,7 @@ class Overlay(QWidget):
                 ev.seg_id, ev.meta, prev_text=prev_src, new_text=ev.text
             ):
                 covered = self._dst_source.get(ev.seg_id, "")
-                if ev.meta.get("placeholder") or not is_prefix_version(covered, ev.text):
+                if ev.seg_id not in self._spoken and (ev.meta.get("placeholder") or not is_prefix_version(covered, ev.text)):
                     if (
                         uses_reading_first_mai_zh(self.cfg)
                         and self.cfg.mode == "interp"
@@ -1184,7 +1187,7 @@ class Overlay(QWidget):
             # 兜底块补上（主面板 `_caption_blocks` 就是这么兜的）。原来在这里
             # 无条件按句数硬拦，Google + DeepSeek/腾讯 只要译文句数和原文对不上
             # 就整条丢掉，字幕条一行 `…`、主面板却有译文。
-            if (covered and self.cfg.mt.provider in ("tencent_mt", "deepseek")
+            if (covered and "spoken_breaks" not in ev.meta and self.cfg.mt.provider in ("tencent_mt", "deepseek")
                     and self._dst_raw.get(ev.seg_id)
                     and not (
                         ev.kind == "translation"
@@ -1222,6 +1225,8 @@ class Overlay(QWidget):
                 and extends(prev[0], ev.text)
             ):
                 draft_flag = False
+            if not self._spoken.accept(ev, prev[0] if prev else ""):
+                return
             self._dst_raw[ev.seg_id] = (ev.text, draft_flag)
             self._order.note_translation(ev.seg_id, ev.meta)
             if not covered:
@@ -1395,6 +1400,7 @@ class Overlay(QWidget):
         for row in self._blocks.pop(seg_id, []):
             self._drop(row)
         self._src_raw.pop(seg_id, None)
+        self._spoken.pop(seg_id, None)
         self._dst_raw.pop(seg_id, None)
         self._dst_source.pop(seg_id, None)
         self._azure_evidence.pop(seg_id, None)
@@ -1447,7 +1453,10 @@ class Overlay(QWidget):
         #: 只是不再逐块核"块内文字逐字对得上"——见下面的 `_translation_fits`）。
         cover_ok = True
         segment = uses_local_mt(self.cfg)
-        if self.cfg.mode != "asr" and self.cfg.asr.provider == "azure_translate" and dst:
+        spoken = seg_id in self._spoken
+        if spoken:
+            src_chunks, dst_chunks = self._spoken.groups(seg_id, src, dst)
+        elif self.cfg.mode != "asr" and self.cfg.asr.provider == "azure_translate" and dst:
             src_chunks, covered_chunks, dst_chunks = azure_sentence_pairs(
                 src, covered, dst, self._azure_evidence.get(seg_id),
                 allow_new_cuts=dst_draft, cfg=self.cfg,
@@ -1502,7 +1511,7 @@ class Overlay(QWidget):
         for i, source in enumerate(src_chunks):
             source = source.strip()
             target = ""
-            if segment:
+            if segment or spoken:
                 target = dst_chunks[i].strip() if i < len(dst_chunks) else ""
             elif i < len(dst_chunks):
                 target = dst_chunks[i].strip()
@@ -1513,7 +1522,9 @@ class Overlay(QWidget):
                 # 秒）。"被改写就清译文"的闸门在行级 `note_source`，不靠这里重复把关。
                 if target and cover_ok and not self._translation_fits(covered_chunks[i].strip(), source):
                     target = ""
-            if segment:
+            if spoken:
+                target_draft = False
+            elif segment:
                 target_draft = dst_draft
             else:
                 target, target_draft = caption_target(
@@ -1709,6 +1720,7 @@ class Overlay(QWidget):
             for row in self._blocks.pop(seg_id):
                 self._drop(row)
             self._src_raw.pop(seg_id, None)
+            self._spoken.pop(seg_id, None)
             self._dst_raw.pop(seg_id, None)
             self._dst_source.pop(seg_id, None)
             self._azure_evidence.pop(seg_id, None)

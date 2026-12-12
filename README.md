@@ -97,7 +97,7 @@ run-debug.bat transcribe samples\speech_zh.mp3 --realtime
 | --- | --- | --- |
 | **本地混元翻译 HY-MT3**（默认） | 不需要 | 1.8B Q4（实时档）/ 1.8B Q8 / 7B |
 | 腾讯混元翻译 | TokenHub Key | 专用翻译模型 |
-| DeepSeek Flash | DeepSeek Key | 文字翻译 |
+| DeepSeek Flash | DeepSeek Key | 同传时默认启用顺句口译 |
 | 百度翻译 | AppID + 密钥 | 与百度语音是两套独立账号 |
 | 大模型翻译 | OpenAI 兼容接口 | 通用兜底 |
 | 不翻译 | — | 只出原文 |
@@ -106,6 +106,14 @@ run-debug.bat transcribe samples\speech_zh.mp3 --realtime
 是否自带译文。界面只按它渲染——**下拉里选不到的东西就是做不到的东西**。
 
 每家要什么、去哪拿，见 [docs/凭证清单.md](docs/凭证清单.md)。
+
+## DeepSeek 顺句口译
+
+选择独立语音识别引擎，在翻译栏选择 DeepSeek。已上屏的译文按意群续写，临时句号可稍后补上。发言人说到数字、单位、长术语或条件句时，程序会等待更多上下文。识别定稿更正了前面的内容时，请留意译文末尾的「更正」提示。两窗会继续滚动，识别器撤销的错误预览行仍会移除。
+
+在设置中打开 DeepSeek，选择「会议术语表」。支持 UTF-8 编码的 [CSV](docs/quality/examples/glossary.example.csv) 和 [JSON](docs/quality/examples/glossary.example.json)。CSV 至少需要 `source` 和 `target` 两列。领域留空时只用 `general`，填入 `finance` 等领域可同时使用通用词条和该领域的词条。强制词条标为 `mandatory=true`，多个别名用 `|` 分隔。译文中出现单独的「【术语】」提示时，请核对该处指定译法。
+
+术语表在本机匹配。送往 DeepSeek 的内容包括本次正文、有限的原译文上下文和命中词条。切换会议前请检查所选文件。取消「顺句口译」可恢复原有翻译流程。
 
 ## 账号与凭证包
 

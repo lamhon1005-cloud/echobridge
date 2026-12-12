@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from . import bench
+from .mt import interpreting as ip
 from . import capabilities as caps
 from .asr.aliyun_nls import AliyunNlsAsr, FinalAudio
 from .asr.factory import build_asr
@@ -336,6 +337,8 @@ class Engine:
         self._mt = None
         # 术语表只在显式打开时加载；默认 None = 旧请求原样
         self._glossary = None
+        self._term_domain = cfg.mt.glossary_domain
+        self._interpreter: ip.Session | None = None
         self._provisional_on = False
         self._mt_stream_serial = 0
         #: 行 → 已经发出去的**流式预览**文本（草稿/终译的切片）。
@@ -601,7 +604,13 @@ class Engine:
         请求体与 P4-03 之前逐字节一致。
         """
         self._glossary = None
-        if not self.cfg.mt.glossary_enabled:
+        self._term_domain = self.cfg.mt.glossary_domain
+        meeting = (self.cfg.deepseek.glossary_path.strip()
+                   if self.cfg.mt.provider == "deepseek" and self.cfg.mode == "interp"
+                   and self.cfg.deepseek.interpreter else "")
+        if meeting:
+            self._term_domain = self.cfg.deepseek.glossary_domain
+        if not meeting and not self.cfg.mt.glossary_enabled:
             return
         if not self._translate or getattr(self._mt, "name", "") == "passthrough":
             self._emit(
@@ -612,7 +621,7 @@ class Engine:
                 )
             )
             return
-        path = (self.cfg.mt.glossary_path or "").strip()
+        path = meeting or (self.cfg.mt.glossary_path or "").strip()
         if not path:
             self._emit(
                 Event(
@@ -738,7 +747,13 @@ class Engine:
             # 回调里的 run 号对不上，直接隔离，不能写进新一场。
             self._mai_display = (0, "")
             self._mai_final_row = 0
-            self._mai_draft_enabled = (caps.uses_reading_first_mai_zh(self.cfg)
+            self._interpreter = None
+            if (self._translate and self.cfg.mode == "interp" and self.cfg.mt.provider == "deepseek"
+                    and self.cfg.deepseek.interpreter and getattr(self._mt, "incremental", False)):
+                self._context.clear()
+                self._interpreter = ip.Session(ip.Boundaries(
+                    self._glossary, self._source_lang(), self.cfg.mt.target_lang, self._term_domain))
+            self._mai_draft_enabled = (not self._interpreter and caps.uses_reading_first_mai_zh(self.cfg)
                                        and getattr(self._mt, "name", "") == "deepseek")
             if caps.uses_reading_first_mai_zh(self.cfg):
                 provider = getattr(self._mt, "name", None) or self.cfg.mt.provider
@@ -787,7 +802,8 @@ class Engine:
                 self._live_caption_last_at.clear()
                 self._live_caption_row_vid.clear()
                 self._live_caption_latest = (0, 0)
-                self._live_caption_done = not (self._translate and caps.uses_live_caption_units(self.cfg))
+                self._live_caption_done = bool(self._interpreter) or not (
+                    self._translate and caps.uses_live_caption_units(self.cfg))
             # 新一场：入站缓冲与 feeder 停机状态一并重置。旧场残留的 held/inbox
             # 不能流进新场（旧场 stop 已把它们转交完，这里只是兜底清空）。
             self._feeder_stop.clear()
@@ -1928,7 +1944,7 @@ class Engine:
         门槛太高会让短句整句说完都没出过译文（原来的 8 字/2 秒就是这个毛病）。
         """
         it = self.cfg.interim
-        if not self._provisional_on or not it.enabled:
+        if self._interpreter or not self._provisional_on or not it.enabled:
             return
         if caps.uses_live_caption_units(self.cfg):
             return  # 悬浮条的当前句走独立的短请求，历史队列只保留定稿。
@@ -2675,6 +2691,7 @@ class Engine:
         caption_committed: bool = False,
         caption_previous: tuple[int, str] | None = None,
         speech_pause_ms: int = 0,
+        spoken_breaks: tuple | None = None,
     ) -> tuple[bool, str]:
         """发一条译文，返回 (是否受理, 理由码)。
 
@@ -2757,6 +2774,7 @@ class Engine:
                     "cover_rev": rev,
                     # 草稿可截到句末，且 partial 不一定有独立 rev。展示端需要实际送译的文本。
                     "cover_text": source_text,
+                    **({"spoken_breaks": spoken_breaks} if spoken_breaks is not None else {}),
                     **({"speech_pause_ms": speech_pause_ms} if speech_pause_ms else {}),
                     # **界面按 `attach_rev` 判迟到**：受理那一刻正文到哪一版，
                     # 这条译文就挂在哪一版下。前缀版本 cover 旧、attach 新，
@@ -2895,7 +2913,9 @@ class Engine:
             # 没有译文就是没有，不要伪造一个 t_translation 让"可见_ms"好看
             self._record_metric(seg_id)
             return
-        if self._mai_draft_enabled:
+        if self._interpreter:
+            self._drop_one_draft(row_id)
+        elif self._mai_draft_enabled:
             self._mai_final_row = max(self._mai_final_row, row_id)
             if self._mai_draft_job and self._mai_draft_job[0] <= self._mai_final_row:
                 self._mai_draft_job = None
@@ -4153,6 +4173,163 @@ class Engine:
             finally:
                 self._mt_busy = False
 
+    def _interpret(self, item, context, t_deq):
+        """Only this MT consumer can extend the spoken record, including previews."""
+        row, text, draft, queued, rev, seg = item[:6]
+        session = self._interpreter
+        state = session.rows.setdefault(row, ip.Spoken())
+        remaining = ip.delta(state.source, text)
+        if draft and not remaining:
+            return
+        line = self._book.get(row)
+
+        def current():
+            if row in self._retired_rows:
+                return False
+            if draft:
+                latest = session.latest.get(row, (0, text))[1]
+                return not line.sealed and ip.delta(text, latest) is not None
+            return line.rev <= rev or ip.delta(text, line.source) is not None
+
+        def stale():
+            if not draft:
+                self._note_mt_suppressed(row, rev, "", reason="stale_source")
+
+        if not current():
+            return stale()
+        breaks = state.layout(text)
+        locked, _ = state.confirmed(text)
+        correction = remaining is None or bool(state.fragment and ip.delta(state.pending, text) is None)
+        if correction:
+            # A revised ASR hypothesis is not a new speech. Wait for confirmation.
+            if draft:
+                return
+            fix, remaining = ip.revision(state.pending or state.source, text)
+            parts = [(fix, True), (remaining, False)]
+            locked = ip.join(locked, state.fragment)
+            if not fix:
+                locked += (" 【识别已撤回末段】" if self.cfg.mt.target_lang == "zh"
+                           else " [ASR withdrew the last part]")
+        else:
+            parts = [(remaining, False)]
+        started = self._clock()
+        out = locked
+        count = 0
+        first = None
+        cfg = self.cfg.mt
+        used_terms = []
+        try:
+            for piece, correcting in parts:
+                if not piece:
+                    continue
+                if not current():
+                    return stale()
+                partial = state.fragment if not correction else ""
+                step = ip.Continuation(
+                    [(s[-180:], t[-220:]) for s, t in context[-2:]] if cfg.context_turns else [],
+                    state.source[-180:], out[-240:], partial, correcting,
+                )
+                plan = plan_injection(
+                    self._glossary, piece, src_lang=self._source_lang() or "auto",
+                    dst_lang=cfg.target_lang, domain=self._term_domain or None,
+                    limit=max(1, min(32, int(cfg.glossary_limit or 8))),
+                )
+                if self._glossary is not None:
+                    bench.note("mt_glossary", **glossary_bench_fields(
+                        plan, row=row, seg=seg, provider="deepseek", context_sent=len(step.history),
+                        prepare_ms=(self._clock() - started) * 1000))
+                terms = session.preferred(plan.hints)
+                last_emit = None
+                base = out
+
+                def progress(raw):
+                    nonlocal last_emit, first
+                    now = self._clock()
+                    if correction or (last_emit is not None and now-last_emit < 0.08):
+                        return
+                    # Only release complete words. Never expose an unverified mandatory term.
+                    chunk = ip.readable(raw, step)
+                    if not chunk or not current():
+                        return
+                    visible = ip.join(partial, chunk)
+                    if not visible.startswith(state.fragment) or ip.missing_terms(terms, visible):
+                        return
+                    ok, _ = self._publish_translation_ex(
+                        row, ip.join(base, visible), rev, draft=True, timing_id=seg,
+                        source_text=text, preview_request="draft" if draft else "final",
+                        spoken_breaks=breaks)
+                    if ok:
+                        state.pending, state.fragment = text, visible
+                        last_emit = now
+                        if first is None:
+                            first = now
+
+                for attempt in range(2):
+                    if attempt:
+                        step.retry_terms = tuple(h.target for h in missing)
+                    with self._mt_gate_lock:
+                        self._usage.add_chars("deepseek", len(piece))
+                    count += len(piece)
+                    raw = self._mt.translate_stream(
+                        piece, step, terms=terms, on_progress=progress,
+                        read_timeout_s=3.5 if draft else min(8.0, cfg.timeout_s))
+                    if not current():
+                        return stale()
+                    addition = ip.without_echo(raw, step.target, partial) if not correcting else raw.strip()
+                    result = ip.join(partial, addition)
+                    missing = ip.missing_terms(terms, result)
+                    if not missing or attempt or draft:
+                        break
+                if not addition:
+                    raise TranslationError("顺句翻译没有返回新增内容")
+                if missing:
+                    if draft:
+                        return
+                    # Preserve useful output, but expose unmatched required terms explicitly.
+                    result += " 【" + " / ".join(h.target for h in missing) + "】"
+                    bench.note("mt_term_miss", row=row, count=len(missing))
+                if not correction and not result.startswith(state.fragment):
+                    raise TranslationError("顺句响应与已显示译文不一致")
+                if correcting:
+                    label = "更正" if cfg.target_lang == "zh" else "Correction"
+                    result = f" 【{label} · {result}】 "
+                    out += result
+                else:
+                    out = ip.join(out, result)
+                if not missing:
+                    used_terms.append((terms, result))
+            out = out.strip()
+            period = ""
+            if draft and out.endswith((".", "。")) and not out.endswith("..."):
+                period, out = out[-1], out[:-1].rstrip()
+            if not out:
+                raise TranslationError("顺句翻译为空")
+        except Exception as exc:
+            self._fail_mt(row, rev, type(exc).__name__, draft=draft, cause=exc)
+            self._emit(Event("error", seg, str(exc) if isinstance(exc, TranslationError)
+                             else f"顺句翻译失败（{type(exc).__name__}）", meta={"scope": "mt"}))
+            return
+        end = self._clock()
+        self._note_mt(row, seg, rev, draft, queued, t_deq, started, started, end, True,
+                      len(out), in_len=count, context_sent=min(2, len(context)), context_state="spoken")
+        if not current():
+            return stale()
+        ok, reason = self._publish_translation_ex(
+            row, out, rev, draft=draft, timing_id=seg, source_text=text,
+            accept_prefix=True, spoken_breaks=breaks)
+        if not ok:
+            if not draft:
+                self._note_mt_suppressed(row, rev, out, reason=reason)
+            return
+        for terms, result in used_terms:
+            session.remember(terms, result)
+        session.rows[row] = ip.Spoken(text, out, breaks, period=period)
+        bench.note("mt_interpret", row=row, rev=rev, draft=draft, input_chars=count,
+                   correction=correction, first_ms=round(((first or end)-queued)*1000))
+        if not draft:
+            self._context.append((text, out))
+            self._settle(seg, out)
+
     def _execute_mt(self, item: tuple, captioned: bool) -> None:
         # 老任务（含 stop 唤醒哨兵）只有 6 位；第 7 位是入队时的上下文快照。
         # 快照为 None = 没开快照模式，沿用出队时读旧 deque 的老行为。
@@ -4202,6 +4379,8 @@ class Engine:
         else:
             context = list(ctx.pairs)
             ctx_state = "ok" if context else "empty"
+        if self._interpreter is not None:
+            return self._interpret(item, context, t_deq)
         ctx_sent = len(context) if supports_ctx else 0
         # 因字符预算被丢掉的上文条数（待译正文从不受预算影响）
         ctx_trimmed = ctx.trimmed if (ctx is not None and supports_ctx) else 0
@@ -4584,7 +4763,13 @@ class Engine:
                         if self._mai_draft_job and self._mai_draft_job[0] < ev.seg_id:
                             self._mai_draft_job = None
                     self._mai_display = (ev.seg_id, ev.text)
-        caption_update = self._note_caption_row(ev)
+        session = self._interpreter
+        caption_update = None if session else self._note_caption_row(ev)
+        candidate = ""
+        if session and ev.kind in ("partial", "final"):
+            with self._mt_gate_lock:
+                candidate = session.observe(ev.seg_id, ev.meta.get("vid", 0), ev.text,
+                                            self._clock(), self.cfg.interim, ev.kind == "partial")
         # 错误必须留痕：无窗口启动时这些提示只在上飘一下就没了，事后没法查。
         # 写进 logs/app.log（stdout 已被 _ensure_streams 重定向）。
         if ev.kind == "error":
@@ -4597,5 +4782,11 @@ class Engine:
             self._on_event(ev)
         except Exception:
             pass
+        if candidate:
+            with self._mt_gate_lock:
+                if (session is self._interpreter
+                        and session.latest.get(ev.seg_id) == (ev.meta.get("vid", 0), ev.text)
+                        and self._enqueue_draft(ev.seg_id, candidate, seg_id=ev.meta.get("seg"))):
+                    session.sent[ev.seg_id] = (self._clock(), candidate)
         if not self._live_caption_done and ev.kind in ("partial", "final") and "vid" in ev.meta:
             self._offer_live_caption(caption_update or ev)

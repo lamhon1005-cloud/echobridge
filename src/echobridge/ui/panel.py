@@ -45,6 +45,7 @@ from .. import capabilities as caps
 from ..config import AppConfig, MtConfig, LOCAL_MT_MODELS
 from ..events import Event
 from .caption import (
+    SpokenCaptions,
     CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target,
     exact_caption_targets, final_caption_layout, local_caption_groups, store_caption, translation_fits, uses_local_mt,
 )
@@ -384,6 +385,7 @@ class ControlPanel(QWidget):
         self._blocks: dict[int, list[SegmentItem]] = {}
         self._flat: list[SegmentItem] = []          # 按屏幕顺序排的全部块
         self._src_raw: dict[int, tuple[str, bool]] = {}
+        self._spoken = SpokenCaptions()
         self._dst_raw: dict[int, tuple[str, bool]] = {}
         self._dst_parts: dict[int, dict[int, CaptionPart]] = {}
         self._mt_preview: Event | None = None
@@ -1019,7 +1021,15 @@ class ControlPanel(QWidget):
         azure = self.cfg.asr.provider == "azure_translate"
         dst_chunks = []
         draft_flags = []
-        if segment:
+        if seg_id in self._spoken:
+            units, targets = self._spoken.groups(seg_id, src, dst)
+            width = self._text_width()
+            src_chunks = ["\n".join(wrap_lines(u, self._measure(self.stream_source_font_px), width))
+                          for u in units]
+            dst_chunks = ["\n".join(wrap_lines(t, self._measure(self.stream_font_px), width))
+                          for t in targets]
+            draft_flags = [False] * len(targets)
+        elif segment:
             preview = self._local_previews.visible(seg_id, self._order.dst_seq.get(seg_id, 0))
             units, targets, dst_draft = local_caption_groups(
                 src, self._dst_cover.get(seg_id, ""), dst, dst_draft, preview,
@@ -1296,6 +1306,7 @@ class ControlPanel(QWidget):
                     self._blocks.pop(item.seg_id, None)
                     self._row_clock.pop(item.seg_id,None)
                     self._src_raw.pop(item.seg_id, None)
+                    self._spoken.pop(item.seg_id, None)
                     self._dst_raw.pop(item.seg_id, None)
                     self._dst_parts.pop(item.seg_id, None)
                     self._dst_cover.pop(item.seg_id, None)
@@ -1333,6 +1344,7 @@ class ControlPanel(QWidget):
             self._drop(item)
         self._row_clock.pop(seg_id,None)
         self._src_raw.pop(seg_id, None)
+        self._spoken.pop(seg_id, None)
         self._dst_raw.pop(seg_id, None)
         self._dst_cover.pop(seg_id, None)
         self._dst_parts.pop(seg_id, None)
@@ -1955,7 +1967,7 @@ class ControlPanel(QWidget):
             if uses_local_mt(self.cfg) and not ev.meta.get("placeholder"):
                 covered = self._dst_cover.get(ev.seg_id)
                 drop = bool(covered) and not is_prefix_version(covered, ev.text)
-            if drop:
+            if drop and ev.seg_id not in self._spoken:
                 if (
                     caps.uses_reading_first_mai_zh(self.cfg)
                     and self.cfg.mode == "interp"
@@ -2019,6 +2031,8 @@ class ControlPanel(QWidget):
                 and extends(prev[0], ev.text)
             ):
                 draft_flag = False
+            if not self._spoken.accept(ev, prev[0] if prev else ""):
+                return
             self._dst_raw[ev.seg_id] = (ev.text, draft_flag)
             self._dst_cover[ev.seg_id] = ev.meta.get("cover_text") or self._src_raw[ev.seg_id][0]
             if azure_source:
@@ -2174,6 +2188,7 @@ class ControlPanel(QWidget):
         self._blocks.clear()
         self._row_clock.clear()
         self._src_raw.clear()
+        self._spoken.clear()
         self._dst_raw.clear()
         self._mt_preview = None
         self._closed_mt_stream = 0

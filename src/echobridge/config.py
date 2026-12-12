@@ -471,6 +471,9 @@ class UiConfig:
 @dataclass
 class DeepSeekConfig:
     api_key: str = field(default="", repr=False)
+    interpreter: bool = True
+    glossary_path: str = ""
+    glossary_domain: str = ""
 
     def resolved_key(self) -> str:
         return (self.api_key or os.environ.get("DEEPSEEK_API_KEY", "")).strip()

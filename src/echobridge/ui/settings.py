@@ -849,6 +849,26 @@ class SettingsDialog(QDialog):
         self.ed_deepseek_key = QLineEdit()
         self.ed_deepseek_key.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("DeepSeek API Key", self.ed_deepseek_key)
+        self.chk_interpreter = QCheckBox("顺句口译，保留已显示译文")
+        self.chk_interpreter.setToolTip("按意群续译。识别定稿只补漏，已读信息有误时追加更正。")
+        form.addRow("", self.chk_interpreter)
+        self.meeting_terms = QWidget()
+        fields = QHBoxLayout(self.meeting_terms)
+        fields.setContentsMargins(0, 0, 0, 0)
+        self.ed_terms = QLineEdit()
+        self.ed_terms.setClearButtonEnabled(True)
+        self.ed_terms.setPlaceholderText("可选，CSV 或 JSON")
+        self.ed_domain = QLineEdit()
+        self.ed_domain.setPlaceholderText("领域")
+        self.ed_domain.setMaximumWidth(105)
+        self.ed_domain.setToolTip("留空仅匹配 general。填写领域名可同时使用该领域与通用术语。")
+        choose = QPushButton("选择文件")
+        choose.clicked.connect(self._choose_terms)
+        fields.addWidget(self.ed_terms, 1)
+        fields.addWidget(choose)
+        fields.addWidget(self.ed_domain)
+        form.addRow("会议术语表", self.meeting_terms)
+        self.chk_interpreter.toggled.connect(self.meeting_terms.setEnabled)
 
         row = QHBoxLayout()
         self.lab_mt = QLabel("")
@@ -861,6 +881,21 @@ class SettingsDialog(QDialog):
         row.addWidget(self.lab_mt, 1)
         lay.addLayout(row)
         return card
+
+    def _choose_terms(self):
+        from ..mt.glossary import Glossary
+        path, _ = QFileDialog.getOpenFileName(self, "选择会议术语表", self.ed_terms.text(),
+                                              "术语表 (*.csv *.json)")
+        if path:
+            try:
+                glossary = Glossary.load(path)
+                errors = glossary.validate()
+                if errors or not len(glossary):
+                    raise ValueError("；".join(errors[:3]) or "术语表为空")
+            except (ValueError, OSError) as exc:
+                QMessageBox.warning(self, "无法加载术语表", str(exc))
+                return
+            self.ed_terms.setText(path)
 
     @staticmethod
     def _add_numeric_parameter(form, label, box):
@@ -1365,6 +1400,10 @@ class SettingsDialog(QDialog):
         self.ed_tc_base.setText(self.cfg.tencent.base_url)
         self.chk_tc_stream.setChecked(self.cfg.tencent.streaming)
         self.ed_deepseek_key.setText(self.cfg.deepseek.api_key)
+        self.chk_interpreter.setChecked(self.cfg.deepseek.interpreter)
+        self.meeting_terms.setEnabled(self.cfg.deepseek.interpreter)
+        self.ed_terms.setText(self.cfg.deepseek.glossary_path)
+        self.ed_domain.setText(self.cfg.deepseek.glossary_domain)
         local = self.cfg.local_inference
         self.ed_local_root.setText(self.cfg.asr.local_model_root)
         self.local_parallel.setCurrentIndex(int(local.parallel))
@@ -1451,6 +1490,9 @@ class SettingsDialog(QDialog):
             lab = self.form_mt.labelForField(w)
             if lab is not None:
                 lab.setVisible(mt == "baidu")
+        self.chk_interpreter.setVisible(mt == "deepseek")
+        self.meeting_terms.setVisible(mt == "deepseek")
+        self.form_mt.labelForField(self.meeting_terms).setVisible(mt == "deepseek")
         self.ed_deepseek_key.setVisible(mt == "deepseek")
         self.form_mt.labelForField(self.ed_deepseek_key).setVisible(mt == "deepseek")
 
@@ -1727,6 +1769,9 @@ class SettingsDialog(QDialog):
         ]
 
         cfg.deepseek.api_key = self.ed_deepseek_key.text().strip()
+        cfg.deepseek.interpreter = self.chk_interpreter.isChecked()
+        cfg.deepseek.glossary_path = self.ed_terms.text().strip()
+        cfg.deepseek.glossary_domain = self.ed_domain.text().strip()
         cfg.asr.local_model_root = self.ed_local_root.text().strip() or cfg.asr.local_model_root
         local = cfg.local_inference
         local.parallel = self.local_parallel.currentData()

@@ -22,6 +22,29 @@ from .textflow import align_sentences, split_sentences
 _SPOKEN_UNIT = re.compile(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*|[\u3400-\u9fff]")
 
 
+class SpokenCaptions(dict):
+    """Both windows use actual translation boundaries, never redistribute old words."""
+
+    def accept(self, event, previous):
+        breaks = event.meta.get("spoken_breaks")
+        if event.seg_id in self and (breaks is None or not event.text.startswith(previous)):
+            return False
+        if breaks is not None:
+            self[event.seg_id] = breaks
+        return True
+
+    def groups(self, row, source, target):
+        sources, targets = [], []
+        i = j = 0
+        for a, b in self[row]:
+            sources.append(source[i:a].strip())
+            targets.append(target[j:b].strip())
+            i, j = a, b
+        sources.append(source[i:].strip())
+        targets.append(target[j:].strip())
+        return sources, targets
+
+
 class CaptionPart(NamedTuple):
     source: str
     text: str
