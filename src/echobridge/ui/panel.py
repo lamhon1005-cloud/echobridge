@@ -46,7 +46,7 @@ from ..config import AppConfig, MtConfig, LOCAL_MT_MODELS
 from ..events import Event
 from .caption import (
     CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target,
-    exact_caption_targets, local_caption_groups, store_caption, translation_fits, uses_local_mt,
+    exact_caption_targets, final_caption_layout, local_caption_groups, store_caption, translation_fits, uses_local_mt,
 )
 from .background import run_background
 from .event_order import RowOrderGuard
@@ -55,7 +55,7 @@ from .engines import ENGINE_CHOICES, engine_label
 from .pricing import PricingDelegate, set_model_item
 from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_caption_units
 from .motion import MOTION_MS, enabled
-from .textflow import BLOCK_SENTENCES, AzureSentenceEvidence, align_blocks, align_sentences, azure_sentence_pairs, split_sentences, wrap_lines
+from .textflow import BLOCK_SENTENCES, AzureSentenceEvidence, align_blocks, azure_sentence_pairs, split_sentences, wrap_lines
 from .theme import PANEL_QSS, TEXT_SUB, style_all_combos
 
 MODES = [("语音识别", "asr"), ("同声传译", "interp")]
@@ -961,41 +961,12 @@ class ControlPanel(QWidget):
         covered = self._dst_cover.get(seg_id, "")
         covered_units = live_caption_units(covered, self.cfg) if translation_fits(self.cfg, covered, src) else []
         targets = exact_caption_targets(self.cfg, covered_units, dst, partial=draft)
-        parts_map = self._dst_parts.get(seg_id, {})
-        all_parts_committed = bool(units) and all(
-            (p := parts_map.get(i)) is not None and not p.draft and translation_fits(self.cfg, p.source, u)
-            for i, u in enumerate(units)
-        )
         if (not targets and not draft and dst
                 and (caps.uses_caption_zh_audit(self.cfg) or caps.uses_caption_en_audit(self.cfg))
-                and not all_parts_committed
                 and translation_fits(self.cfg, covered, src)):
-            sent_src = split_sentences(src)
-            sent_cov = split_sentences(covered)
-            en_short_collapse = (
-                caps.uses_caption_en_audit(self.cfg)
-                and len(units) <= 2
-                and len(src) <= 260
+            units, covered_units, targets = final_caption_layout(
+                self.cfg, src, covered, dst, units, covered_units, self._dst_parts.get(seg_id, {}),
             )
-            if sent_cov and len(sent_src) == len(sent_cov):
-                sent_dst = exact_caption_targets(self.cfg, sent_cov, dst, partial=False)
-                if len(sent_dst) == len(sent_src):
-                    units = sent_src
-                    covered_units = sent_cov
-                    targets = sent_dst
-                elif caps.uses_google_zh_audit(self.cfg) or caps.uses_qwen_zh_audit(self.cfg) or en_short_collapse:
-                    units = [src]
-                    covered_units = [covered]
-                    targets = [dst]
-                elif caps.uses_caption_en_audit(self.cfg):
-                    # 长段（>=3 块或 >260 字符）严禁坍缩合并成 1 个巨块，按标点分摊回原分块。
-                    targets = align_sentences(covered_units, dst, strict=False, partial=False)
-            elif en_short_collapse:
-                units = [src]
-                covered_units = [covered]
-                targets = [dst]
-            elif caps.uses_caption_en_audit(self.cfg):
-                targets = align_sentences(covered_units, dst, strict=False, partial=False)
         src_blocks, dst_blocks, draft_flags = [], [], []
         measure_src = self._measure(self.stream_source_font_px)
         measure_dst = self._measure(self.stream_font_px)

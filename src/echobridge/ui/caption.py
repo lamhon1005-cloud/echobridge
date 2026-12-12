@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import re
 import weakref
+from bisect import bisect_left
 from typing import NamedTuple
 
 from PySide6.QtCore import QTimer
 
 from ..capabilities import (
-    has_builtin_translation, uses_caption_en_audit, uses_caption_zh_audit, uses_reading_first_mai_zh,
+    has_builtin_translation, uses_caption_en_audit, uses_caption_zh_audit, uses_gemini_zh_audit,
+    uses_google_zh_audit, uses_qwen_zh_audit, uses_reading_first_mai_zh,
 )
 from ..config import AppConfig
 from ..events import Event
 from ..subtitle import (caption_unit_sentences, chain_text, ends_with_sentence, group_pairs,
-                        is_prefix_version, live_caption_units, single_caption_sentence)
+                        is_prefix_version, live_caption_units, same_phrase, single_caption_sentence)
 from .event_order import RowOrderGuard
 from .textflow import align_sentences, split_sentences
 
@@ -365,3 +367,98 @@ def exact_caption_targets(
         if len(split_sentences(dst)) != sum(counts):
             return []
     return align_sentences(covered_units, dst, strict=True, partial=partial)
+
+
+def _gemini_zh_pairs(
+    src: str, units: list[str], dst: str, parts: dict[int, CaptionPart],
+) -> tuple[list[str], list[str]]:
+    """中英句数不同的整行终译只排版一次。沿用原文块，英文只在词间断开。"""
+    # 终译中的 "learn from. So ..." 也可能是真的句界。复用缩写判断，
+    # 不把 Dr.、3.5 或 1,000 当作断点。
+    dst = dst.strip()
+    stops = [
+        m.end() for m in re.finditer(r"""(?<![A-Za-z.])[A-Za-z.]*[.?!。！？…]["'”’)]*(?=\s)""", dst)
+        if ends_with_sentence(m.group())
+    ]
+    pauses = sorted(stops + [m.end() for m in re.finditer(r"[,;:，；：](?=\s)|—(?=\S)", dst)])
+    contrasts = [m.start() for m in re.finditer(r"(?<=[,;.!?])\s+(?=(?:but|however|yet)\b)", dst, re.I)]
+    spaces = [m.start() for m in re.finditer(r"(?<!\.)\s+", dst)]
+
+    # 原文块可能是去过首尾空白的逗号分句，按下标从原文取回合并后的完整跨度。
+    sources, targets = [], []
+    start_src = start_dst = end_src = 0
+    for idx, unit in enumerate(units[:-1]):
+        begin = src.find(unit, end_src)
+        if begin < 0:
+            break
+        end_src = begin + len(unit)
+        # 已上屏的整块译文与终译吻合时，保留它的原有边界。
+        part = parts.get(idx)
+        cut = 0
+        if (part and not part.draft and part.text and not src[start_src:begin].strip()
+                and same_phrase(part.source, unit) and dst.startswith(part.text, start_dst)):
+            end = start_dst + len(part.text)
+            if end < len(dst) and dst[end].isspace():
+                cut = end
+        if not cut:
+            # 剩余长度只用于寻找邻近停顿，不按字符硬切。短句合译且没有停顿时
+            # 宁可合并相邻中文块，避免产生单独的空译文或重复一整段英文。
+            expected = start_dst + (len(dst) - start_dst) * (end_src - start_src) / (len(src) - start_src)
+            radius = min(48, (expected - start_dst) * 0.65, (len(dst) - expected) * 0.65)
+            # 中文逗号优先找最近的停顿，不能为了英文句号吞进下一分句的译文。
+            candidates = [stops, pauses] if ends_with_sentence(unit) else [pauses]
+            if units[idx + 1].startswith(("但", "然而", "可是", "不过")):
+                candidates.insert(0, contrasts)
+            if len(dst) - start_dst > 100:
+                candidates.append(spaces)
+            for boundaries in candidates:
+                j = bisect_left(boundaries, expected)
+                nearby = boundaries[max(0, j - 1):j + 1]
+                if nearby:
+                    nearest = min(nearby, key=lambda pos: abs(pos - expected))
+                    if abs(nearest - expected) <= radius:
+                        cut = nearest
+                        break
+        if start_dst < cut < len(dst):
+            sources.append(src[start_src:end_src].strip())
+            targets.append(dst[start_dst:cut].strip())
+            start_src = end_src
+            start_dst = cut
+            while start_dst < len(dst) and dst[start_dst].isspace():
+                start_dst += 1
+    sources.append(src[start_src:].strip())
+    targets.append(dst[start_dst:].strip())
+    return sources, targets
+
+
+def final_caption_layout(
+    cfg: AppConfig, src: str, covered: str, dst: str, units: list[str],
+    covered_units: list[str], parts: dict[int, CaptionPart],
+) -> tuple[list[str], list[str], list[str]]:
+    """主面板和悬浮条共用的整行终译回退。仅在原句块无法精确对齐时调用。"""
+    gemini_zh_en = uses_gemini_zh_audit(cfg) and cfg.mt.target_lang == "en"
+    if units and all(
+        (p := parts.get(i)) is not None and not p.draft and translation_fits(cfg, p.source, u)
+        and (not gemini_zh_en or (p.text and p.source.strip() == u.strip()))
+        for i, u in enumerate(units)
+    ):
+        return units, covered_units, []  # caption_target 保留已完整交付的句块
+
+    sent_src, sent_cov = split_sentences(src), split_sentences(covered)
+    audited_en = uses_caption_en_audit(cfg)
+    short_en = audited_en and len(units) <= 2 and len(src) <= 260
+    if sent_cov and len(sent_src) == len(sent_cov):
+        sent_dst = exact_caption_targets(cfg, sent_cov, dst)
+        # 一整段只有一个句号时，不能把多个已经显示过的逗号分块重新压成一块。
+        if len(sent_dst) == len(sent_src) and not (gemini_zh_en and len(sent_src) == 1 and len(units) > 1):
+            return sent_src, sent_cov, sent_dst
+        if uses_google_zh_audit(cfg) or uses_qwen_zh_audit(cfg):
+            return [src], [covered], [dst]
+    if gemini_zh_en and same_phrase(covered, src):
+        sources, targets = _gemini_zh_pairs(src, units, dst, parts)
+        return sources, sources, targets
+    if short_en:
+        return [src], [covered], [dst]
+    if audited_en:
+        return units, covered_units, align_sentences(covered_units, dst)
+    return units, covered_units, []

@@ -116,8 +116,14 @@ def _after_history(full: str, end_pos: int) -> str:
     return tail.strip()
 
 
-def _normalize_text(text: str) -> str:
-    return re.sub(r"\s*\r?\n+\s*", " ", str(text or "")).strip()
+_HAN_GAP = re.compile(r"(?<=[\u3400-\u9fff])[\t \u00a0\u3000]+(?=[\u3400-\u9fff])")
+
+
+def _normalize_text(text: str, *, chinese: bool = False) -> str:
+    value = re.sub(r"\s*\r?\n+\s*", " ", str(text or "")).strip()
+    # Gemini 草稿偶尔把一个词写成“结辩环 节”。两边都是汉字才去空格，
+    # 保留标点后的空格、英文词间距、数字及中英混排中的分隔。
+    return _HAN_GAP.sub("", value) if chinese else value
 
 
 def _revised_end(full: str, start: int) -> int:
@@ -728,8 +734,9 @@ class GeminiTranscribeAsr:
         interim_obj = sc.get("interimInputTranscription")
         final_obj = sc.get("inputTranscription")
         turn_done = bool(sc.get("turnComplete") or sc.get("generationComplete"))
+        chinese = self.source == "zh" or self.source.startswith("zh-")
         interim_text = (
-            _normalize_text(interim_obj.get("text"))
+            _normalize_text(interim_obj.get("text"), chinese=chinese)
             if isinstance(interim_obj, dict)
             else ""
         )
@@ -737,7 +744,10 @@ class GeminiTranscribeAsr:
         sink_call: tuple[Any, int, str] | None = None
         now = time.perf_counter()
 
-        raw_final = _normalize_text(final_obj.get("text")) if isinstance(final_obj, dict) else ""
+        raw_final = (
+            _normalize_text(final_obj.get("text"), chinese=chinese)
+            if isinstance(final_obj, dict) else ""
+        )
         with self._final_lock:
             if ws is not None and ws is not self._ws:
                 return

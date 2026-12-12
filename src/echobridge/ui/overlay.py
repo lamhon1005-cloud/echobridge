@@ -44,7 +44,7 @@ from ..events import Event
 from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_caption_units, open_tail
 from .caption import (
     CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target,
-    exact_caption_targets, local_caption_groups, short_caption, store_caption, translation_fits,
+    exact_caption_targets, final_caption_layout, local_caption_groups, short_caption, store_caption, translation_fits,
     uses_local_mt,
 )
 from .event_order import RowOrderGuard
@@ -1465,41 +1465,11 @@ class Overlay(QWidget):
                 covered_chunks = src_chunks
             if captioned:
                 dst_chunks = exact_caption_targets(self.cfg, covered_chunks, dst, partial=dst_draft)
-                parts_map = self._dst_parts.get(seg_id, {})
-                all_parts_committed = bool(src_chunks) and all(
-                    (p := parts_map.get(i)) is not None and not p.draft
-                    and self._translation_fits(p.source, u)
-                    for i, u in enumerate(src_chunks)
-                )
                 if (not dst_chunks and not dst_draft and cover_ok
-                        and (uses_caption_zh_audit(self.cfg) or uses_caption_en_audit(self.cfg))
-                        and not all_parts_committed):
-                    sent_src = split_sentences(src)
-                    sent_cov = split_sentences(covered)
-                    en_short_collapse = (
-                        uses_caption_en_audit(self.cfg)
-                        and len(src_chunks) <= 2
-                        and len(src) <= 260
+                        and (uses_caption_zh_audit(self.cfg) or uses_caption_en_audit(self.cfg))):
+                    src_chunks, covered_chunks, dst_chunks = final_caption_layout(
+                        self.cfg, src, covered, dst, src_chunks, covered_chunks, self._dst_parts.get(seg_id, {}),
                     )
-                    if sent_cov and len(sent_src) == len(sent_cov):
-                        sent_dst = exact_caption_targets(self.cfg, sent_cov, dst, partial=False)
-                        if len(sent_dst) == len(sent_src):
-                            src_chunks = sent_src
-                            covered_chunks = sent_cov
-                            dst_chunks = sent_dst
-                        elif uses_google_zh_audit(self.cfg) or uses_qwen_zh_audit(self.cfg) or en_short_collapse:
-                            src_chunks = [src]
-                            covered_chunks = [covered]
-                            dst_chunks = [dst]
-                        elif uses_caption_en_audit(self.cfg):
-                            # 长段（>=3 块或 >260 字符）严禁坍缩合并成 1 个巨块，按标点分摊回原分块。
-                            dst_chunks = align_sentences(covered_chunks, dst, strict=False, partial=False)
-                    elif en_short_collapse:
-                        src_chunks = [src]
-                        covered_chunks = [covered]
-                        dst_chunks = [dst]
-                    elif uses_caption_en_audit(self.cfg):
-                        dst_chunks = align_sentences(covered_chunks, dst, strict=False, partial=False)
             else:
                 dst_chunks = align_sentences(
                     covered_chunks, dst, strict=self.cfg.mt.provider in ("tencent_mt", "deepseek"),

@@ -285,6 +285,28 @@ def test_verbatim_interim_final_and_late_sink():
     assert asr.take_final(2) is None
 
 
+@pytest.mark.parametrize("mode", ["VERBATIM", "SMART"])
+def test_zh_han_gaps_removed_before_preview_and_final_only(mode):
+    cfg = _cfg("zh")
+    cfg.gemini_transcribe.mode = mode
+    cfg.gemini_transcribe.auto_language = True
+    asr = build_asr(cfg)
+    raw = "请大家了解一 件事, 对方很在 意的结  辩环 节。David C. Lee 在 2017 年发 表了 My Cure。"
+    clean = "请大家了解一件事, 对方很在意的结辩环节。David C. Lee 在 2017 年发表了 My Cure。"
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": raw}}})
+    assert asr._current_text() == clean
+    asr._handle({"serverContent": {"inputTranscription": {"text": raw}}})
+    assert asr.take_final(1) == (clean, "")
+    second = "我 们 的数 据是 3.5 mg，B 轮融资。"
+    asr._handle({"serverContent": {"inputTranscription": {
+        "text": (clean if mode == "SMART" else "") + second,
+    }}})
+    assert asr.take_final(2) == ("我们的数据是 3.5 mg，B 轮融资。", "")
+    en = build_asr(_cfg("en"))
+    en._handle({"serverContent": {"inputTranscription": {"text": raw}}})
+    assert en.take_final(1) == (raw, "")
+
+
 def test_smart_mode_delta_and_reconnect_reset():
     assert _smart_delta("", "First sentence.") == "First sentence."
     assert _smart_delta("First sentence.", "First sentence. Second sentence.") == "Second sentence."
@@ -1581,6 +1603,108 @@ def test_gemini_zh_final_aligns_comma_split_sentences_and_holds_punctuation_resp
     panel.close()
     ov.close()
 
+
+
+@pytest.mark.parametrize("mode", ["VERBATIM", "SMART"])
+@pytest.mark.parametrize("src,dst", [
+    (
+        "感谢主持人的介绍，特别荣幸能够参加今天的会议。这个题目是在我们反复核对了三遍之后确定的。",
+        "Thank you for the introduction. It is an honor to attend today's meeting. "
+        "We settled on the topic after checking it three times.",
+    ),
+    (
+        "我们首先看看今天的安排。接下来我们讨论老师们提出的几个具体问题。最后大家一起回顾讨论的成果。",
+        "Let's start with today's agenda. Next we will discuss the questions raised by the teachers, "
+        "and finally review the results of the discussion together.",
+    ),
+    (
+        "第一项是支持国际交流。第二项是为更多年轻的研究人员提供资金。第三项是做好年度报告。",
+        "Our priorities are to support international exchanges and provide funding for more young "
+        "researchers and produce a comprehensive annual report for the entire organization.",
+    ),
+    (
+        "首先让我们听一听同学们对于这一次国际交流活动的想法，然后请各位带队老师谈一谈今年的计划，最后再一起讨论。",
+        "First let us hear what the students think of the international exchange, "
+        "then we will ask the teachers to present their plans for this year, and finally we can discuss.",
+    ),
+], ids=["split", "merged", "continuous", "long-clause"])
+def test_gemini_zh_unequal_sentences_keep_final_bilingual_in_both_views(qapp, mode, src, dst):
+    import re
+    from echobridge.ui.overlay import Overlay
+    from echobridge.ui.panel import ControlPanel
+
+    cfg = _cfg("zh")
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    cfg.gemini_transcribe.mode = mode
+    cfg.ui.motion = "off"
+    panel, ov = ControlPanel(cfg), Overlay(cfg)
+    try:
+        for view in (panel, ov):
+            view.show()
+            view.apply_event(Event("final", 1, src, meta={"vid": 1, "rev": 1, "seq": 1, "seg": 1}))
+            view.apply_event(Event("translation", 1, dst, meta={
+                "rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 2, "seg": 1, "cover_text": src,
+            }))
+        for width in (1100, 560):
+            for view in (panel, ov):
+                view.resize(width, 400)
+                view._reflow(1)
+                view._flush_dirty()
+            ov._flush_layout()
+            qapp.processEvents()
+            labels = [(r.src.text(), r.dst.text()) for r in panel._blocks[1]]
+            captions = [(r.caption[0], r.caption[2]) for r in ov._blocks[1]]
+            assert len(labels) == len(captions) > 1
+            assert all(not r.caption[3] for r in ov._blocks[1])
+            for blocks in (labels, captions):
+                assert all(s.strip() and t.strip() not in ("", "…") for s, t in blocks)
+                assert "".join("".join(s.split()) for s, _ in blocks) == "".join(src.split())
+                assert " ".join(" ".join(t.split()) for _, t in blocks) == dst
+            assert [re.sub(r"\s+", "", t) for _, t in labels] == [re.sub(r"\s+", "", t) for _, t in captions]
+    finally:
+        panel.close()
+        ov.close()
+
+
+def test_gemini_zh_final_reuses_only_complete_matching_parts():
+    from echobridge.ui.caption import CaptionPart, final_caption_layout
+
+    cfg = _cfg("zh")
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    src = "第一项。我们还要仔细检查所有报告中的数字。"
+    units = live_caption_units(src, cfg)
+    first = "First, look at the results of this year's independent review."
+    rest = "Please check the figures. Check all the reports."
+    dst = first + " " + rest
+    parts = {0: CaptionPart(units[0], first, False, 1)}
+    # 即使首块比例悬殊，已确认的译文原样保留，不会重复出现在下一块。
+    assert final_caption_layout(cfg, src, src, dst, units, units, parts)[2] == [first, rest]
+    parts[1] = CaptionPart("我们还要仔细检查", "We should also check", False, 2)
+    assert final_caption_layout(cfg, src, src, dst, units, units, parts)[2] == [first, rest]
+    parts[1] = CaptionPart(units[1], "We should also check the figures in every report.", False, 3)
+    assert final_caption_layout(cfg, src, src, dst, units, units, parts)[2] == []
+
+
+def test_gemini_zh_revised_english_preserves_contrast_and_short_merged_sentences():
+    from echobridge.ui.caption import final_caption_layout
+
+    cfg = _cfg("zh")
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    src = "大家可以报名。也可以直接来。"
+    dst = "Sign up or drop in."
+    units = live_caption_units(src, cfg)
+    assert final_caption_layout(cfg, src, src, dst, units, units, {}) == ([src], [src], [dst])
+
+    src = "如果能够把我们学到的理论和日常实践结合起来当然就更好了，但是我们今天不妨先从比较简单的内容开始。"
+    dst = "Combining theory and practice, of course, would be even better, but let's start with something easy today."
+    units = live_caption_units(src, cfg)
+    assert len(units) == 2
+    targets = final_caption_layout(cfg, src, src, dst, units, units, {})[2]
+    assert targets == ["Combining theory and practice, of course, would be even better,",
+                       "but let's start with something easy today."]
 
 
 def test_gemini_zh_overlay_shrink_blocks_preserves_visible_slot_for_final_hold(qapp):
