@@ -194,6 +194,68 @@ def _smart_delta(prev: str, full: str, *, resumed: bool = False) -> str:
     return f if resumed else ""
 
 
+def _smart_new_turn(previous: str, current: str, drafts: deque[str]) -> bool:
+    """在累计稿大幅缩短时，用本轮连续变化的草稿核对新话轮。"""
+    if len(drafts) < 2:
+        return False
+    before = _alnum_skeleton(previous)[0]
+    after = _alnum_skeleton(current)[0]
+    if len(after) < 8 or 2 * len(after) > len(before) or after in before:
+        return False
+    # 沿用旧稿开头、结尾或历史正文的改写仍交由原去重逻辑处理。
+    if before.startswith(after[:4]) or after[-8:] in before:
+        return False
+    # 仅在句首附近比对，容许“好”与“好的”等口语差异。
+    first, second = (_alnum_skeleton(t[:64])[0] for t in (drafts[-2], drafts[-1]))
+    if first == second:
+        # 长草稿可能只在末尾续写，忽略只改了标点或空格的回包。
+        if _alnum_skeleton(drafts[-2])[0] == _alnum_skeleton(drafts[-1])[0]:
+            return False
+    for offset in range(min(3, len(after) - 7)):
+        anchor = after[offset:offset + 8]
+        if (anchor in first[:10] and anchor in second[:10]
+                and anchor not in before and re.search(r"[\u3400-\u9fff]", anchor)):
+            return True
+    return False
+
+
+def _stable_prefix(drafts: deque[str], final: str, history: str) -> str:
+    """仅找被定稿整体跳过的完整前句，后半句继续用模型原文。"""
+    if len(drafts) < 3:
+        return ""
+    target = _alnum_skeleton(final)[0]
+    if len(target) < 12:
+        return ""
+    latest = drafts[-1]
+    body, positions = _alnum_skeleton(latest)
+    # 只在原生句界处查找唯一接续点。允许较长锚点里有一个字被定稿纠正。
+    matches = []
+    for i in range(len(body) - 11):
+        if i and not latest[positions[i - 1] + 1:positions[i]].rstrip().endswith(tuple("。？！?!")):
+            continue
+        window = body[i:i + 20]
+        if window.startswith(target[:12]) or (
+            len(window) == 20 and len(target) >= 20
+            and sum(a == b for a, b in zip(window, target)) >= 19
+        ):
+            matches.append(i)
+    if len(matches) != 1 or matches[0] < 14:
+        return ""
+    at = matches[0]
+    prefix = latest[:positions[at]].rstrip()
+    if not re.search(r"[\u3400-\u9fff]", prefix):
+        return ""
+    # 句首、句尾只要与交付过的内容或定稿重合，就保留模型的改写。
+    old = _alnum_skeleton(history)[0]
+    if any(edge in old or edge in target for edge in (body[:8], body[at - 8:at])):
+        return ""
+    # 要求连续三次正文确实在变化，且都包含前句和紧随其后的定稿锚点。
+    variants = {_alnum_skeleton(t)[0] for t in drafts}
+    if len(variants) == 3 and all(t.startswith(body[:at + 12]) for t in variants):
+        return prefix
+    return ""
+
+
 def _parse_duration_s(value: Any) -> float | None:
     """解析 Live API goAway.timeLeft（如 '60s' / '5.5s' / '500ms' / dict）。"""
     if value is None or isinstance(value, bool):
@@ -245,6 +307,59 @@ def _parse_close_payload(data: bytes | bytearray | str | None) -> tuple[int, str
     return 0, _sanitize_error(raw.decode("utf-8", "replace"))
 
 
+class _SpeechProgress:
+    """只按成功发出的有声包计时。网络积压后的快速补发、静音均不能单独触发换线。"""
+
+    def __init__(self) -> None:
+        self.levels: deque[float] = deque(maxlen=33)
+        self.gaps: deque[float] = deque(maxlen=3)
+        self.started = 0.0
+        self.voiced = 0
+        self.seen_text = False
+        self.suspect = False
+
+    def progress(self) -> None:
+        self.seen_text = True
+        self.suspect = False
+        self.started = 0.0
+        self.voiced = 0
+
+    def sent(self, pcm: bytes, now: float) -> bool:
+        if len(pcm) != PCM_CHUNK_BYTES:
+            return False
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+        level = float(np.sqrt(np.mean(samples * samples)))
+        return self.observe_level(level, now)
+
+    def observe_level(self, level: float, now: float) -> bool:
+        self.levels.append(level)
+        if level < 250:
+            if all(x < 250 for x in list(self.levels)[-5:]):
+                self.voiced = 0
+                self.suspect = False
+                self.started = 0.0
+            return False
+        if not self.voiced:
+            self.started = now
+        self.voiced += 1
+        gap = now - self.started
+        # 一次停顿不应触发换线。只记有明显音量起伏的窗口，排除恒定底噪。
+        if len(self.levels) < 18 or max(self.levels) < 1.8 * min(self.levels):
+            return False
+        self.suspect = self.voiced >= 30 and gap >= 2.9
+        if self.voiced == 18 and gap >= 1.5:
+            self.gaps.append(now)
+        repeated = len(self.gaps) == 3 and now - self.gaps[0] <= 20
+        return self.seen_text and (repeated or (self.suspect and gap >= 5.9 and self.voiced >= 60))
+
+    def at_pause(self) -> bool:
+        # 持续底噪下取近三秒相对音量低谷。仅用于选换线点，不做日常断句。
+        if len(self.levels) < 33:
+            return False
+        levels = list(self.levels)
+        return max(levels[-3:]) < max(250, 0.55 * sum(levels[:-3]) / 30)
+
+
 class GeminiTranscribeAsr:
     """Gemini Transcribe Live 1 双向 WebSocket 流式识别适配器。"""
 
@@ -292,6 +407,13 @@ class GeminiTranscribeAsr:
         self._resume_handle = ""
         self._connect_used_handle = False
 
+        self._progress = _SpeechProgress()
+        self._recovering = False
+        self._recovery_after = 0.0
+        self._standby_for = None
+        self._cut = threading.Event()
+        self._drain_done = threading.Event()
+        self.recovery_count = 0
         self._ready = threading.Event()
         self._turn_done_ev = threading.Event()
         self._pending = PendingAudio(PENDING_MAX_BYTES)
@@ -302,6 +424,7 @@ class GeminiTranscribeAsr:
         self._turns: deque[str] = deque()
         self._interim = ""
         self._smart_prev = ""
+        self._zh_drafts: deque[str] = deque(maxlen=3)
         self._just_resumed = False
         self._resume_dedup_text = ""
         self._last_emitted_final = ""
@@ -444,24 +567,152 @@ class GeminiTranscribeAsr:
                 else:
                     self._pending.mark_end()
 
+    def _dial(self):
+        import websocket
+
+        url = self.url()
+        return websocket.create_connection(
+            url, header=self.headers(), timeout=10, enable_multithread=True,
+            **ws_proxy_options(url),
+        )
+
+    def _flush_pending(self, ws) -> bool:
+        while True:
+            with self._state_lock:
+                if self._closed or not self._alive or self._ws is not ws:
+                    return False
+                chunks = self._pending.take()
+                if not chunks:
+                    self._connecting = False
+                    self._flushing = False
+                    self._backoff.ok()
+                    return True
+            frames: list[bytes] = []
+            for is_audio, group in groupby(chunks, key=bool):
+                if not is_audio:
+                    frames.append(b"")
+                    continue
+                blob = b"".join(group)
+                for i in range(0, len(blob), PCM_CHUNK_BYTES):
+                    frames.append(blob[i : i + PCM_CHUNK_BYTES])
+            for idx, item in enumerate(frames):
+                with self._state_lock:
+                    if self._closed or not self._alive or self._ws is not ws:
+                        self._requeue_front(frames[idx:])
+                        return False
+                try:
+                    if item:
+                        self._send_json(ws, self.audio_frame(item))
+                    else:
+                        self._send_json(ws, self.stream_end_frame())
+                except Exception:
+                    self._requeue_front(frames[idx:])
+                    raise
+
+    def _watch_sent(self, ws, pcm: bytes) -> None:
+        # 仅对中文长会话启用，且不干预已有 goAway / 重连流程。
+        if not (self.source == "zh" or self.source.startswith("zh-")):
+            return
+        now = time.monotonic()
+        with self._state_lock:
+            if (self._closed or self._ws is not ws or not self._alive or self._rotate_needed
+                    or not self._opened or now < self._recovery_after):
+                return
+            with self._final_lock:
+                slow = self._progress.sent(pcm, now)
+                if (self._standby_for is ws and self._audio_since_end and not self._awaiting
+                        and self._progress.at_pause()):
+                    self._flushing = True
+                    self._connecting = True
+                    self._drain_done.clear()
+                    self._cut.set()
+                    return
+            if self._recovering or not slow:
+                return
+            self._recovering = True
+            self._cut.clear()
+        threading.Thread(target=self._recover, args=(ws,), name="gemini-asr-recover", daemon=True).start()
+
+    def _recover(self, old) -> None:
+        """先确认备用会话可用，低谷处收尾。收尾未获确认则将缓存交回原连接。"""
+        standby = None
+        retired = None
+        active = old
+        failed = None
+        draining = False
+        try:
+            standby = self._dial()
+            standby.send(json.dumps(self.setup_frame(resume_handle=""), ensure_ascii=False))
+            if "setupComplete" not in json.loads(standby.recv()):
+                return
+            standby.settimeout(60)
+            with self._state_lock:
+                if self._closed or self._ws is not old or not self._alive or self._rotate_needed:
+                    return
+                self._standby_for = old
+            self._cut.wait(12)
+            with self._state_lock:
+                self._standby_for = None
+                if not self._cut.is_set() or self._closed or self._ws is not old:
+                    return
+                draining = True
+                if not self._alive:
+                    return
+                # 发送到低谷的最后一整包已成功。余下的半包由 accept 保序送入 pending。
+                self._audio_since_end = bool(self._pcm_buf)
+            self._send_json(old, self.stream_end_frame())
+            confirmed = self._drain_done.wait(3.5)
+            with self._state_lock:
+                if self._closed or self._ws is not old or not self._alive:
+                    return
+                with self._final_lock:
+                    if (confirmed and not self._interim and not self._awaiting
+                            and not self._rotate_needed):
+                        retired = old
+                        self._ws, standby = standby, None
+                        self._opened_at = time.monotonic()
+                        self._resume_handle = ""
+                        self._connect_used_handle = False
+                        self._smart_prev = ""
+                        self._zh_drafts.clear()
+                        self._just_resumed = False
+                        self._resume_dedup_text = ""
+                        self._progress = _SpeechProgress()
+                        self.recovery_count += 1
+                active = self._ws
+            if retired is not None:
+                threading.Thread(target=self._receive, args=(active,), name="gemini-asr-rx", daemon=True).start()
+            if self._flush_pending(active):
+                draining = False
+        except Exception as exc:
+            if draining:
+                with self._state_lock:
+                    if not self._closed and self._ws is active:
+                        self._alive = False
+                        failed = active
+                self._report_error(f"Gemini Live 转写换线失败（{type(exc).__name__}）：{exc}")
+        finally:
+            with self._state_lock:
+                self._standby_for = None
+                self._recovering = False
+                self._recovery_after = time.monotonic() + 45.0
+                if draining:
+                    self._connecting = False
+                    self._flushing = False
+            for sock in (standby, retired, failed):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
     def _connect_worker(self) -> None:
         ws = None
         ok = False
         used_handle = False
         retry_fresh = False
         try:
-            import websocket
-
-            url = self.url()
-            hdrs = self.headers()
-            proxy_opts = ws_proxy_options(url)
-            ws = websocket.create_connection(
-                url,
-                header=hdrs,
-                timeout=10,
-                enable_multithread=True,
-                **proxy_opts,
-            )
+            ws = self._dial()
             with self._state_lock:
                 if self._closed:
                     return
@@ -507,38 +758,7 @@ class GeminiTranscribeAsr:
                     ws.settimeout(60)
                 except Exception:
                     pass
-            while True:
-                with self._state_lock:
-                    if self._closed or not self._alive or self._ws is not ws:
-                        return
-                    chunks = self._pending.take()
-                    if not chunks:
-                        self._connecting = False
-                        self._flushing = False
-                        ok = True
-                        self._backoff.ok()
-                        return
-                frames: list[bytes] = []
-                for is_audio, group in groupby(chunks, key=bool):
-                    if not is_audio:
-                        frames.append(b"")
-                        continue
-                    blob = b"".join(group)
-                    for i in range(0, len(blob), PCM_CHUNK_BYTES):
-                        frames.append(blob[i : i + PCM_CHUNK_BYTES])
-                for idx, item in enumerate(frames):
-                    with self._state_lock:
-                        if self._closed or not self._alive or self._ws is not ws:
-                            self._requeue_front(frames[idx:])
-                            return
-                    try:
-                        if item:
-                            self._send_json(ws, self.audio_frame(item))
-                        else:
-                            self._send_json(ws, self.stream_end_frame())
-                    except Exception:
-                        self._requeue_front(frames[idx:])
-                        raise
+            ok = self._flush_pending(ws)
         except Exception as exc:
             if not self._closed:
                 status = getattr(exc, "status_code", None)
@@ -669,6 +889,7 @@ class GeminiTranscribeAsr:
             if self._ws is ws:
                 self._alive = False
                 self._ready.set()
+                self._drain_done.set()
                 self._turn_done_ev.set()
 
     def _handle(self, obj: dict[str, Any], *, ws=None) -> None:
@@ -695,6 +916,7 @@ class GeminiTranscribeAsr:
                     self._hard_failed = True
                 self._alive = False
                 self._ready.set()
+                self._drain_done.set()
                 self._turn_done_ev.set()
             if not resume_rejected:
                 self._report_error(text)
@@ -705,6 +927,9 @@ class GeminiTranscribeAsr:
             if ws is not None and (ws is not self._ws or not self._alive):
                 return
             if "setupComplete" in obj:
+                with self._final_lock:
+                    self._zh_drafts.clear()
+                    self._progress = _SpeechProgress()
                 self._opened = True
                 self._ready.set()
 
@@ -754,8 +979,12 @@ class GeminiTranscribeAsr:
             self._sync_awaiting_locked(now)
             final_text = ""
             if raw_final:
+                history = self._smart_prev
                 if self._mode() == "SMART":
                     final_text = _smart_delta(self._smart_prev, raw_final, resumed=self._just_resumed)
+                    if (chinese and not final_text and not self._just_resumed
+                            and _smart_new_turn(self._smart_prev, raw_final, self._zh_drafts)):
+                        final_text = raw_final
                     # 回退帧不能把已交付边界退回去。纯纠错可作为下轮参考，不另发一行。
                     if final_text or (
                         not self._smart_prev.startswith(raw_final)
@@ -764,9 +993,17 @@ class GeminiTranscribeAsr:
                         self._smart_prev = raw_final
                 elif not (self._just_resumed and raw_final == self._resume_dedup_text):
                     final_text = raw_final
+                if chinese and final_text and not self._just_resumed and not self._awaiting:
+                    # 上一条补回的前句不在 SMART 原始累计串里，也不能重复送译。
+                    known = history + self._last_emitted_final
+                    final_text = _stable_prefix(self._zh_drafts, final_text, known) + final_text
                 self._just_resumed = False
                 self._resume_dedup_text = ""
 
+            if final_text or (interim_text and interim_text != self._interim):
+                self._progress.progress()
+            if raw_final or turn_done:
+                self._zh_drafts.clear()
             # 空包、回退和续接重放均未产生新定稿，不能占用等待回填的段号或抹掉下一句。
             if final_text:
                 owner = self._awaiting.popleft()[0] if self._awaiting else None
@@ -780,10 +1017,14 @@ class GeminiTranscribeAsr:
                     self._interim = ""
                     self._turns.append(final_text)
             if interim_text and not raw_final.endswith(interim_text):
+                if chinese and (not self._zh_drafts or self._zh_drafts[-1] != interim_text):
+                    self._zh_drafts.append(interim_text)
                 self._interim = interim_text
                 if self._last_partial_t:
                     self._decode_ms = (now - self._last_partial_t) * 1000.0
                 self._last_partial_t = now
+            if turn_done:
+                self._drain_done.set()
             if final_text or turn_done:
                 self._turn_done_ev.set()
 
@@ -836,6 +1077,8 @@ class GeminiTranscribeAsr:
                 pass
             self._kick_connect()
         else:
+            if frames and frames[-1]:
+                self._watch_sent(ws, frames[-1])
             with self._state_lock:
                 self._sending = False
             self._maybe_rotate()
@@ -954,6 +1197,8 @@ class GeminiTranscribeAsr:
             if self._closed:
                 return
             self._closed = True
+            self._cut.set()
+            self._drain_done.set()
             self._hard_failed = True
             ws = self._ws
             tail = bytes(self._pcm_buf)
@@ -980,6 +1225,7 @@ class GeminiTranscribeAsr:
                 self._alive = False
                 self._ws = None
                 self._ready.set()
+                self._drain_done.set()
                 self._turn_done_ev.set()
             if ws is not None:
                 try:

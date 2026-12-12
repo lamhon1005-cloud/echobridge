@@ -31,6 +31,7 @@ from echobridge.asr.gemini_transcribe import (
     _parse_close_payload,
     _parse_duration_s,
     _sanitize_error,
+    _SpeechProgress,
     _smart_delta,
 )
 from echobridge.audio.vad import VadResult
@@ -1758,3 +1759,198 @@ def test_gemini_zh_overlay_shrink_blocks_preserves_visible_slot_for_final_hold(q
     ov.close()
 
 
+def test_smart_disjoint_final_matches_live_drafts_once():
+    cfg = _cfg()
+    cfg.gemini_transcribe.mode = "SMART"
+    asr = build_asr(cfg)
+    previous = "第一轮的发言已经完整记录并确认，本段不应当在主持人讲话的时候再次送译。" * 3
+    sentence = "好，感谢反方辩手。接下来有请正方进行总结陈词。"
+
+    def receive(key, text):
+        asr._handle({"serverContent": {key: {"text": text}}})
+
+    receive("inputTranscription", previous)
+    for draft in ("好的，感谢反方辩手，接下来", "好的，感谢反方辩手，接下来有请。"):
+        receive("interimInputTranscription", draft)
+    receive("inputTranscription", sentence)
+    receive("inputTranscription", sentence)
+    receive("inputTranscription", sentence + " 请。")
+    assert list(asr._turns) == [previous, sentence, "请。"]
+
+
+def test_smart_unrelated_draft_or_replayed_history_does_not_start_turn():
+    cfg = _cfg()
+    cfg.gemini_transcribe.mode = "SMART"
+    joined = "之前的历史记录完整保留。"
+    sentence = "感谢反方辩手，接下来有请正方发言。"
+    for old, draft in ((joined * 6, "这段新的草稿说的是另一件事"),
+                       (joined * 6 + sentence, sentence)):
+        asr = build_asr(cfg)
+        for key, value in (("inputTranscription", old),
+                           ("interimInputTranscription", draft[:-2]),
+                           ("interimInputTranscription", draft),
+                           ("inputTranscription", sentence)):
+            asr._handle({"serverContent": {key: {"text": value}}})
+        assert list(asr._turns) == [old]
+
+
+@pytest.mark.parametrize("mode", ["SMART", "VERBATIM"])
+def test_stable_draft_prefix_keeps_native_punctuation_and_final_correction(mode):
+    cfg = _cfg()
+    cfg.gemini_transcribe.mode = mode
+    asr = build_asr(cfg)
+    prefix = "今天的气温最低为 12 度，出门前请记得加衣！"
+    draft = "接下来为大家介绍今晚到明天清晨各地区的天气变化情况"
+    final = "接下来为大家介绍今夜到明天清晨各地区的天气变化情况。"
+    for tail in ("很", "很大", "很大。还有"):
+        asr._handle({"serverContent": {"interimInputTranscription": {"text": prefix + draft + tail}}})
+    asr._handle({"serverContent": {"inputTranscription": {"text": final}}})
+    assert list(asr._turns) == [prefix + final]
+    if mode == "SMART":
+        asr._handle({"serverContent": {"inputTranscription": {"text": final + "明天见。"}}})
+        assert list(asr._turns) == [prefix + final, "明天见。"]
+
+
+@pytest.mark.parametrize("case", ["duplicate", "partial", "edit", "repeated", "awaiting", "resume", "reset"])
+def test_draft_protection_skips_uncertain_evidence(case):
+    cfg = _cfg()
+    cfg.gemini_transcribe.mode = "VERBATIM"
+    asr = build_asr(cfg)
+    intro = "首先了解这一种药物的临床试验和随访结果。"
+    body = "接下来请听研究人员详细讲解整个过程"
+    if case == "duplicate":
+        asr._last_emitted_final = intro
+    if case == "partial":
+        intro = intro[:-1] + "，"
+    if case == "repeated":
+        intro = body + "。" + intro
+    for i in range(3):
+        value = intro + body + "和数据"[:i]
+        if case == "edit" and i == 1:
+            value = value.replace("临床", "对照")
+        asr._handle({"serverContent": {"interimInputTranscription": {"text": value}}})
+    if case == "awaiting":
+        asr.take_final(1)
+    if case == "resume":
+        asr._just_resumed = True
+    if case == "reset":
+        asr._handle({"serverContent": {"turnComplete": True}})
+    asr._handle({"serverContent": {"inputTranscription": {"text": body}}})
+    assert list(asr._turns) == [body]
+
+
+def test_speech_progress_requires_repeated_or_sustained_stalls():
+    watch = _SpeechProgress()
+    for idx in range(100):
+        assert not watch.observe_level(400 + 800 * (idx % 2), idx / 10)
+    for idx in range(60):
+        if idx % 20 == 0:
+            watch.progress()
+        slow = watch.observe_level(400 + 800 * (idx % 2), 10 + idx / 10)
+    assert slow
+    watch = _SpeechProgress()
+    watch.progress()
+    for idx in range(63):
+        slow = watch.observe_level(400 + 800 * (idx % 2), idx / 10)
+        if idx == 35:
+            assert watch.suspect and not slow
+    assert slow and not watch.at_pause()
+    for i in range(3):
+        watch.observe_level(150, 7 + i / 10)
+    assert watch.at_pause()
+
+
+@pytest.mark.parametrize("case", ["silence", "steady", "catchup", "healthy"])
+def test_speech_progress_ignores_noise_silence_fast_flush_and_healthy_input(case):
+    watch = _SpeechProgress()
+    watch.progress()
+    for i in range(150):
+        level = {"silence": 15, "steady": 680}.get(case, 400 + 800 * (i % 2))
+        if case == "healthy" and i % 10 == 0:
+            watch.progress()
+        assert not watch.observe_level(level, i / (100 if case == "catchup" else 10))
+
+
+@pytest.mark.parametrize("case", ["confirmed", "timeout", "pending_text", "setup_error", "goaway"])
+def test_recovery_keeps_pending_order_and_only_switches_on_clean_turn(monkeypatch, case):
+    asr = build_asr(_cfg())
+    asr._resume_handle = "existing"
+    asr._alive = asr._opened = asr._recovering = True
+    sent = []
+    closed = []
+
+    class Socket:
+        def send(self, frame):
+            obj = json.loads(frame)
+            if "setup" in obj:
+                assert obj["setup"]["sessionResumption"] == {}
+                return
+            sent.append((self, obj["realtimeInput"]))
+
+        def recv(self):
+            return '{"error": {}}' if case == "setup_error" else '{"setupComplete": {}}'
+
+        def settimeout(self, timeout):
+            pass
+
+        def close(self):
+            closed.append(self)
+
+    old, new = Socket(), Socket()
+    asr._ws = old
+    monkeypatch.setattr(asr, "_dial", lambda: new)
+    monkeypatch.setattr(asr, "_receive", lambda ws: None)
+
+    def cut(timeout):
+        assert asr._standby_for is old
+        asr._flushing = asr._connecting = True
+        asr._cut.set()
+        asr._pending.push(b"first")
+        asr._pending.mark_end()
+        asr._pending.push(b"last")
+        return True
+
+    def drain(timeout):
+        if case == "timeout":
+            return False
+        if case == "goaway":
+            asr._handle({"goAway": {"timeLeft": "30s"}}, ws=old)
+        content = {"inputTranscription": {"text": "上一段完成。"}, "turnComplete": True}
+        if case == "pending_text":
+            content["interimInputTranscription"] = {"text": "仍在讲话"}
+        asr._handle({"serverContent": content}, ws=old)
+        return True
+
+    monkeypatch.setattr(asr._cut, "wait", cut)
+    monkeypatch.setattr(asr._drain_done, "wait", drain)
+    asr._recover(old)
+    switched = case == "confirmed"
+    assert asr.recovery_count == int(switched)
+    assert asr._ws is (new if switched else old)
+    assert closed == [old if switched else new]
+    assert not asr._recovering and not asr._flushing and not asr._connecting
+    if case == "setup_error":
+        assert not sent
+        return
+    end = {"audioStreamEnd": True}
+    assert sent == [(old, end), (asr._ws, asr.audio_frame(b"first")["realtimeInput"]),
+                    (asr._ws, end), (asr._ws, asr.audio_frame(b"last")["realtimeInput"])]
+    if switched:
+        asr._handle({"serverContent": {"inputTranscription": {"text": "迟到的旧包。"}}}, ws=old)
+        assert list(asr._turns) == ["上一段完成。"]
+        assert not asr._resume_handle
+
+
+@pytest.mark.parametrize("reason", ["clean", "already_ended", "waiting", "goaway", "english"])
+def test_standby_does_not_interrupt_a_pending_boundary(monkeypatch, reason):
+    asr = build_asr(_cfg("en" if reason == "english" else "zh"))
+    asr._ws = asr._standby_for = object()
+    asr._alive = asr._opened = asr._recovering = True
+    asr._audio_since_end = reason != "already_ended"
+    asr._rotate_needed = reason == "goaway"
+    if reason == "waiting":
+        asr._awaiting.append((5, 0.0))
+    monkeypatch.setattr(asr._progress, "sent", lambda pcm, now: True)
+    monkeypatch.setattr(asr._progress, "at_pause", lambda: True)
+    asr._watch_sent(asr._ws, b"frame")
+    assert asr._flushing == asr._connecting == asr._cut.is_set() == (reason == "clean")
