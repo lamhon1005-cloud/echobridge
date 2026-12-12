@@ -1521,7 +1521,7 @@ def test_gemini_zh_overlay_and_panel_preserve_translation_on_revision_and_audit_
 
 
 def test_gemini_zh_final_aligns_comma_split_sentences_and_holds_punctuation_resplit(qapp):
-    """流式阶段中文长句按逗号单调拆块，定稿后按自然句界与整行终译 1 对 1 对齐，零 … 零重复块。"""
+    """流式阶段中文长句按逗号单调拆块，定稿后终译沿用原文块，零 … 零重复块。"""
     from echobridge.ui import overlay as ov_mod
     from echobridge.ui.panel import ControlPanel
 
@@ -1576,7 +1576,7 @@ def test_gemini_zh_final_aligns_comma_split_sentences_and_holds_punctuation_resp
     qapp.processEvents()
     assert ov._blocks[6][0].caption[2] == "There would still be gaps. Would there be scarcity?"
 
-    # 2) 中文逗号单调拆成 3 块，整行终译按自然句界为 2 句 -> 双窗口均 2 对 2 精准落位，无 `…` 无兜底块
+    # 2) 中文逗号单调拆成 3 块，整行终译为 2 句，双窗口均沿用原文 3 块，无 `…` 无兜底块
     src9 = "我认为罪恶永远会自行找到出路。你只要仍然会愤怒，仍然会嫉妒，仍然想要不属于你的东西，不能说谎，你一定能够想到方法去得到。"
     dst9 = (
         "I think evil will always find its own way out. "
@@ -1597,7 +1597,10 @@ def test_gemini_zh_final_aligns_comma_split_sentences_and_holds_punctuation_resp
 
     ov9 = [(r.caption[0], r.caption[2], r.caption[3]) for r in ov._blocks[9]]
     pn9 = [(" ".join(it.src.text().split()), " ".join(it.dst.text().split())) for it in panel._blocks[9]]
-    assert len(ov9) == 2 and len(pn9) == 2
+    assert [s for s, _, _ in ov9] == live_caption_units(src9, cfg)
+    assert [s for s, _ in pn9] == live_caption_units(src9, cfg)
+    assert " ".join(d for _, d, _ in ov9) == dst9
+    assert " ".join(d for _, d in pn9) == dst9
     assert all(not draft and dst and dst != "…" for _s, dst, draft in ov9)
     assert all(s and d for s, d in pn9)
 
@@ -1697,7 +1700,7 @@ def test_gemini_zh_revised_english_preserves_contrast_and_short_merged_sentences
     src = "大家可以报名。也可以直接来。"
     dst = "Sign up or drop in."
     units = live_caption_units(src, cfg)
-    assert final_caption_layout(cfg, src, src, dst, units, units, {}) == ([src], [src], [dst])
+    assert final_caption_layout(cfg, src, src, dst, units, units, {}) == (units, units, ["Sign up", "or drop in."])
 
     src = "如果能够把我们学到的理论和日常实践结合起来当然就更好了，但是我们今天不妨先从比较简单的内容开始。"
     dst = "Combining theory and practice, of course, would be even better, but let's start with something easy today."
@@ -1708,8 +1711,8 @@ def test_gemini_zh_revised_english_preserves_contrast_and_short_merged_sentences
                        "but let's start with something easy today."]
 
 
-def test_gemini_zh_overlay_shrink_blocks_preserves_visible_slot_for_final_hold(qapp):
-    """流式 3 块在终译到达后合为 2 块且新行已入场时，新尾块须接管可见槽位以触发终译留读。"""
+def test_gemini_zh_overlay_final_keeps_live_blocks_and_visible_tail(qapp):
+    """后一行已入场，终译到达仍保留前一行 3 块及尾块可见槽位。"""
     from echobridge.ui import overlay as ov_mod
 
     cfg = _cfg("zh")
@@ -1744,7 +1747,7 @@ def test_gemini_zh_overlay_shrink_blocks_preserves_visible_slot_for_final_hold(q
     qapp.processEvents()
     ov._visible_ids = {id(ov._blocks[11][2]), id(ov._blocks[12][0])}
 
-    # Row 11 终译到达，3 块合为 2 块：第 2 块（合并后的尾块）必须接管可见槽位并保留在屏幕完成绘制
+    tail = ov._blocks[11][2]
     ov.apply_event(
         Event(
             "translation",
@@ -1754,8 +1757,8 @@ def test_gemini_zh_overlay_shrink_blocks_preserves_visible_slot_for_final_hold(q
         )
     )
     ov._flush_dirty()
-    assert len(ov._blocks[11]) == 2
-    assert id(ov._blocks[11][1]) in ov._visible_ids
+    assert [r.caption[0] for r in ov._blocks[11]] == live_caption_units(src11, cfg)
+    assert ov._blocks[11][2] is tail and id(tail) in ov._visible_ids
     ov.close()
 
 
@@ -1952,5 +1955,75 @@ def test_standby_does_not_interrupt_a_pending_boundary(monkeypatch, reason):
         asr._awaiting.append((5, 0.0))
     monkeypatch.setattr(asr._progress, "sent", lambda pcm, now: True)
     monkeypatch.setattr(asr._progress, "at_pause", lambda: True)
+    monkeypatch.setattr(asr._progress, "still_slow", lambda now: True)
     asr._watch_sent(asr._ws, b"frame")
     assert asr._flushing == asr._connecting == asr._cut.is_set() == (reason == "clean")
+
+
+def test_recovery_expires_after_recognition_resumes():
+    watch = _SpeechProgress()
+    watch.progress()
+    for idx in range(65):
+        watch.observe_level(400 + 800 * (idx % 2), idx / 10)
+    assert watch.still_slow(7)
+    for idx in range(65, 120):
+        if idx % 7 == 0:
+            watch.progress()
+        watch.observe_level(400 + 800 * (idx % 2), idx / 10)
+    assert not watch.still_slow(12)
+
+
+def test_verbatim_auto_language_diagnostics_are_content_free_and_isolated(monkeypatch):
+    cfg = _cfg()
+    cfg.gemini_transcribe.auto_language = True
+    asr = build_asr(cfg)
+    events = []
+    asr.bind_stream_audit(lambda kind, **kw: events.append((kind, kw)))
+    assert asr.setup_frame()["setup"]["inputAudioTranscription"]["languageCodes"] == []
+    assert events[0][1]["auto_language"] and events[0][1]["mode"] == "VERBATIM"
+    asr._handle({"voiceActivity": {"type": "ACTIVITY_START", "audioOffset": "1.320s"}})
+    asr._handle({"serverContent": {"inputTranscription": {"text": "안녕하세요"}}})
+    assert asr.take_final(1)[0] == "안녕하세요"
+    assert events[1][1]["offset_s"] == 1.32
+    assert events[2][1]["delivered_chars"] == 5
+    assert "안녕하세요" not in str(events) and cfg.gemini_transcribe.api_key not in str(events)
+    sends = []
+    monkeypatch.setattr(asr, "_send_json", lambda *args: sends.append(args))
+    asr._send_pcm(None, b"sample" * 16)
+    assert events[-1][1]["sent_ms"] == 3
+    asr._next_report = 0
+    asr._audit = lambda *args, **kw: 1 / 0
+    asr._send_pcm(None, b"sample" * 16)
+    assert len(sends) == 2 and asr._audit is None
+
+
+def test_gemini_draft_rescue_requires_stable_boundary_and_chinese_anchor():
+    cfg = _cfg()
+    cfg.gemini_transcribe.auto_language = True
+    intro = "这里有需要核对的上一轮讨论的主要数据"
+    for marks, tail in (("，。。", "下一位发言人会解释本次研究的最新成果。"),
+                        ("。。。", "The next speaker is introducing a different topic.")):
+        asr = build_asr(cfg)
+        for i, mark in enumerate(marks):
+            draft = intro + mark + tail + "继续"[:i]
+            asr._handle({"serverContent": {"interimInputTranscription": {"text": draft}}})
+        asr._handle({"serverContent": {"inputTranscription": {"text": tail}}})
+        assert asr.take_final(1)[0] == tail
+
+
+def test_gemini_short_translation_keeps_source_and_does_not_repeat():
+    from echobridge.ui.caption import CaptionPart, caption_target, final_caption_layout
+
+    cfg = _cfg()
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    src = "行。没问题。"
+    units = live_caption_units(src, cfg)
+    old = CaptionPart(units[0], "OK.", True, 1)
+    result = final_caption_layout(cfg, src, src, "OK.", units, units, {0: old})
+    assert result == (units, units, ["", "OK."])
+    assert caption_target(cfg, 0, units[0], "", False, 2, old, None, aligned_final=True) == ("", False)
+    src2 = "昨天的问题已经处理好了吗？都完成了。"
+    dst2 = "Have they finished dealing with the issues from yesterday? All done."
+    units2 = live_caption_units(src2, cfg)
+    assert final_caption_layout(cfg, src2, src2, dst2, units2, units2, {})[2][-1] == "All done."

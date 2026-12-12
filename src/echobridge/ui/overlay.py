@@ -1519,6 +1519,7 @@ class Overlay(QWidget):
                 target, target_draft = caption_target(
                     self.cfg, i, source, target, dst_draft, self._order.dst_seq.get(seg_id, 0),
                     self._dst_parts.get(seg_id, {}).get(i), preview,
+                    aligned_final=bool(dst_chunks) and not dst_draft,
                 )
             captions.append(RowCaption(source, src_draft, target, target_draft))
         if (not segment and self.cfg.mode != "asr" and dst.strip() and covered_chunks

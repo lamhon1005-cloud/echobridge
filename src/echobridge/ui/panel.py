@@ -978,6 +978,7 @@ class ControlPanel(QWidget):
             target, unit_draft = caption_target(
                 self.cfg, index, unit, target, draft, self._order.dst_seq.get(seg_id, 0),
                 self._dst_parts.get(seg_id, {}).get(index), preview,
+                aligned_final=bool(targets) and not draft,
             )
             sources, translations = align_blocks(unit, target, measure_src, measure_dst, width,
                                                  self.block_lines, max_sentences=max(1, len(split_sentences(unit))))

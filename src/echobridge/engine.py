@@ -464,6 +464,8 @@ class Engine:
 
     def _bind_asr_final(self, run: int | None = None) -> None:
         asr = self._asr
+        if hasattr(asr, "bind_stream_audit"):
+            asr.bind_stream_audit(self._mt_audit.note if self._mt_audit is not None else None)
         if not hasattr(asr, "bind_final_sink"):
             return
         #: 连接号在**绑定这一刻**定格：回调带的是它所属的连接，不是回调到达时
