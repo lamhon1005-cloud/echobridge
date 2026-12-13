@@ -27,8 +27,18 @@ class SpokenCaptions(dict):
 
     def accept(self, event, previous):
         breaks = event.meta.get("spoken_breaks")
-        if event.seg_id in self and (breaks is None or not event.text.startswith(previous)):
-            return False
+        if event.seg_id in self:
+            if breaks is None:
+                return False
+            if not event.text.startswith(previous):
+                edit = event.meta.get("spoken_tail")
+                if not edit:
+                    return False
+                keep, old = edit
+                floor = self[event.seg_id][-1][1] if self[event.seg_id] else 0
+                if (not 0 < len(old) <= 8 or keep < floor or previous[keep:] != old
+                        or not event.text.startswith(previous[:keep]) or len(event.text) <= keep):
+                    return False
         if breaks is not None:
             self[event.seg_id] = breaks
         return True

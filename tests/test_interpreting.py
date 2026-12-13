@@ -401,3 +401,66 @@ def test_spoken_handoff_waits_for_final_then_releases(monkeypatch):
     assert handoff(v, [new]) == [new]
     new.caption = ("二", False, "Two", False)
     assert handoff(v, [new]) is None
+
+
+def test_half_clause_english_release_and_term_protection():
+    b = ip.Boundaries(None, "en", "zh", "")
+    assert b.stable("Can you explain this", "Can you explain this decision?", 4).endswith("?")
+    phrase = "Many people at the same conference"
+    assert b.stable(phrase, phrase + " said they agreed", 4) == phrase
+    b = ip.Boundaries(Glossary([Term("conference said", "术语")]), "en", "zh", "")
+    assert not b.stable(phrase, phrase + " said they agreed", 4).endswith("conference")
+
+
+def test_english_revision_does_not_wait_for_a_row_final():
+    eng, events = engine("我们在会场见了面。", "之后又聊了几次。", src="en")
+    deliver(eng, "We met at the venue.", draft=True)
+    deliver(eng, "We, um, met at the venue. We spoke several times later.", draft=True)
+    assert visible(events)[-1].endswith("之后又聊了几次")
+    assert eng._mt.calls[-1][0] == "We spoke several times later."
+
+
+def test_replace_only_recent_small_tail_and_only_once():
+    from echobridge.ui.caption import SpokenCaptions
+    eng, events = engine("今天讨论市场。", "需求很高", "需求强劲，供应有限。", src="en")
+    deliver(eng, "Today we discuss markets.", draft=True)
+    deliver(eng, "Today we discuss markets. Demand is high", draft=True)
+    deliver(eng, "Today we discuss markets. Demand is strong and supply is limited.", draft=True)
+    assert events[-1].text == "今天讨论市场。需求强劲，供应有限"
+    assert events[-1].meta["spoken_tail"] == (7, "需求很高")
+    captions = SpokenCaptions()
+    last = ""
+    for event in events:
+        if event.kind == "draft_translation":
+            assert captions.accept(event, last)
+            last = event.text
+    assert not captions.accept(events[-1], "开头不同，词也不同。")
+    assert eng._interpreter.rows[1].editable is None
+
+
+def test_edits_protect_numbers_negative_and_expired_words():
+    state = ip.Spoken("Orders grew", "订单增长", editable=("", "", 2.0))
+    assert state.editable_prefix("Orders fell", 2.5) is None
+    assert state.editable_prefix("Orders did not grow", 1.0) is None
+    assert state.editable_prefix("Orders rose by 20%", 1.0) is None
+    assert ip.revision("The price is 30 today", "The price is 40 today and orders rose.") == ("40", "and orders rose.")
+
+
+def test_scattered_changes_are_local_and_exclude_unspoken_tail():
+    old = "The first estimate was wrong. The team kept working throughout the summer. Demand grew sharply."
+    new = "The first estimate was right. The team kept working throughout the summer. Demand fell sharply. Next slide."
+    edits = []
+    fix, rest = ip.revision(old, new, edits=edits)
+    assert rest == "Next slide."
+    assert len(edits) == 2 and "throughout" not in fix and "Next slide" not in fix
+    assert not ip.factual_edit(edits)
+    assert ip.factual_edit([("the price was 5%", "the price was 7%")])
+    assert ip.factual_edit([("we approved", "we did not approve")])
+
+
+def test_percentage_subject_and_unfinished_quantifiers_wait():
+    b = ip.Boundaries(None, "en", "zh", "")
+    for prefix, following in [("Roughly 25% of the total", " is"),
+                              ("We still have a little", " bit"),
+                              ("This is important for any", " business")]:
+        assert b.stable(prefix, prefix + following, 4) != prefix

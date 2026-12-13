@@ -80,10 +80,45 @@ def join(prefix: str, part: str) -> str:
     return prefix + (" " if space else "") + part
 
 
+def english(text):
+    return bool(re.search(r"[a-zA-Z]{2}", text)) and not re.search(r"[\u3400-\u9fff]", text)
+
+
+def english_cuts(text, common, cuts):
+    """Offer a half-clause without waiting for punctuation in a fast run."""
+    # Count from the latest real break. A long earlier sentence must not
+    # turn a new two-word stub into a standalone translation.
+    anchor = max(cuts, default=0)
+    words = list(re.finditer(r"\S+", text[anchor:]))
+    if len(words) < 6:
+        return
+    for index in range(len(words) - 2, 3, -1):
+        word = words[index]
+        cut = anchor + word.end()
+        if cut > common or not text[cut:cut+1].isspace():
+            continue
+        tail = text[cut:].lstrip()
+        if re.match(r"(?:not|never|no|n't|of|to|from|with|in|on|for|at|by|about|than)\b", tail, re.I):
+            continue
+        if re.search(r"\b(?:i|we|they|he|she|you|it|this|that|our|its|their|my|your|his|her|"
+                     r"as|by|from|about|would|has|have|had|been|being|could|should|does|do|did|"
+                     r"over|under|between|around|roughly|approximately|only|just|also|very|more|"
+                     r"first|last|next|such|which|who|because|without|into|through|before|after)$",
+                     text[:cut], re.I):
+            continue
+        # Prefer the start of a new constituent. Otherwise require more
+        # context on both sides of an unpunctuated cut.
+        if (index >= 5 and len(words) >= index + 3) or re.match(
+                r"(?:we|you|they|it|i|he|she|the|a|an|and|but|so|as|because|"
+                r"said|says|is|are|has|have|was|were|will|would|can|that|which)\b", tail, re.I):
+            cuts.append(cut)
+
+
 class Boundaries:
     """Protect multi-word matches even if only the start of a term has arrived."""
 
     def __init__(self, glossary, src, dst, domain):
+        self.fast_en = dst == "zh" and (src or "auto").lower().split("-")[0] in {"auto", "en"}
         self.starts = {}
         for term in glossary or ():
             if term.matches_direction(src, dst) and term.matches_domain(domain):
@@ -103,6 +138,8 @@ class Boundaries:
         cuts = [m.end() for m in _BREAK.finditer(text) if not (
             m.group() == "." and (m.end() == len(text) and text[m.start()-1:m.start()].isdigit()
                                   or re.search(r"\b(?:Mr|Mrs|Ms|Prof|Dr|e\.g|i\.e|[A-Z])$", text[:m.start()])))]
+        if self.fast_en and english(text):
+            english_cuts(text, common, cuts)
         stable = text[:common]
         cuts.extend(m.end() for m in _ZH_BOUNDARY.finditer(stable) if m.end() <= len(text)-2)
         if len(stable) >= 6 and re.search(r"[\u3400-\u9fff]", stable):
@@ -178,7 +215,17 @@ class Boundaries:
                 # Do not release a short dependent fragment just because its next
                 # word starts a relative clause.
                 clause = _BREAK.split(candidate)[-1].strip()
-                if len(clause.split()) < 5:
+                # Keep a short percentage subject with its predicate. The
+                # Chinese continuation otherwise often repeats the whole ratio.
+                if (len(clause.split()) <= 9 and re.search(r"\d\s*%|\bpercent\b", clause, re.I)
+                        and re.match(r"\s+(?:is|are|was|were|has|have|will|would)\b", text[cut:], re.I)):
+                    continue
+                if re.search(r"\b(?:because|when|if|since)\s+the\s+\w+$", clause, re.I):
+                    continue
+                if len(clause.split()) < 5 or re.search(
+                        r"\b(?:be|been|any|these|those|each|every|their|our|his|her|its|your|"
+                        r"that|this|which|because|just|also|only|little|bit|there|will|should|could|would|"
+                        r"have|has|had|do|does|did|over|under|about|between|an?|the)$", clause, re.I):
                     continue
             if not cjk and len(candidate.split()) < 3:
                 continue
@@ -197,9 +244,15 @@ class Boundaries:
                     continue
             if cjk and re.search(r"\d|不|无|没有|并非|否认", candidate) and delta(candidate, previous) is None:
                 continue
-            if (not cjk and previous and cut == len(text) and cut > common + 1
-                    and ends_with_sentence(candidate) and len(candidate.split()) > 5):
-                continue
+            if not cjk and ends_with_sentence(candidate):
+                # Accept a new sentence stop immediately when earlier words
+                # were stable. Don't commit a speculative one-word interjection.
+                start = max((m.end() for m in _BREAK.finditer(candidate[:-1])), default=0)
+                n = len(candidate[start:].split())
+                if n == 1 and cut > common and not text[cut:].strip():
+                    continue
+                if cut > common + 1 and cut == len(text) and n > 5 and common <= start:
+                    continue
             if cut > common and ends_with_sentence(candidate) and len(keys(candidate)) < 5:
                 continue
             # A quantity often gains a unit, range or qualifier one update later.
@@ -230,6 +283,7 @@ class Continuation:
     carry: bool = False
     compare_only: bool = False
     split_word: bool = False
+    edits: tuple = ()
 
 
 @dataclass
@@ -242,6 +296,24 @@ class Spoken:
     fragment: str = ""
     period: str = ""
     completion: str = ""
+    # Only the newest small draft can be replaced. Older display groups
+    # and terminology, numbers, and polarity stay locked.
+    editable: tuple[str, str, float] | None = None
+
+    def editable_prefix(self, text, now):
+        if not self.editable or self.fragment:
+            return None
+        source, target, deadline = self.editable
+        if now > deadline or len(self.target) - len(target) > 8:
+            return None
+        tail = delta(source, text)
+        if not tail or not english(tail) or len(keys(tail)) > 14:
+            return None
+        if not may_compare(self.source[len(source):], tail):
+            return None
+        # layout() will open the last group again if it begins at this boundary.
+        prior = self.breaks[:-1] if self.breaks and self.breaks[-1][1] == len(target) else self.breaks
+        return Spoken(source, target, prior)
 
     def recoverable_piece(self, text):
         """An edit before an in-flight clause cannot mark that clause as read.
@@ -278,12 +350,69 @@ class Spoken:
         return self.breaks
 
 
-def revision(old: str, new: str) -> tuple[str, str]:
+def restarted(old, new):
+    before, after = keys(old), keys(new)
+    if len(before) > 12 or len(after) < 5:
+        return False
+    match = SequenceMatcher(None, before, after, autojunk=False).find_longest_match()
+    return match.size < 2 and len(after) > len(before)
+
+
+def _minor_english_change(a, b, op):
+    """Ignore restarts, repaired spacing and standalone discourse fillers."""
+    _, i, j, k, end = op
+    before, after = a[i:j], b[k:end]
+    if not may_compare(" ".join(before), " ".join(after)):
+        return False
+    if "".join(before) == "".join(after):
+        return True
+    if not before or not after:
+        words = before or after
+        stream, pos = (a, i) if before else (b, k)
+        if (words == stream[max(0, pos-len(words)):pos]
+                or words == stream[pos+len(words):pos+2*len(words)]):
+            return True
+        if " ".join(words) in {"uh", "um", "um uh", "you know", "i mean"}:
+            return True
+    return False
+
+
+def factual_edit(edits):
+    facts = re.compile(r"[+-]?\d+(?:[.,]\d+)*%?|\b(?:no|not|never|without|unless|cannot)\b|n['’]t\b", re.I)
+    return any(facts.findall(a.lower()) != facts.findall(b.lower()) for a, b in edits)
+
+
+def _changed_spans(old, new, changes, covered_end):
+    """Pair nearby ASR edits with just enough context to distinguish meaning."""
+    a = list(_TOKEN.finditer(old))
+    b = list(_TOKEN.finditer(new))[:covered_end]
+    spans = []
+    for _, i, j, x, y in changes:
+        if spans and x - spans[-1][3] <= 3:
+            i, _, x, _ = spans.pop()
+        spans.append((i, j, x, y))
+
+    def extract(text, words, start, end):
+        if not words:
+            return ""
+        lo, hi = max(0, start-3), min(len(words), end+3)
+        return text[words[lo].start():words[hi-1].end()]
+
+    return [(extract(old, a, i, j), extract(new, b, x, y)) for i, j, x, y in spans]
+
+
+def revision(old: str, new: str, *, edits=None) -> tuple[str, str]:
     """Localize confirmed revisions at clause boundaries, retaining any new tail."""
     a, b = keys(old), keys(new)
     ops = SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
     changes = [op for op in ops
                if op[0] != "equal" and not (op[0] == "insert" and op[1] == len(a))]
+    if changes and english(old) and english(new):
+        changes = [op for op in changes if not _minor_english_change(a, b, op)]
+        if not changes:
+            if ops[-1][0] == "insert" and ops[-1][1] == len(a):
+                return "", new[list(_TOKEN.finditer(new))[ops[-1][3]].start():].strip()
+            return "", ""
     if not changes:
         return "", ""
     # If the recognizer retracts only an already read tail, don't replay the whole row.
@@ -298,6 +427,13 @@ def revision(old: str, new: str) -> tuple[str, str]:
             and changes[0][0] == "replace" and a[-1][:1].isdigit() and b[start][:1].isdigit()):
         end = tokens[start].end()
         return new[left:end], new[end:].lstrip(" ,，;；。.!?！？")
+    # Do not ask for a retranslation of scattered clauses across an entire
+    # row. Show the model only paired contexts around each actual edit.
+    if edits is not None and len(a) >= 12 and ops[-1][0] in ("equal", "insert"):
+        limit = ops[-1][3] if ops[-1][0] == "insert" else len(b)
+        edits.extend(_changed_spans(old, new, changes, limit))
+        tail = new[tokens[limit].start():] if limit < len(b) else ""
+        return " … ".join(after for _, after in edits), tail
     # Standalone numerical correction is readable without repeating the clause.
     if len(changes) == 1 and stop == start+1 and changes[0][0] == "replace" and re.fullmatch(
             r"[+-]?\d+(?:[.,]\d+)*%?", b[start]):
@@ -319,6 +455,13 @@ def revision(old: str, new: str) -> tuple[str, str]:
                 affected.append((lo, hi))
             fix = " … ".join(new[lo:hi].strip() for lo, hi in affected)
     last = ops[-1]
+    if last[0] == "insert" and last[1] == len(a) and english(new):
+        # A punctuation-free fast passage may run for many seconds. The
+        # unspoken suffix must not be swallowed by the correction span.
+        tail_start = tokens[last[3]].start()
+        if right > tail_start:
+            fix = new[left:tail_start].strip()
+            right = tail_start
     if last[0] == "insert" and last[1] == len(a):
         right = max(right, tokens[last[3]].start())
         return fix, new[right:].strip()
@@ -545,9 +688,27 @@ class Session:
         if not partial or not cfg.enabled:
             return ""
         when, last = self.sent.get(row, (float("-inf"), ""))
-        if now - when < cfg.interval_s:
+        # Avoid skipping a phrase boundary when the recognizer updates at
+        # ~400 ms intervals. Keep explicit slower user settings intact.
+        interval = cfg.interval_s
+        if interval == 0.45 and self.boundaries.fast_en and english(text):
+            interval = 0.30
+        if now - when < interval:
             return ""
         stable = self.boundaries.stable(old, text, cfg.min_chars)
+        if stable and english(stable):
+            # A single word after a complete sentence can be a speculative
+            # ASR interjection. Require the next clause before speaking it.
+            piece = delta(last, stable)
+            if piece and len(keys(piece)) == 1 and len(text[len(stable):].split()) < 3:
+                return ""
+            if piece and not _BREAK.search(piece[-1:]) and len(keys(piece)) < 4:
+                # After an earlier translation, a connector plus the first
+                # noun modifier alone is too little to say with confidence.
+                if re.match(r"(?:because|if|unless|for|since|as|when|which)\b", piece, re.I):
+                    return ""
+            if last and piece is None and len(keys(stable)) < 4:
+                return ""
         if not stable or stable == last or not any(_units(stable)):
             return ""
         if last:
@@ -558,5 +719,8 @@ class Session:
                 if not addition or (len(addition) < cfg.grow_chars and not ends_with_sentence(stable)):
                     return ""
                 if not ends_with_sentence(stable) and len(keys(addition)) < 3:
-                    return ""
+                    # A two-word list item before a comma can stand alone.
+                    if not (self.boundaries.fast_en and english(addition) and addition.endswith(",")
+                            and len(keys(addition)) == 2 and delta(stable, old) is not None):
+                        return ""
         return stable
