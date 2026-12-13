@@ -13,11 +13,11 @@ _TOKEN = re.compile(r"[+-]?\d+(?:[.,]\d+)*%?|[a-zA-Z]+(?:['’][a-zA-Z]+)*|[\w%�
 _SPACE = re.compile(r"\s+")
 _BREAK = re.compile(r"[，；：。？！!?]|(?<!\d)[,:;]|[,;:](?!\d)|\.(?=\s|$)")
 _UNSAFE = re.compile(
-    r"(?:[+\-−\d零一二三四五六七八九十百千万亿点]|百分之|如果|除非|不|没有|未|并非|将|的|把|在|和|"
+    r"(?:[+\-−\d零一二三四五六七八九十百千万亿点]|百分之|如果|除非|不|没有|未|并非|将|的|把|在|和|就|才|却|仍|还|也|都|更|很|只|再|因为|"
     r"\b(?:if|unless|not|no|the|an?|of|to|and|or|but|for|in|on|at|with|is|are|was|will|can|would|"
     r"one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand|million|billion))$", re.I)
 _ZH_BOUNDARY = re.compile(
-    r"(?:今年|去年|明年|[上下]半年|季度|以来|期间|目前|[年月日]|我们认为|我们预计|我们决定|表示|指出)"
+    r"(?:今年|去年|明年|[上下]半年|季度|以来|期间|目前|(?<=[0-9零一二三四五六七八九十])[年月日]|我们认为|我们预计|我们决定|表示|指出)"
     r"|(?=我们|他们|将会|已经|正在|同比|环比|增长|下降|提高|降低|包括|但是|其中|并且|所以|因为)")
 
 
@@ -105,6 +105,24 @@ class Boundaries:
                                   or re.search(r"\b(?:Mr|Mrs|Ms|Prof|Dr|e\.g|i\.e|[A-Z])$", text[:m.start()])))]
         stable = text[:common]
         cuts.extend(m.end() for m in _ZH_BOUNDARY.finditer(stable) if m.end() <= len(text)-2)
+        if len(stable) >= 6 and re.search(r"[\u3400-\u9fff]", stable):
+            # Time adjuncts and established topic/predicate boundaries. Check
+            # real word offsets rather than slicing a fixed number of Hanzi.
+            from ..asr.zh_boundary import word_boundaries
+            points = word_boundaries(text) or set()
+            for m in re.finditer(r"时候|阶段|之前|之后|以来|期间|(?=非常|特别|主要是|可以|需要|应该|必须|可能|仍然|通常|正在)", stable):
+                before = _BREAK.split(text[:m.end()])[-1]
+                if (m.end() in points and m.end() <= len(text)-2 and m.end() >= 6
+                        and not re.search(r"若|除非|只有|只要|如果|不|没有|无|并非|才|就$", before)):
+                    cuts.append(m.end())
+        # An English predicate introducing a condition can be read before
+        # the condition itself. Do not close that condition on a list comma.
+        openers = set()
+        for m in re.finditer(r"\bwhen\b(?=\s+\S+)", text, re.I):
+            before = _BREAK.split(text[:m.start()])[-1].split()
+            if m.end() <= common and 2 <= len(before) <= 7:
+                cuts.append(m.end())
+                openers.add(m.end())
         words = list(re.finditer(r"\S+(?=\s)", text))
         if len(words) >= 5:
             # Prefer a constituent boundary. Word count alone can cut between
@@ -115,12 +133,19 @@ class Boundaries:
                 tail = text[m.end():].lstrip()
                 if re.match(r"(?:not|never|no|n't)\b", tail, re.I):
                     continue
-                if re.match(r"(?:and|but|or|for|to|in|on|with|of|that|which|who|where|when|"
-                            r"as|if|from|at|by|because|unless|while|is|are|was|were|has|have|"
-                            r"will|can|should|would|we|they|it|you|I|the|a|an)\b", tail, re.I):
+                # A following complement often belongs before its head in Chinese.
+                # Keep it attached until a clause boundary, especially after a comma.
+                if re.match(r"(?:and|but|or|that|which|who|where|when|"
+                            r"as|if|because|unless|while|is|are|was|were|has|have|"
+                            r"will|can|should|would|we|they|I)\b", tail, re.I):
                     cuts.append(m.end())
-            if not cuts and len(words) >= 10:
-                cuts.extend(m.end() for m in words[5:-2] if m.end() <= common)
+            if len(words) >= 13:
+                # A single long run without a useful clause boundary.
+                anchor = max(cuts, default=0)
+                if len(text[anchor:].split()) >= 13:
+                    cuts.extend(m.end() for m in words[5:-3]
+                                if anchor < m.end() <= common and not re.match(
+                                    r"\s+(?:not|never|no|of|to|with|in|on|for|at|by|from)\b", text[m.end():], re.I))
         tokens = list(_TOKEN.finditer(text))
         values = [m.group().casefold() for m in tokens]
         spans = []
@@ -144,9 +169,33 @@ class Boundaries:
                     r"|如果|除非|无论|不论|尽管|虽然|只有|只要|不但|不仅)", candidate, re.I)
                     and len(keys(candidate)) < (18 if cjk else 12)):
                 continue
+            if not cjk and candidate.endswith(","):
+                sentence = re.split(r"[.!?]", candidate)[-1]
+                if re.search(r"\b(?:when|whenever|unless|if)\b", sentence, re.I):
+                    continue
+            opener = cut in openers
+            if not cjk and not opener and not _BREAK.search(candidate[-1:]):
+                # Do not release a short dependent fragment just because its next
+                # word starts a relative clause.
+                clause = _BREAK.split(candidate)[-1].strip()
+                if len(clause.split()) < 5:
+                    continue
             if not cjk and len(candidate.split()) < 3:
                 continue
             if cjk and len(keys(candidate)) < minimum:
+                continue
+            if cjk:
+                # A trailing discourse marker can acquire its predicate on the
+                # very next interim. Send the preceding clause on its own.
+                tail = _BREAK.split(candidate.rstrip("，,；;：:"))[-1].strip()
+                if re.fullmatch(r"(?:那么|所以|就是(?:说)?|然后|这个|那个|我{2,}|你{2,}|他{2,})[啊呃嗯呢]*", tail):
+                    continue
+            if previous and cjk and cut > common and not ends_with_sentence(candidate):
+                # Commas on a new ASR guess are speculative. Require a second
+                # observation of the words, including any numerical qualifier.
+                if delta(candidate, previous) is None:
+                    continue
+            if cjk and re.search(r"\d|不|无|没有|并非|否认", candidate) and delta(candidate, previous) is None:
                 continue
             if (not cjk and previous and cut == len(text) and cut > common + 1
                     and ends_with_sentence(candidate) and len(candidate.split()) > 5):
@@ -160,7 +209,8 @@ class Boundaries:
             if re.search(r"\d[.,]?$", candidate) and not text[cut:]:
                 continue
             if (_UNSAFE.search(candidate.rstrip(",，;；:："))
-                    or re.search(r"\b(?:enough|until|when|which|who|some|very|more|most|less|than|such)$", candidate, re.I)
+                    or (not opener and re.search(
+                        r"\b(?:enough|until|when|which|who|some|very|more|most|less|than|such)$", candidate, re.I))
                     or any(a < cut < b for a, b in spans)):
                 continue
             if not ends_with_sentence(candidate) and re.search(r"\b(?:Mr|Dr|Ms|Prof)\.?$", candidate):
@@ -177,6 +227,9 @@ class Continuation:
     fragment: str = ""
     correction: bool = False
     retry_terms: tuple[str, ...] = ()
+    carry: bool = False
+    compare_only: bool = False
+    split_word: bool = False
 
 
 @dataclass
@@ -188,6 +241,21 @@ class Spoken:
     pending: str = ""
     fragment: str = ""
     period: str = ""
+    completion: str = ""
+
+    def recoverable_piece(self, text):
+        """An edit before an in-flight clause cannot mark that clause as read.
+
+        Match only at the end of the previously completed source, never by
+        searching for a later repetition of the interrupted phrase.
+        """
+        if not self.fragment or not self.source or not self.pending:
+            return ""
+        piece = delta(self.source, self.pending)
+        if not piece or delta(self.source, text) is not None:
+            return ""
+        _, tail = revision(self.source, text)
+        return piece if delta(piece, tail) is not None else ""
 
     def confirmed(self, text):
         """Commit a withheld sentence stop only after checking the latest ASR boundary."""
@@ -257,7 +325,90 @@ def revision(old: str, new: str) -> tuple[str, str]:
     return fix, ""
 
 
-def without_echo(text: str, locked: str, fragment: str, *, preview=False) -> str:
+def overlaps_final(previous, candidate):
+    """Gemini can replay the last finalized words at the start of a new interim.
+
+    On ambiguity wait for the final, which can also confirm a genuine repetition.
+    """
+    if not previous or not candidate:
+        return False
+    if (not ends_with_sentence(previous) and previous[-1] == candidate[0]
+            and re.match(r"[\u3400-\u9fff]", candidate[0])):
+        return True
+    prev, curr = keys(previous)[-80:], keys(candidate)[:80]
+    return any(prev[-n:] == curr[:n] for n in range(min(len(prev), len(curr)), 3, -1))
+
+
+def correction_parts(fix, tail):
+    """Don't ask a single continuation to recover several clauses after a revision."""
+    parts = [(fix, True)] if fix and not filler_only(fix) else []
+    if tail:
+        # Keep a cut-off last sentence apart from any preceding complete utterance.
+        last = max((m.end() for m in re.finditer(r"[。！？!?]|\.(?=\s|$)", tail)), default=0)
+        if last and tail[last:].strip() and len(keys(tail[:last])) >= 4:
+            parts.extend([(tail[:last], False), (tail[last:].strip(), False)])
+        else:
+            parts.append((tail, False))
+    return parts
+
+
+def filler_only(fix):
+    """An isolated hesitation or discourse marker is never an audible correction."""
+    return bool(fix) and all(w in {"呃", "啊", "嗯", "哦", "呢", "嘛", "uh", "um"} for w in keys(fix))
+
+
+def may_compare(source, fix):
+    # Do not let the language model waive a change in quantity or polarity.
+    return not re.search(r"[\d%‰]|没有|不|否|未|无|非|不能|除非|禁止|\b(?:no|not|never|unless|without)\b|n['’]t\b",
+                         source + " " + fix, re.I)
+
+
+def unchanged_correction(locked, proposed):
+    """Only suppress a complete repeated clause. A short number or negation is significant."""
+    words = keys(proposed)
+    if len(words) < 3:
+        return False
+    return any(keys(part) == words for part in _BREAK.split(locked))
+
+
+def short_correction(locked, result):
+    """Avoid reading a long, unchanged lead-in twice in a factual correction."""
+    before = list(_TOKEN.finditer(locked))
+    after = list(_TOKEN.finditer(result))
+    if len(after) < 6:
+        return result
+    prefix = 0
+    for start in range(len(before)):
+        if start and not _BREAK.search(locked[before[start-1].end():before[start].start()]):
+            continue
+        shared = 0
+        for a, b in zip(before[start:], after):
+            if a.group().casefold() != b.group().casefold():
+                break
+            shared += 1
+        if shared > prefix:
+            prefix = shared
+    if 5 <= prefix < len(after):
+        return result[after[prefix].start():].rstrip(",，;；")
+    return result
+
+
+def carry_over(history, state):
+    """Context for a new row that starts midway through the preceding sentence."""
+    if history and not state.source:
+        src, target = history[-1]
+        if (src and target and not ends_with_sentence(src) and not ends_with_sentence(target)
+                and not _BREAK.search(src[-1:])):
+            return src[-120:], target[-160:]
+    return "", ""
+
+
+def broken_word(src, piece):
+    return bool(re.search(r"[\u3400-\u9fff]$", src)
+                and re.match(r"[\u3400-\u9fff][。？！?!，,]", piece))
+
+
+def without_echo(text: str, locked: str, fragment: str, *, preview=False, carry=False, split_word=False) -> str:
     """Suppress an echoed context before streaming even its first few words."""
     out = text.strip()
     for prefix in (locked, fragment):
@@ -269,6 +420,28 @@ def without_echo(text: str, locked: str, fragment: str, *, preview=False) -> str
             rest = out[len(prefix):]
             if not (prefix[-1].isascii() and prefix[-1].isalnum() and rest[0].isalnum() and rest[0].isascii()):
                 out = rest.strip()
+    if split_word and locked:
+        # A one-Hanzi tail followed by a stop can make the model say the
+        # preceding translated word twice. Keep a genuine repeated clause.
+        word = re.search(r"\b[A-Za-z]{4,}$", locked)
+        if word:
+            echo = re.match(re.escape(word.group()) + r"[.?!,]\s*", out, re.I)
+            if echo and out[echo.end():].strip():
+                out = out[echo.end():].lstrip()
+            elif preview and (echo or word.group().lower().startswith(out.lower())):
+                return ""
+            elif echo:
+                return out[echo.end()-1:].strip() or "."
+    if carry and locked:
+        # An ASR row can end inside a word. Strip only a verbatim replay
+        # of the preceding *unfinished* clause, never a short shared prefix.
+        tail = _BREAK.split(locked)[-1].strip()
+        if len(keys(tail)) >= 4:
+            if preview and tail.casefold().startswith(out.casefold()):
+                return ""
+            if (out[:len(tail)].casefold() == tail.casefold() and len(out) > len(tail)
+                    and out[len(tail)] in " ?!。！？,，."):
+                out = out[len(tail):].lstrip()
     # Common conjunctions continuing an unfinished clause should not start a new sentence.
     if locked.rstrip().endswith((",", ";", ":")) and re.match(
             r"^(?:And|But|Or|So|Because|Which|That|While|With|As|If|When|Where|Including|Since)\b", out):
@@ -277,7 +450,8 @@ def without_echo(text: str, locked: str, fragment: str, *, preview=False) -> str
 
 
 def readable(raw, step):
-    out = without_echo(raw, step.target, step.fragment, preview=True)
+    out = without_echo(raw, step.target, step.fragment, preview=True, carry=step.carry,
+                       split_word=step.split_word)
     # Wait for a following token before exposing a number or a partial English word.
     out = re.sub(r"[\w'’\-.,%]+$", "", out, flags=re.ASCII).rstrip()
     out = re.sub(r"\s+(?:to|in|the|an?|with|or|and|at|of|for)$", "", out, flags=re.I)
@@ -294,7 +468,12 @@ def includes_term(term, output):
         return False
     left = r"(?<![a-z0-9])" if expected[0].isascii() and expected[0].isalnum() else ""
     right = r"(?![a-z0-9])" if expected[-1].isascii() and expected[-1].isalnum() else ""
-    return bool(re.search(left + re.escape(expected) + right, _SPACE.sub(" ", output.casefold())))
+    forms = re.escape(expected)
+    # A plural of a multiword common noun isn't a missed term. Keep model
+    # numbers, acronyms, mixed-case names, and single-word codes strict.
+    if re.fullmatch(r"(?:[a-z]+ ){1,5}[a-z]{4,}", term) and not expected.endswith(("s", "x", "z")):
+        forms += "s?"
+    return bool(re.search(left + forms + right, _SPACE.sub(" ", output.casefold())))
 
 
 def missing_terms(hints, output):
@@ -308,11 +487,44 @@ class Session:
     latest: dict[int, tuple[int, str]] = field(default_factory=dict)
     sent: dict[int, tuple[float, str]] = field(default_factory=dict)
     terms: dict[str, TermHint] = field(default_factory=dict)
+    aliases: set[str] = field(default_factory=set)
+    last_final: tuple[int, str] = (0, "")
 
-    def preferred(self, hints):
-        # Promote previously used preferred matches for this meeting only.
-        return [TermHint(h.source, h.target, True, h.matched, h.accept)
-                if h.source in self.terms and self.terms[h.source].target == h.target else h for h in hints]
+    def align(self, state, text):
+        """ASR may retract a spoken, glossary-confirmed acronym after its full name.
+
+        Only bridge a deleted alias, never a conflicting replacement. Do not
+        align to a later occurrence of the same acronym in another sentence.
+        """
+        if not self.aliases or not state.source or state.fragment or delta(state.source, text) is not None:
+            return state
+        for m in re.finditer(r"(?:also called|also known as|abbreviated as|简称|又称)\s*"
+                             r"([A-Z][A-Z0-9-]{1,11})\b", state.source):
+            if m[1] not in self.aliases or not includes_term(m[1], state.target):
+                continue
+            tail = delta(state.source[:m.start(1)], text)
+            if not tail or not re.match(r"(?:is|are|was|were|has|have)\b|[是为]", tail, re.I):
+                continue
+            aligned = state.source[:m.start(1)] + state.source[m.end(1):]
+            if delta(aligned, text) is not None:
+                return Spoken(aligned, state.target, state.breaks, period=state.period)
+        return state
+
+    def preferred(self, hints, piece="", previous=""):
+        result = []
+        for hint in hints:
+            # For an explicit abbreviation after its full name, preserve the
+            # acronym. Repeating the translated name would erase the distinction.
+            alias = next((a for a in hint.matched if re.fullmatch(r"[A-Z][A-Z0-9-]{1,11}", a)
+                          and re.search(r"(?:also (?:called|known as)|abbreviated as|or|简称|又称)\s*"
+                                        + re.escape(a) + r"(?![A-Za-z0-9])", piece, re.I)), "")
+            if alias and includes_term(hint.target, previous):
+                result.append(TermHint(alias, alias, True, (alias,)))
+            elif hint.source in self.terms and self.terms[hint.source].target == hint.target:
+                result.append(TermHint(hint.source, hint.target, True, hint.matched, hint.accept))
+            else:
+                result.append(hint)
+        return result
 
     def remember(self, hints, out):
         # Only approved pairs that were actually used. Never derive a glossary
@@ -320,6 +532,8 @@ class Session:
         for hint in hints:
             if includes_term(hint.target, out):
                 self.terms[hint.source] = hint
+                if hint.source == hint.target and re.fullmatch(r"[A-Z][A-Z0-9-]{1,11}", hint.source):
+                    self.aliases.add(hint.source)
         if len(self.terms) > 256:
             self.terms.pop(next(iter(self.terms)))
 
@@ -338,7 +552,7 @@ class Session:
             return ""
         if last:
             addition = delta(last, stable)
-            if addition is None and not ends_with_sentence(stable):
+            if addition is None and not ends_with_sentence(stable) and delta(stable, old) is None:
                 return ""
             if addition is not None:
                 if not addition or (len(addition) < cfg.grow_chars and not ends_with_sentence(stable)):

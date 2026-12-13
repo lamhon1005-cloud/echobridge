@@ -221,7 +221,8 @@ def test_condition_and_qualifier_are_not_cut_early():
     b = ip.Boundaries(None, "en", "zh", "")
     assert b.stable("Whether we speak", "Whether we speak for ourselves or", 4) == ""
     assert b.stable("数据增加了", "数据增加了20万，", 4) == ""
-    assert b.stable("本周的销量", "本周的销量是200台左右，", 4).endswith("左右，")
+    assert not b.stable("本周的销量", "本周的销量是200台左右，", 4)
+    assert b.stable("本周的销量是200台左右", "本周的销量是200台左右，", 4).endswith("左右，")
 
 
 def test_unconfirmed_stop_can_become_comma_before_it_is_painted():
@@ -278,3 +279,125 @@ def test_deepseek_settings_roundtrip():
     finally:
         dialog.close()
         app.processEvents()
+
+
+def test_abbreviation_is_not_a_second_definition():
+    session = ip.Session(ip.Boundaries(None, "en", "zh", ""))
+    hint = TermHint("gross domestic product", "国内生产总值", True, ("GDP",))
+    terms = session.preferred([hint], "also called GDP,", "国内生产总值，")
+    assert terms[0].target == "GDP"
+    session.remember(terms, "又称GDP")
+    state = ip.Spoken("Gross domestic product, also called GDP,", "国内生产总值，又称GDP，")
+    revised = "Gross domestic product, also called is a measure of output."
+    assert ip.delta(session.align(state, revised).source, revised) == "is a measure of output."
+    changed = "Gross domestic product, also called GNP, is a measure."
+    assert ip.delta(session.align(state, changed).source, changed) is None
+
+
+def test_definitions_and_mixed_script_term_boundaries():
+    assert Term("B类", "Class B").found_in("B类500人")
+    assert not Term("API", "接口").found_in("CAPITAL")
+    assert not ip.includes_term("CAD", "decade")
+    assert ip.includes_term("CAD", "又称CAD。")
+    assert not ip.may_compare("The vote failed", "The vote did not pass.")
+    assert not ip.may_compare("增长百分之三", "增长3%")
+    assert not ip.may_compare("接受", "不接受")
+
+
+def test_filler_repair_and_repeated_clause():
+    assert ip.correction_parts("呃，", "市场保持稳定。") == [("市场保持稳定。", False)]
+    assert ip.unchanged_correction("Our sales went up, as planned.", "Our sales went up.")
+    assert not ip.unchanged_correction("Our sales went up.", "Our sales went down.")
+    assert not ip.unchanged_correction("We expect 20% growth.", "We expect 25% growth.")
+
+
+def test_hold_uncertain_interim_row_overlap_only():
+    assert ip.overlaps_final("最后请代表发言。", "请代表发言。下一项是")
+    assert ip.overlaps_final("接下来介绍新材", "材料的特点。")
+    assert not ip.overlaps_final("今年业绩良好。", "明年继续努力。")
+    assert not ip.overlaps_final("是的。", "是的，没错。")
+
+
+def test_prepositional_complement_waits_for_its_object():
+    b = ip.Boundaries(None, "en", "zh", "")
+    assert not b.stable("The leading supplier of energy", "The leading supplier of energy in", 4)
+    assert not b.stable("Our work helps people access", "Our work helps people access the", 4)
+
+
+def test_common_noun_plural_but_not_product_codes():
+    assert ip.includes_term("portfolio manager", "two portfolio managers")
+    assert not ip.includes_term("ABC", "ABCs")
+    assert not ip.includes_term("Model X", "Model XS")
+
+
+def test_cross_row_one_character_completion_is_not_a_second_word():
+    assert ip.broken_word("这里有什么价", "值？我们继续。")
+    assert ip.without_echo("Value? Let's continue.", "What is the value", "",
+                           carry=True, split_word=True) == "Let's continue."
+    assert ip.without_echo("Value? Let's continue.", "What is the value", "",
+                           carry=True) == "Value? Let's continue."
+
+
+def test_correction_keeps_the_changed_word():
+    assert ip.short_correction("They said the result would be flat.",
+                               "They said the result would be positive.") == "positive."
+    assert ip.short_correction("There were 40.", "14") == "14"
+
+
+def test_leave_unfinished_connectors_with_the_next_phrase():
+    b = ip.Boundaries(None, "zh", "en", "")
+    prev = "已售500台左右，那么呢，我们"
+    assert b.stable(prev, prev + "还有", 4) == "已售500台左右，"
+    assert not b.stable("所以呢，我我呃，", "所以呢，我我呃，刚才", 4)
+
+
+def test_release_confirmed_stop_before_next_request():
+    def observe(_progress):
+        assert visible(events)[-1] == "That is clear."
+        return "Let us go on."
+
+    eng, events = engine("That is clear.", observe)
+    deliver(eng, "这一点很清楚。", draft=True)
+    assert visible(events)[-1] == "That is clear"
+    deliver(eng, "这一点很清楚。我们继续。")
+    assert visible(events)[-1] == "That is clear. Let us go on."
+
+
+def test_earlier_revision_cannot_swallow_a_stream_in_progress():
+    final = "不过请注意，成本没有下降。下一项。"
+
+    def interrupted(progress):
+        progress("Costs have")
+        eng._interpreter.latest[1] = (3, final)
+        return "Costs have not fallen."
+
+    eng, events = engine("But please note,", interrupted, "But please note,", "Next item.")
+    deliver(eng, "但是请注意，", draft=True)
+    deliver(eng, "但是请注意，成本没有下降。", draft=True)
+    assert visible(events)[-1].endswith("Costs")
+    deliver(eng, final)
+    assert visible(events)[-1] == "But please note, Costs have not fallen. Next item."
+    prior = ip.Spoken("但是请注意，", "But please note,", pending="但是请注意，成本没有下降。", fragment="Costs")
+    assert not prior.recoverable_piece("不过请注意，成本下降了。成本没有下降。")
+
+
+def test_spoken_handoff_waits_for_final_then_releases(monkeypatch):
+    from echobridge.ui import overlay
+    clock = [100.]
+    monkeypatch.setattr(overlay, "monotonic", lambda: clock[0])
+    old = SimpleNamespace(seg_id=1, caption=("一", False, "One", False), final_painted_at=90.)
+    new = SimpleNamespace(seg_id=2, caption=("二", True, "…", True))
+    v = SimpleNamespace(_spoken={1: ()}, _flat=[old, new], _dst_raw={1: ("One", True)},
+                        isVisible=lambda: True, _history_hold=None, _fitting_rows=lambda r: r[-1:],
+                        _history_timer=SimpleNamespace(start=lambda ms: None, stop=lambda: None))
+    handoff = overlay.Overlay._spoken_handoff
+    assert handoff(v, [new]) == [old]
+    clock[0] += 1
+    old.final_painted_at = None
+    v._dst_raw[1] = ("One more", False)
+    assert handoff(v, [new]) == [old]
+    old.final_painted_at = clock[0]
+    clock[0] += 2
+    assert handoff(v, [new]) == [new]
+    new.caption = ("二", False, "Two", False)
+    assert handoff(v, [new]) is None

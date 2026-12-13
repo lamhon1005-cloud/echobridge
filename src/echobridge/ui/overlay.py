@@ -1781,7 +1781,10 @@ class Overlay(QWidget):
             if readable is not None:
                 target = [readable, target[-1]]
         self._note_displayed_translations(before)
-        if (uses_reading_first_mai_zh(self.cfg) or uses_caption_zh_audit(self.cfg)
+        spoken = self._spoken_handoff(target)
+        if spoken is not None:
+            target = spoken
+        elif (uses_reading_first_mai_zh(self.cfg) or uses_caption_zh_audit(self.cfg)
                 or uses_caption_en_audit(self.cfg)):
             target = self._fitting_rows(target)
             if self._defer_mai_final(before, target):
@@ -1825,6 +1828,37 @@ class Overlay(QWidget):
         for row in rows:
             if row.translation_shown_at is None and row.caption[2] not in ("", "…"):
                 row.translation_shown_at = monotonic()
+
+    def _spoken_handoff(self, target: list[SubtitleRow]) -> list[SubtitleRow] | None:
+        """Keep a pending source from evicting the last words of a spoken row."""
+        if (not self._spoken or not self.isVisible() or not target
+                or target[-1].caption[2] not in ("", "…")):
+            return None
+        last = next((r for r in reversed(self._flat) if r.caption[2] not in ("", "…")), None)
+        if last is None or last.seg_id not in self._spoken or last.seg_id >= target[-1].seg_id:
+            return None
+        # A readable preview is styled as final even when the engine still
+        # owes the rest. Use the actual event status, not the label's color.
+        now = monotonic()
+        if self._history_hold is None or self._history_hold[0] is not last:
+            self._history_hold = (last, now)
+        start = self._history_hold[1]
+        wait = start + HISTORY_WAIT_MS / 1000
+        draft = self._dst_raw.get(last.seg_id, ("", False))[1]
+        if draft:
+            release = wait
+        elif last.final_painted_at is None:
+            release = wait + 0.25
+        else:
+            release = min(last.final_painted_at + HISTORY_READ_MS / 1000,
+                          wait + HISTORY_READ_MS / 1000)
+        if release <= now:
+            # Keep the expired anchor until the next translation arrives.
+            self._history_timer.stop()
+            return self._fitting_rows(target)
+        self._history_timer.start(ceil((release - now) * 1000))
+        fitted = self._fitting_rows(target)
+        return fitted if last in fitted else self._fitting_rows([last])
 
     def _defer_mai_final(self, before: list[SubtitleRow], target: list[SubtitleRow]) -> bool:
         """A sealed source can still be waiting for its first complete translation."""
@@ -1943,8 +1977,8 @@ class Overlay(QWidget):
             return [latest]
         remaining = avail - self._row_height(latest)
         if remaining < 0:
-            if ((uses_reading_first_mai_zh(self.cfg) or uses_caption_zh_audit(self.cfg)
-                 or uses_caption_en_audit(self.cfg))
+            if ((latest.seg_id in self._spoken or uses_reading_first_mai_zh(self.cfg)
+                 or uses_caption_zh_audit(self.cfg) or uses_caption_en_audit(self.cfg))
                     and not latest.caption[3]
                     and latest.caption[2] and self._fit_full_final(latest, avail)):
                 return [latest]

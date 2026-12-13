@@ -265,7 +265,10 @@ def _contains(haystack: str, needle: str) -> bool:
     if not n:
         return False
     if _has_latin(n):
-        pattern = r"(?<![A-Za-z0-9])" + re.escape(n) + r"(?![A-Za-z0-9])"
+        # Mixed-script entries only require a boundary on the Latin edge.
+        left = "" if re.match(r"[\u3400-\u9fff]", n[0]) else r"(?<![A-Za-z0-9])"
+        right = "" if re.match(r"[\u3400-\u9fff]", n[-1]) else r"(?![A-Za-z0-9])"
+        pattern = left + re.escape(n) + right
         return re.search(pattern, h, re.I) is not None
     return n in h
 
