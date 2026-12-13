@@ -1113,6 +1113,7 @@ class Overlay(QWidget):
                        for row in self._blocks.get(ev.seg_id, ())):
                     self._draft_handoff.arm(ev.seg_id)
             paired_azure = self.cfg.asr.provider == "azure_translate" and ev.seg_id in self._dst_raw
+            self._spoken.sync_numbers(ev, self._dst_raw)
             self._src_raw[ev.seg_id] = (
                 ev.meta.get("spoken_source", ev.text),
                 # 占位（云端真 final 还没回来）压暗一档：随后会被改写

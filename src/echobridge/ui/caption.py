@@ -14,6 +14,7 @@ from ..capabilities import (
 )
 from ..config import AppConfig
 from ..events import Event
+from ..mt.numbers import numeric_only
 from ..subtitle import (caption_unit_sentences, chain_text, ends_with_sentence, group_pairs,
                         is_prefix_version, live_caption_units, same_phrase, single_caption_sentence)
 from .event_order import RowOrderGuard
@@ -25,10 +26,26 @@ _SPOKEN_UNIT = re.compile(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*|[\u3400-\u9fff
 class SpokenCaptions(dict):
     """Both windows use actual translation boundaries, never redistribute old words."""
 
+    def sync_numbers(self, event, targets):
+        patch = event.meta.get("spoken_numbers")
+        row = event.seg_id
+        if patch and row in self and row in targets:
+            old, new, breaks = patch
+            text, draft = targets[row]
+            if text == old and numeric_only(old, new):
+                targets[row] = (new, draft)
+                self[row] = breaks
+
     def accept(self, event, previous):
         breaks = event.meta.get("spoken_breaks")
-        if event.seg_id in self and (breaks is None or not event.text.startswith(previous)):
-            return False
+        if event.seg_id in self:
+            if breaks is None:
+                return False
+            if not event.text.startswith(previous):
+                patch = event.meta.get("spoken_numbers")
+                if (not patch or patch != (previous, event.text, breaks)
+                        or not numeric_only(previous, event.text)):
+                    return False
         if breaks is not None:
             self[event.seg_id] = breaks
         return True

@@ -37,6 +37,7 @@ from .mt.base import TranslationError
 from .mt.context import ContextScope, ContextSnapshot, ContextWindow
 from .mt.factory import build_translator
 from .mt.glossary import Glossary, GlossaryError, InjectionPlan, TermHint, plan_injection
+from .mt import numbers as spoken_numbers
 from .subtitle import (
     PHRASE_BREAK,
     PUNCT_MIN_CHARS,
@@ -2706,6 +2707,7 @@ class Engine:
         caption_previous: tuple[int, str] | None = None,
         speech_pause_ms: int = 0,
         spoken_breaks: tuple | None = None,
+        numeric_update: tuple | None = None,
     ) -> tuple[bool, str]:
         """发一条译文，返回 (是否受理, 理由码)。
 
@@ -2789,6 +2791,7 @@ class Engine:
                     # 草稿可截到句末，且 partial 不一定有独立 rev。展示端需要实际送译的文本。
                     "cover_text": source_text,
                     **({"spoken_breaks": spoken_breaks} if spoken_breaks is not None else {}),
+                    **({"spoken_numbers": numeric_update} if numeric_update else {}),
                     **({"speech_pause_ms": speech_pause_ms} if speech_pause_ms else {}),
                     # **界面按 `attach_rev` 判迟到**：受理那一刻正文到哪一版，
                     # 这条译文就挂在哪一版下。前缀版本 cover 旧、attach 新，
@@ -4191,7 +4194,10 @@ class Engine:
         """Only this MT consumer can extend the spoken record, including previews."""
         row, text, draft, queued, rev, seg = item[:6]
         session = self._interpreter
-        state = session.align(session.rows.setdefault(row, ip.Spoken()), text)
+        original = session.rows.setdefault(row, ip.Spoken())
+        state = spoken_numbers.revised(original, text, final=not draft)
+        number_change = state is not original
+        state = session.align(state, text)
         remaining = ip.delta(state.source, text)
         live_en = session.boundaries.fast_en and ip.english(text)
         live_zh = session.boundaries.fast_zh and bool(re.search(r"[\u3400-\u9fff]", text))
@@ -4203,7 +4209,7 @@ class Engine:
                     remaining = ip.delta(overlap, text)
                     if not remaining or len(ip.keys(remaining)) < 6:
                         return
-        if draft and remaining == "":
+        if draft and remaining == "" and not number_change:
             return
         line = self._book.get(row)
 
@@ -4221,6 +4227,17 @@ class Engine:
 
         if not current():
             return stale()
+        if number_change:
+            # Deliver the corrected prefix before requesting any new speech.
+            old = ip.join(original.target, original.fragment)
+            new = ip.join(state.target, state.fragment)
+            if old != new:
+                self._publish_translation_ex(
+                    row, new, rev, draft=True, timing_id=seg, source_text=text,
+                    preview_request="draft" if draft else "final", spoken_breaks=state.breaks,
+                    numeric_update=(old, new, state.breaks))
+            session.rows[row] = state
+            bench.note("mt_number_update", row=row, rev=rev, target_changed=old != new)
         breaks = state.layout(text)
         locked, _ = state.confirmed(text)
         correction = remaining is None or bool(state.fragment and ip.delta(state.pending, text) is None)
@@ -4312,6 +4329,8 @@ class Engine:
                     if step.retry_negative:
                         return
                     visible = ip.join(partial, chunk)
+                    if check_numbers and re.search(r"[0-9]", visible):
+                        return
                     if not visible.startswith(state.fragment) or ip.missing_terms(terms, visible):
                         return
                     ok, _ = self._publish_translation_ex(
@@ -4325,6 +4344,8 @@ class Engine:
                             first = now
 
                 fixed = "" if partial else ip.fixed_translation(piece, terms, cfg.target_lang)
+                check_numbers = (not partial and not fixed and bool(re.search(r"[0-9]", piece))
+                                 and not any(re.search(r"[0-9]", t.source + t.target) for t in terms))
                 for attempt in range(2):
                     if attempt:
                         step.retry_terms = tuple(h.target for h in missing)
@@ -4340,6 +4361,8 @@ class Engine:
                             read_timeout_s=3.5 if draft else min(8.0, cfg.timeout_s))
                         addition = ip.without_echo(raw, step.target, partial, carry=step.carry,
                                                    split_word=step.split_word)
+                    if check_numbers:
+                        addition = spoken_numbers.verify_translation(piece, addition)
                     result = ip.join(partial, addition)
                     lost_negative = step.negative and not ip.has_negative(result)
                     if (not correction and not lost_negative and state.pending == text and state.fragment
@@ -4402,6 +4425,7 @@ class Engine:
         for terms, result in used_terms:
             session.remember(terms, result)
         session.rows[row] = ip.Spoken(text, out, breaks, period=period, heard=heard)
+        session.number_views.pop(row, None)
         bench.note("mt_interpret", row=row, rev=rev, draft=draft, input_chars=count,
                    correction=correction, first_ms=round(((first or end)-queued)*1000))
         if not draft:
@@ -4849,6 +4873,8 @@ class Engine:
                 old_text = session.latest.get(ev.seg_id, (0, ""))[1]
                 candidate = session.observe(ev.seg_id, ev.meta.get("vid", 0), ev.text,
                                             self._clock(), self.cfg.interim, ev.kind == "partial")
+                if session.latest.get(ev.seg_id) == (ev.meta.get("vid", 0), ev.text):
+                    session.number_preview(ev.seg_id, ev.text, ev.kind == "final", ev.meta)
                 ev.meta["spoken_source"] = session.display_source(
                     ev.seg_id, old_text, ev.text, ev.kind == "final", candidate,
                     self.cfg.asr.provider == "gemini_transcribe")

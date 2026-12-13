@@ -7,6 +7,7 @@ from difflib import SequenceMatcher
 
 from ..subtitle import ends_with_sentence
 from .glossary import TermHint
+from . import numbers
 
 # Keep lexical boundaries and significant symbols. 15, 15.5, 150 and -15 differ.
 _TOKEN = re.compile(r"[+-]?\d+(?:[.,]\d+)*%?|[a-zA-Z]+(?:['’][a-zA-Z]+)*|[\w%‰°$€£¥+−]", re.UNICODE)
@@ -607,6 +608,27 @@ class Session:
     aliases: set[str] = field(default_factory=set)
     last_final: tuple[int, str] = (0, "")
     previews: dict[int, str] = field(default_factory=dict)
+    number_views: dict[int, tuple[Spoken, Spoken]] = field(default_factory=dict)
+
+    def number_preview(self, row, text, final, meta):
+        # The UI can update on the ASR event itself even while the MT writer
+        # is blocked in a network request. Its authoritative state stays local.
+        state = self.rows.get(row)
+        if not state:
+            return
+        owner, before = self.number_views.get(row, (state, state))
+        if owner is not state or (before is not state and before.pending != state.pending
+                                  and not numbers.numeric_only(before.pending, state.pending)):
+            self.number_views.pop(row, None)
+            before = state
+        updated = numbers.revised(before, text, final=final)
+        if updated is not before:
+            old = join(before.target, before.fragment)
+            new = join(updated.target, updated.fragment)
+            meta["spoken_numbers"] = (old, new, updated.breaks)
+            self.number_views[row] = state, updated
+        if final and updated is state:
+            self.number_views.pop(row, None)
 
     def display_source(self, row, previous, text, final, candidate, gemini):
         """Keep raw ASR events for timing and archival, stabilize only the reading surface."""
@@ -616,7 +638,7 @@ class Session:
         # back to a much shorter prefix. Await the next stable continuation.
         if final:
             self.previews.pop(row, None)
-        elif len(shown) < len(prior):
+        elif len(shown) < len(prior) and row not in self.number_views:
             return prior
         else:
             self.previews[row] = shown
@@ -624,6 +646,10 @@ class Session:
 
     def _source_prefix(self, row, previous, text, final, candidate, gemini):
         state = self.rows.get(row)
+        if row in self.number_views:
+            owner, view = self.number_views.get(row, (None, None))
+            if owner is state:
+                state = view
         if final:
             shown = text
         else:

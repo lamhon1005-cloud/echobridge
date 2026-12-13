@@ -108,13 +108,67 @@ def test_changed_fact_is_not_an_extension(a, b):
     assert ip.delta(a, b) is None
 
 
-def test_number_is_locked_even_if_asr_immediately_revises_it():
-    eng, events = engine("Sales rose by 50%,", "led by exports.")
+def test_number_revised_before_next_request_without_rewriting_words():
+    def next_clause(progress):
+        assert events[-1].text == "Sales rose by 15%,"
+        assert events[-1].meta["spoken_numbers"][:2] == ("Sales rose by 50%,", "Sales rose by 15%,")
+        return "led by exports."
+
+    eng, events = engine("Sales rose by 50%,", next_clause)
     deliver(eng, "销售增长50%，", draft=True)
     deliver(eng, "销售增长15%，主要来自出口。")
     assert [c[0] for c in eng._mt.calls] == ["销售增长50%，", "主要来自出口。"]
-    assert visible(events)[-1] == "Sales rose by 50%, led by exports."
-    assert eng._context[-1][0] == "销售增长50%，主要来自出口。"
+    assert events[-1].text == "Sales rose by 15%, led by exports."
+    assert eng._context[-1][0] == "销售增长15%，主要来自出口。"
+
+
+def test_number_only_revision_does_not_require_another_translation():
+    eng, events = engine("The index was at 38")
+    deliver(eng, "指数为38", draft=True)
+    deliver(eng, "指数为3800")
+    assert len(eng._mt.calls) == 1
+    assert events[-1].text == "The index was at 3800"
+
+
+def test_asr_number_patch_is_immediate_and_preserves_display_groups():
+    from echobridge.ui.caption import SpokenCaptions
+    prior = "US spending was 7.5%. "
+    t = "美国支出为7.5%。"
+    src = prior + "Orders rose."
+    dst = t + "订单上升。"
+    before = ((len(prior), len(t)),)
+    state = ip.Spoken(src, dst, before)
+    session = ip.Session(ip.Boundaries(None, "en", "zh", ""), rows={1: state})
+    event = Event("partial", 1, "US spending was 70%. Orders fell.")
+    session.number_preview(1, event.text, False, event.meta)
+    views = SpokenCaptions({1: before})
+    raw = {1: (dst, True)}
+    views.sync_numbers(event, raw)
+    assert raw[1] == ("美国支出为70%。订单上升。", True)
+    assert views[1] == ((len(prior)-1, len(t)-1),)
+    assert views.groups(1, src.replace("7.5", "70"), raw[1][0])[1] == ["美国支出为70%。", "订单上升。"]
+    assert state.target == dst
+    assert session.display_source(1, src, event.text, True, "", False) == src.replace("7.5", "70")
+    malformed = Event("partial", 1, event.text, meta={"spoken_numbers": (raw[1][0], "美国支出为70%。订单下降。", ())})
+    views.sync_numbers(malformed, raw)
+    assert raw[1][0].endswith("订单上升。")
+
+
+def test_numeric_alignment_protects_units_identifiers_repetitions_and_pending_digits():
+    from echobridge.mt import numbers
+    assert numbers.verify_translation("销售额下降了15.5%", "Sales fell by 51.5%") == "Sales fell by 15.5%"
+    assert numbers.verify_translation("1 hour", "60分钟") == "60分钟"
+    assert numbers.verify_translation("3 billion", "30亿") == "30亿"
+    assert numbers.verify_translation("Model A38", "型号 A39") == "型号 A39"
+    assert numbers.verify_translation("15% and 50%", "50%与15%") == "50%与15%"
+    old = ip.Spoken("指数从3300到3800，大概500点，约500点。", "From 3,300 to 3,800, about 500 points, around 500 points.")
+    new = numbers.revised(old, "指数从4300到3800，大概500点，约500点。", final=True)
+    assert new.target == old.target.replace("3,300", "4,300")
+    high_precision = numbers.revised(old, old.source.replace("3300", "4300.9876"), final=True)
+    assert high_precision.target == old.target.replace("3,300", "4,300.9876")
+    assert numbers.revised(old, "指数从4", final=False) is old
+    dup = ip.Spoken("Prices 50 and 50", "价格50")
+    assert numbers.revised(dup, "Prices 15 and 50", final=True).target == "价格50"
 
 
 def test_interrupted_stream_keeps_prefix_for_recovery():
