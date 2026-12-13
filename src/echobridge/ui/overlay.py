@@ -1114,7 +1114,7 @@ class Overlay(QWidget):
                     self._draft_handoff.arm(ev.seg_id)
             paired_azure = self.cfg.asr.provider == "azure_translate" and ev.seg_id in self._dst_raw
             self._src_raw[ev.seg_id] = (
-                ev.text,
+                ev.meta.get("spoken_source", ev.text),
                 # 占位（云端真 final 还没回来）压暗一档：随后会被改写
                 ev.kind == "final" and bool(ev.meta.get("placeholder")),
             )
@@ -1163,7 +1163,10 @@ class Overlay(QWidget):
                 return
             covered = ev.meta.get("cover_text")
             current = self._src_raw[ev.seg_id][0]
-            if covered and not self._translation_fits(covered, current):
+            # Spoken captions retain the first reading even when ASR revises
+            # cover_text. The revision ledger above and SpokenCaptions.accept
+            # below still enforce event order and append-only translation.
+            if covered and "spoken_breaks" not in ev.meta and not self._translation_fits(covered, current):
                 if (uses_local_mt(self.cfg) or self.cfg.asr.provider == "azure_translate"
                         or uses_live_caption_units(self.cfg)):
                     # 本地 MT / Azure / 按句块送译（腾讯、DeepSeek）：主面板这几条

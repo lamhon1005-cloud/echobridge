@@ -421,7 +421,20 @@ class Engine:
         # 断句阈值必须先于识别器定下来：云端的分段参数要跟本地 VAD 对齐，
         # 而本地阈值本身是看语种定的（中文 650 / 英文 1050）。
         self._resolve_silence()
-        self._asr = build_asr(self.cfg, on_error=self._on_asr_error)
+        meeting = (self.cfg.mt.provider == "deepseek" and self.cfg.mode == "interp"
+                   and self.cfg.deepseek.interpreter and self.cfg.deepseek.asr_terms
+                   and self.cfg.deepseek.glossary_path.strip()
+                   and self.cfg.asr.provider in ("gemini_transcribe", "azure_speech"))
+        if meeting:
+            self._build_glossary()
+        asr_cfg = self.cfg
+        if meeting and self._glossary:
+            field = "azure" if self.cfg.asr.provider == "azure_speech" else "gemini_transcribe"
+            section = getattr(self.cfg, field)
+            phrases = ip.recognition_terms(self._glossary, self._source_lang(), self.cfg.mt.target_lang,
+                                           self._term_domain, section.phrases)
+            asr_cfg = replace(self.cfg, **{field: replace(section, phrases=phrases)})
+        self._asr = build_asr(asr_cfg, on_error=self._on_asr_error)
         if hasattr(self._asr, "warmup"):
             self._asr.warmup()
         # 识别器可以给出自己的建议切分长度（Google 30s、百度/Azure 20s）
@@ -462,7 +475,8 @@ class Engine:
             self._provisional_on = False
         else:
             self._build_mt()
-        self._build_glossary()
+        if not meeting:
+            self._build_glossary()
         self._build_context()
 
     def _bind_asr_final(self, run: int | None = None) -> None:
@@ -2692,7 +2706,6 @@ class Engine:
         caption_previous: tuple[int, str] | None = None,
         speech_pause_ms: int = 0,
         spoken_breaks: tuple | None = None,
-        spoken_tail: tuple | None = None,
     ) -> tuple[bool, str]:
         """发一条译文，返回 (是否受理, 理由码)。
 
@@ -2776,7 +2789,6 @@ class Engine:
                     # 草稿可截到句末，且 partial 不一定有独立 rev。展示端需要实际送译的文本。
                     "cover_text": source_text,
                     **({"spoken_breaks": spoken_breaks} if spoken_breaks is not None else {}),
-                    **({"spoken_tail": spoken_tail} if spoken_tail is not None else {}),
                     **({"speech_pause_ms": speech_pause_ms} if speech_pause_ms else {}),
                     # **界面按 `attach_rev` 判迟到**：受理那一刻正文到哪一版，
                     # 这条译文就挂在哪一版下。前缀版本 cover 旧、attach 新，
@@ -4182,15 +4194,16 @@ class Engine:
         state = session.align(session.rows.setdefault(row, ip.Spoken()), text)
         remaining = ip.delta(state.source, text)
         live_en = session.boundaries.fast_en and ip.english(text)
-        tail_edit = None
-        if live_en and remaining is None:
-            prior = state.editable_prefix(text, self._clock())
-            if prior is not None:
-                keep = len(prior.target)
-                tail_edit = (keep, state.target[keep:])
-                state = prior
-                remaining = ip.delta(state.source, text)
-        if draft and (remaining == "" or (remaining is None and not live_en)):
+        live_zh = session.boundaries.fast_zh and bool(re.search(r"[\u3400-\u9fff]", text))
+        if draft and not state.source and live_zh and self.cfg.asr.provider == "gemini_transcribe":
+            last_row, last_text = session.last_final
+            if row == last_row + 1:
+                overlap = ip.overlap_prefix(last_text, text)
+                if overlap:
+                    remaining = ip.delta(overlap, text)
+                    if not remaining or len(ip.keys(remaining)) < 6:
+                        return
+        if draft and remaining == "":
             return
         line = self._book.get(row)
 
@@ -4212,61 +4225,54 @@ class Engine:
         locked, _ = state.confirmed(text)
         correction = remaining is None or bool(state.fragment and ip.delta(state.pending, text) is None)
         resume = ""
-        edits = [] if live_en else None
         if correction:
             previous = state.pending or state.source
-            if draft and (not live_en or ip.delta(text, previous) is not None):
+            if draft and (ip.delta(text, previous) is not None
+                          or not (live_en or (live_zh and ip.anchored_extension(previous, text)))):
                 return
-            # English recognizers can revise a word near the beginning of
-            # a minute-long row. A stable suffix must not wait for the final.
-            fix, remaining = ip.revision(previous, text, edits=edits)
-            if draft and not remaining and not fix:
+            # Reconcile ASR changes locally. The reader has already spoken this
+            # prefix, so never request an editorial response or repeat it.
+            remaining = ip.unspoken_tail(previous, text)
+            if draft and not remaining:
                 return
-            parts = ip.correction_parts(fix, remaining)
-            if live_en and fix and not remaining:
-                # A false start can be superseded by a new utterance with no
-                # shared anchor. Don't label the whole new speech a correction.
-                if ip.restarted(previous, text):
-                    parts = [(text, False)]
-                    remaining = text
-            resume = state.recoverable_piece(text)
+            parts = [remaining]
             if state.fragment:
-                # Keep the block opened by a preview, including when the
-                # recognizer changes that very phrase and we must correct it.
                 breaks = state.layout(state.pending)
-            if resume:
-                # A revision in an older clause interrupted this stream. Finish
-                # the unchanged phrase before adding a correction or new speech.
+                # Even an interrupted preview belongs to the original speech.
+                # Finish that piece from the original input, never its rewrite.
+                pending_piece = ip.delta(state.source, state.pending)
                 if state.completion:
                     locked = ip.join(locked, state.completion)
-                    resume = ""
+                elif pending_piece:
+                    resume = pending_piece
+                    parts.insert(0, resume)
                 else:
-                    parts.insert(0, (resume, False))
-            else:
-                locked = ip.join(locked, state.fragment)
-            if not fix and not remaining and ip.delta(text, previous):
-                locked += (" 【识别已撤回末段】" if self.cfg.mt.target_lang == "zh"
-                           else " [ASR withdrew the last part]")
+                    locked = ip.join(locked, state.fragment)
+            elif state.period and not ends_with_sentence(locked):
+                locked += state.period
         else:
-            parts = [(remaining, False)]
+            parts = [remaining]
         started = self._clock()
         # Release a confirmed stop on the still-visible block before waiting
         # for another network round trip. Keep its existing layout until words
         # arrive for the next block, even if that request fails or goes stale.
-        if not correction and not tail_edit and remaining and not state.fragment and locked != state.target:
+        if not correction and remaining and not state.fragment and locked != state.target:
             ok, _ = self._publish_translation_ex(
                 row, locked, rev, draft=True, timing_id=seg, source_text=text,
                 preview_request="draft" if draft else "final", spoken_breaks=state.breaks)
             if ok:
                 state.target, state.period = locked, ""
                 session.rows[row] = state
+        heard = state.heard or state.source
+        if correction and state.fragment and state.completion:
+            heard = ip.join(heard, ip.delta(state.source, state.pending) or "")
         out = locked
         count = 0
         first = None
         cfg = self.cfg.mt
         used_terms = []
         try:
-            for index, (piece, correcting) in enumerate(parts):
+            for index, piece in enumerate(parts):
                 if not piece:
                     continue
                 if not current():
@@ -4276,11 +4282,12 @@ class Engine:
                 src, dst = ip.carry_over(history, state) if not correction else ("", "")
                 step = ip.Continuation(
                     history[:-1] if dst else history,
-                    src or state.source[-180:], dst or out[-240:], partial, correcting,
+                    src or heard[-180:], dst or out[-240:], partial,
                     carry=bool(dst), split_word=ip.broken_word(src, piece),
+                    negative=live_zh and ip.negative_statement(piece),
                 )
                 plan = plan_injection(
-                    self._glossary, piece, src_lang=self._source_lang() or "auto",
+                    self._glossary, ip.term_text(piece), src_lang=self._source_lang() or "auto",
                     dst_lang=cfg.target_lang, domain=self._term_domain or None,
                     limit=max(1, min(32, int(cfg.glossary_limit or 8))),
                 )
@@ -4289,22 +4296,20 @@ class Engine:
                         plan, row=row, seg=seg, provider="deepseek", context_sent=len(step.history),
                         prepare_ms=(self._clock() - started) * 1000))
                 terms = session.preferred(plan.hints, piece, out[-120:])
-                if correcting and edits:
-                    step.edits = tuple(edits)
-                baseline = " ".join(a for a, _ in step.edits) if step.edits else state.source
-                step.compare_only = (correcting and not terms and not state.fragment
-                                     and ip.may_compare(baseline, piece))
                 last_emit = None
                 base = out
 
                 def progress(raw):
                     nonlocal last_emit, first
                     now = self._clock()
-                    if correction or tail_edit or (last_emit is not None and now-last_emit < 0.08):
+                    if correction or (last_emit is not None and now-last_emit < 0.08):
                         return
                     # Only release complete words. Never expose an unverified mandatory term.
                     chunk = ip.readable(raw, step)
-                    if not chunk or not current():
+                    if (not chunk or not current()
+                            or (step.negative and not ip.has_negative(ip.join(partial, chunk)))):
+                        return
+                    if step.retry_negative:
                         return
                     visible = ip.join(partial, chunk)
                     if not visible.startswith(state.fragment) or ip.missing_terms(terms, visible):
@@ -4319,36 +4324,42 @@ class Engine:
                         if first is None:
                             first = now
 
+                fixed = "" if partial else ip.fixed_translation(piece, terms, cfg.target_lang)
                 for attempt in range(2):
                     if attempt:
                         step.retry_terms = tuple(h.target for h in missing)
-                    with self._mt_gate_lock:
-                        self._usage.add_chars("deepseek", len(piece))
-                    count += len(piece)
-                    raw = self._mt.translate_stream(
-                        piece, step, terms=terms, on_progress=progress,
-                        read_timeout_s=3.5 if draft else min(8.0, cfg.timeout_s))
-                    addition = (ip.without_echo(raw, step.target, partial, carry=step.carry,
-                                                split_word=step.split_word)
-                                if not correcting else raw.strip())
+                    if fixed and not attempt:
+                        addition = fixed
+                        bench.note("mt_fixed_term", row=row, rev=rev)
+                    else:
+                        with self._mt_gate_lock:
+                            self._usage.add_chars("deepseek", len(piece))
+                        count += len(piece)
+                        raw = self._mt.translate_stream(
+                            piece, step, terms=terms, on_progress=progress,
+                            read_timeout_s=3.5 if draft else min(8.0, cfg.timeout_s))
+                        addition = ip.without_echo(raw, step.target, partial, carry=step.carry,
+                                                   split_word=step.split_word)
                     result = ip.join(partial, addition)
-                    if (not correction and state.pending == text and state.fragment
+                    lost_negative = step.negative and not ip.has_negative(result)
+                    if (not correction and not lost_negative and state.pending == text and state.fragment
                             and result.startswith(state.fragment) and not ip.missing_terms(terms, result)):
                         # Never publish a stale result directly. A later final
                         # must first match its exact interrupted source span.
                         state.completion = result
                     if not current():
                         return stale()
-                    if step.edits and result == "=" and ip.factual_edit(step.edits):
-                        result = "识别有变，请核对数字或否定"
-                    equivalent = correcting and (ip.unchanged_correction(out, result)
-                                                  or ((step.compare_only or bool(step.edits)) and result == "="))
-                    if equivalent:
-                        missing = []
-                        break
                     missing = ip.missing_terms(terms, result)
-                    if not missing or attempt or draft:
+                    if lost_negative and not attempt:
+                        step.retry_negative = True
+                        continue
+                    if not missing or attempt:
                         break
+                if lost_negative:
+                    bench.note("mt_negative_unconfirmed", row=row, rev=rev)
+                    if draft:
+                        return
+                    raise TranslationError("否定句未通过译文核对")
                 if not addition:
                     raise TranslationError("顺句翻译没有返回新增内容")
                 if missing:
@@ -4359,25 +4370,10 @@ class Engine:
                     bench.note("mt_term_miss", row=row, count=len(missing))
                 if not correction and not result.startswith(state.fragment):
                     raise TranslationError("顺句响应与已显示译文不一致")
-                if correcting:
-                    if equivalent:
-                        # The ASR changed wording but the spoken translation is still correct.
-                        if state.period and not ends_with_sentence(out):
-                            out += state.period
-                        elif not remaining and not ends_with_sentence(out) and result.endswith((".", "。", "?", "？")):
-                            out += result[-1]
-                        continue
-                    label = "更正" if cfg.target_lang == "zh" else "Correction"
-                    result = ip.short_correction(out, result)
-                    if step.edits and len(result) > 32:
-                        # Never truncate a fact mid-sentence or replay a whole
-                        # passage on the reading surface.
-                        bench.note("mt_long_correction", row=row, length=len(result))
-                        result = "识别有多处变更，请核对原文"
-                    result = f" 【{label} · {result}】 "
-                    out += result
-                else:
-                    out = ip.join(out, result)
+                if out.endswith((".", "。")) and result.startswith(out[-1]):
+                    result = result[1:].lstrip()
+                out = ip.join(out, result)
+                heard = ip.join(heard, piece)
                 if not missing:
                     used_terms.append((terms, result))
             out = out.strip()
@@ -4398,23 +4394,18 @@ class Engine:
             return stale()
         ok, reason = self._publish_translation_ex(
             row, out, rev, draft=draft, timing_id=seg, source_text=text,
-            accept_prefix=True, spoken_breaks=breaks, spoken_tail=tail_edit)
+            accept_prefix=True, spoken_breaks=breaks)
         if not ok:
             if not draft:
                 self._note_mt_suppressed(row, rev, out, reason=reason)
             return
         for terms, result in used_terms:
             session.remember(terms, result)
-        spoken = ip.Spoken(text, out, breaks, period=period)
-        if (draft and live_en and not tail_edit and not correction and out.startswith(locked)
-                and 0 < len(out) - len(locked) <= 8 and not any(t for t, _ in used_terms)
-                and ip.may_compare(remaining, out[len(locked):])):
-            spoken.editable = (state.source, locked, (first or end) + 2.0)
-        session.rows[row] = spoken
+        session.rows[row] = ip.Spoken(text, out, breaks, period=period, heard=heard)
         bench.note("mt_interpret", row=row, rev=rev, draft=draft, input_chars=count,
                    correction=correction, first_ms=round(((first or end)-queued)*1000))
         if not draft:
-            self._context.append((text, out))
+            self._context.append((heard, out))
             self._settle(seg, out)
 
     def _execute_mt(self, item: tuple, captioned: bool) -> None:
@@ -4855,17 +4846,28 @@ class Engine:
         candidate = ""
         if session and ev.kind in ("partial", "final"):
             with self._mt_gate_lock:
+                old_text = session.latest.get(ev.seg_id, (0, ""))[1]
                 candidate = session.observe(ev.seg_id, ev.meta.get("vid", 0), ev.text,
                                             self._clock(), self.cfg.interim, ev.kind == "partial")
+                ev.meta["spoken_source"] = session.display_source(
+                    ev.seg_id, old_text, ev.text, ev.kind == "final", candidate,
+                    self.cfg.asr.provider == "gemini_transcribe")
                 if self.cfg.asr.provider == "gemini_transcribe":
                     last_row, previous = session.last_final
                     if ev.kind == "final" and not ev.meta.get("placeholder") and ev.seg_id >= last_row:
                         session.last_final = (ev.seg_id, ev.text)
-                    elif candidate and ev.seg_id > last_row and ip.overlaps_final(previous, candidate):
-                        # A long interim may include the preceding final. Wait
-                        # on a short overlap, never on the entire growing row.
-                        if not ip.english(candidate) or len(ip.keys(candidate)) < 10:
-                            candidate = ""
+                    elif candidate and ev.seg_id > last_row:
+                        # Retain the full source for revision tracking. The MT
+                        # consumer skips only the replayed prefix on first use.
+                        overlap = ip.overlap_prefix(previous, candidate)
+                        if overlap:
+                            fresh = ip.delta(overlap, candidate)
+                            if ip.english(candidate):
+                                if len(ip.keys(candidate)) < 10:
+                                    candidate = ""
+                            elif (not session.boundaries.fast_zh or ev.seg_id != last_row + 1
+                                  or not fresh or len(ip.keys(fresh)) < 6):
+                                candidate = ""
         # 错误必须留痕：无窗口启动时这些提示只在上飘一下就没了，事后没法查。
         # 写进 logs/app.log（stdout 已被 _ensure_streams 重定向）。
         if ev.kind == "error":

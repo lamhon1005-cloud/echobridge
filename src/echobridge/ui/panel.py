@@ -1957,7 +1957,7 @@ class ControlPanel(QWidget):
                     self._draft_handoff.arm(ev.seg_id)
             paired_azure = self.cfg.asr.provider == "azure_translate" and ev.seg_id in self._dst_raw
             self._src_raw[ev.seg_id] = (
-                ev.text,
+                ev.meta.get("spoken_source", ev.text),
                 ev.kind == "final" and bool(ev.meta.get("placeholder")),
             )
             # 版本台账无条件维护：拦旧译、拦旧原文都靠它，不是测量口径。

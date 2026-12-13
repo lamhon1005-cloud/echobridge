@@ -849,8 +849,8 @@ class SettingsDialog(QDialog):
         self.ed_deepseek_key = QLineEdit()
         self.ed_deepseek_key.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("DeepSeek API Key", self.ed_deepseek_key)
-        self.chk_interpreter = QCheckBox("顺句口译，优先保留已显示译文")
-        self.chk_interpreter.setToolTip("按意群续译。英译中长句可分半句出译，识别回改时只允许微调刚显示的末尾，最多 8 个字符。较早的内容保留，必要时另加更正。")
+        self.chk_interpreter = QCheckBox("顺句口译，已显示译文只追加")
+        self.chk_interpreter.setToolTip("按意群续译。已出译部分以首次采用的原文为准，识别回改不会替换译文或插入提示。")
         form.addRow("", self.chk_interpreter)
         self.meeting_terms = QWidget()
         fields = QHBoxLayout(self.meeting_terms)
@@ -869,6 +869,11 @@ class SettingsDialog(QDialog):
         fields.addWidget(self.ed_domain)
         form.addRow("会议术语表", self.meeting_terms)
         self.chk_interpreter.toggled.connect(self.meeting_terms.setEnabled)
+        self.chk_asr_terms = QCheckBox("同时用会议术语辅助识别（Gemini / Azure Speech）")
+        self.chk_asr_terms.setToolTip("开启后会向 Gemini Transcribe 或 Azure Speech 发送当前方向和领域的术语原文及别名。"
+                                      "不发送译法或备注。其他识别模型仅在本机进行术语匹配。")
+        form.addRow("", self.chk_asr_terms)
+        self.chk_interpreter.toggled.connect(self.chk_asr_terms.setEnabled)
 
         row = QHBoxLayout()
         self.lab_mt = QLabel("")
@@ -1402,6 +1407,8 @@ class SettingsDialog(QDialog):
         self.ed_deepseek_key.setText(self.cfg.deepseek.api_key)
         self.chk_interpreter.setChecked(self.cfg.deepseek.interpreter)
         self.meeting_terms.setEnabled(self.cfg.deepseek.interpreter)
+        self.chk_asr_terms.setEnabled(self.cfg.deepseek.interpreter)
+        self.chk_asr_terms.setChecked(self.cfg.deepseek.asr_terms)
         self.ed_terms.setText(self.cfg.deepseek.glossary_path)
         self.ed_domain.setText(self.cfg.deepseek.glossary_domain)
         local = self.cfg.local_inference
@@ -1491,6 +1498,7 @@ class SettingsDialog(QDialog):
             if lab is not None:
                 lab.setVisible(mt == "baidu")
         self.chk_interpreter.setVisible(mt == "deepseek")
+        self.chk_asr_terms.setVisible(mt == "deepseek")
         self.meeting_terms.setVisible(mt == "deepseek")
         self.form_mt.labelForField(self.meeting_terms).setVisible(mt == "deepseek")
         self.ed_deepseek_key.setVisible(mt == "deepseek")
@@ -1770,6 +1778,7 @@ class SettingsDialog(QDialog):
 
         cfg.deepseek.api_key = self.ed_deepseek_key.text().strip()
         cfg.deepseek.interpreter = self.chk_interpreter.isChecked()
+        cfg.deepseek.asr_terms = self.chk_asr_terms.isChecked()
         cfg.deepseek.glossary_path = self.ed_terms.text().strip()
         cfg.deepseek.glossary_domain = self.ed_domain.text().strip()
         cfg.asr.local_model_root = self.ed_local_root.text().strip() or cfg.asr.local_model_root

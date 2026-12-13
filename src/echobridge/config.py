@@ -472,6 +472,7 @@ class UiConfig:
 class DeepSeekConfig:
     api_key: str = field(default="", repr=False)
     interpreter: bool = True
+    asr_terms: bool = False
     glossary_path: str = ""
     glossary_domain: str = ""
 

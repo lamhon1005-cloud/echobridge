@@ -114,11 +114,101 @@ def english_cuts(text, common, cuts):
             cuts.append(cut)
 
 
+_ZH_NEGATIVE = re.compile(
+    r"并非|并不|并未|从未|绝不|不再|不应|不得(?!不)|不需要|不允许|不能|不会|不是|不可能|没有|无法|未能|未曾|无需|无须")
+_ZH_QUESTION = re.compile(r"会不会|能不能|是不是|有没有|可不可以|应不应该|要不要|是否")
+_EN_NEGATIVE = re.compile(
+    r"\b(?:no|not|never|neither|nor|none|nothing|nobody|nowhere|cannot|without|unable|"
+    r"impossible|unlikely|lack\w*|fail\w*|refus\w*|absen\w*|prevent\w*|prohibit\w*|avoid\w*|"
+    r"unnecessary|free of|hardly|rarely|yet to)\b|n['’]t\b", re.I)
+
+
+def negative_statement(text):
+    words = _ZH_QUESTION.sub("", text)
+    return bool(_ZH_NEGATIVE.search(re.sub(r"不得不|不能不|不是不|不是没有办法", "", words)))
+
+
+def has_negative(text):
+    return bool(_EN_NEGATIVE.search(text))
+
+
+def chinese_cuts(text, stable, points, cuts):
+    """Wait for confirming words on the right of an unpunctuated clause."""
+    for m in re.finditer(
+            r"(?=大约|大概|约为|那么|然后|但这|可是|不过|其实|同时|因此|接下来|也就是说|换句话说|"
+            r"总的来说|接着|此外|另外|比如说|事实上|结果是|另一方面|相反|这[个些就]主要|这意味着|"
+            r"这说明|那[个些]主要|我相信|我认为|我觉得|大家知道|各位可以)"
+            r"|(?<=\d)[个万亿千百年月天元美金人次吨点%]{0,4}(?:左右|上下|以上|以下)"
+            r"|对吧|是吧|之后|以前|的时候|(?:完成|结束|实现|发生|打开|恢复|开始|回来|通过)了", stable):
+        cut = m.end()
+        before = _BREAK.split(text[:cut])[-1]
+        if (cut < 5 or cut > len(text)-2 or len(before) < 4 or (points and cut not in points)
+                or re.search(r"(?:如果|除非|只要|无论|不仅|从[^到至，。]{0,8}|(?:超过|不到|约为|接近))$", before)
+                or re.match(r"(?:的|吗|呢|到|至|和|或|以及)", text[cut:])):
+            continue
+        cuts.append(cut)
+    if not points:
+        return
+    # A repeated subject often starts the next clause before punctuation arrives.
+    # Also consider a new demonstrative topic, once its predicate has started.
+    for cut in sorted(points, reverse=True):
+        if cut < 9 or cut > len(stable) or cut > len(text)-4:
+            continue
+        prefix = _BREAK.split(text[:cut])[-1]
+        if len(prefix) < 9 or re.search(r"(?:从[^至到]{0,8}|如果|除非|不是说|因为|尽管|或|与|但|这|那|个|是|为|向|比)$", prefix):
+            continue
+        tail = text[cut:]
+        if (re.match(r"(?:这|那)(?:个|些)?(?:主要|就是|其实|已经|还是|属于|可能|还有|也是|说明)", tail)
+                or any(prefix[-14:].replace("的", "").endswith(tail[:n]) and cut+n in points
+                       for n in range(4, min(12, len(tail), len(prefix))+1)
+                       if re.fullmatch(r"[\u3400-\u9fff]+", tail[:n]))):
+            cuts.append(cut)
+            break
+
+
+def recognition_terms(glossary, src, dst, domain, existing):
+    """Source surfaces only. Respect manual phrases, direction, domain and required terms."""
+    phrases = list(existing or ())
+    seen = {s.strip().casefold() for s in phrases}
+    for term in sorted(glossary, key=lambda t: not t.mandatory):
+        if not term.matches_direction(src, dst) or not term.matches_domain(domain):
+            continue
+        for surface in term.surfaces:
+            if len(phrases) >= 1000:
+                return phrases
+            surface = surface.strip()
+            if surface and surface.casefold() not in seen:
+                phrases.append(surface)
+                seen.add(surface.casefold())
+    return phrases
+
+
+def fixed_translation(piece, terms, target_lang):
+    """A complete, unambiguous mandatory term needs no generative rewrite."""
+    if len(terms) != 1 or not terms[0].mandatory or target_lang not in ("zh", "en"):
+        return ""
+    hint = terms[0]
+    stem = piece.rstrip(".,!?;:，。！？；：")
+    if not any(term_text(stem).casefold() == term_text(name).casefold() for name in hint.matched):
+        return ""
+    before, after = ".,!?;:", "。，！？；："
+    if target_lang == "en":
+        before, after = after, before
+    marks = piece[len(stem):].translate(str.maketrans(before, after))
+    return hint.target if hint.target.endswith(tuple(after)) else hint.target + marks
+
+
+def term_text(text):
+    # ASR inserts spaces between Latin abbreviations and Hanzi, e.g. A 股.
+    return re.sub(r"(?<=[A-Za-z])\s+(?=[\u3400-\u9fff])|(?<=[\u3400-\u9fff])\s+(?=[A-Za-z])", "", text)
+
+
 class Boundaries:
     """Protect multi-word matches even if only the start of a term has arrived."""
 
     def __init__(self, glossary, src, dst, domain):
         self.fast_en = dst == "zh" and (src or "auto").lower().split("-")[0] in {"auto", "en"}
+        self.fast_zh = dst == "en" and (src or "auto").lower().split("-")[0] in {"auto", "zh"}
         self.starts = {}
         for term in glossary or ():
             if term.matches_direction(src, dst) and term.matches_domain(domain):
@@ -126,6 +216,29 @@ class Boundaries:
                     words = keys(name)
                     if len(words) > 1:
                         self.starts.setdefault(words[0], []).append(words)
+
+    def preview(self, previous, text):
+        """Show confirmed whole words, withholding an unfinished glossary entry."""
+        tokens = list(_TOKEN.finditer(text))
+        before = keys(previous)
+        count = 0
+        for m, old in zip(tokens, before):
+            if m.group().casefold() != old:
+                break
+            count += 1
+        if count and re.search(r"\d", tokens[count-1].group()):
+            count -= 1
+        if not count:
+            return ""
+        if self.starts:
+            words = [m.group().casefold() for m in tokens[:count]]
+            for pos, key in enumerate(words):
+                if any(len(term) > len(words)-pos and term[:len(words)-pos] == words[pos:]
+                       for term in self.starts.get(key, ())):
+                    count = pos
+                    break
+        end = tokens[count].start() if count < len(tokens) else len(text)
+        return text[:end].strip() if count else ""
 
     def stable(self, previous: str, text: str, minimum: int) -> str:
         # Require more evidence than a short, punctuated first ASR guess.
@@ -147,6 +260,8 @@ class Boundaries:
             # real word offsets rather than slicing a fixed number of Hanzi.
             from ..asr.zh_boundary import word_boundaries
             points = word_boundaries(text) or set()
+            if self.fast_zh:
+                chinese_cuts(text, stable, points, cuts)
             for m in re.finditer(r"时候|阶段|之前|之后|以来|期间|(?=非常|特别|主要是|可以|需要|应该|必须|可能|仍然|通常|正在)", stable):
                 before = _BREAK.split(text[:m.end()])[-1]
                 if (m.end() in points and m.end() <= len(text)-2 and m.end() >= 6
@@ -232,10 +347,19 @@ class Boundaries:
             if cjk and len(keys(candidate)) < minimum:
                 continue
             if cjk:
+                # A monosyllabic predicate can still acquire an initial character
+                # just as a tag question is punctuated. Wait for the next update.
+                if (self.fast_zh and re.search(
+                        r"(?:非常|特别|比较|相当)[\u3400-\u9fff][,，]\s*(?:对吧|是吧|对吗)[？?]?$", text)
+                        and cut > max(text.rfind("，"), text.rfind(","))):
+                    continue
+                if (self.fast_zh and cut > common and cut == len(text)
+                        and re.search(r"(?:这个|那个|这些|那些|这种|那种|一[个种]|这次|那次)[。.]$", candidate)):
+                    continue
                 # A trailing discourse marker can acquire its predicate on the
                 # very next interim. Send the preceding clause on its own.
                 tail = _BREAK.split(candidate.rstrip("，,；;：:"))[-1].strip()
-                if re.fullmatch(r"(?:那么|所以|就是(?:说)?|然后|这个|那个|我{2,}|你{2,}|他{2,})[啊呃嗯呢]*", tail):
+                if re.fullmatch(r"(?:那么|所以|那这个|那那个|就是(?:说)?|然后|这个|那个|我{2,}|你{2,}|他{2,})[啊呃嗯呢]*", tail):
                     continue
             if previous and cjk and cut > common and not ends_with_sentence(candidate):
                 # Commas on a new ASR guess are speculative. Require a second
@@ -261,7 +385,10 @@ class Boundaries:
                 continue
             if re.search(r"\d[.,]?$", candidate) and not text[cut:]:
                 continue
-            if (_UNSAFE.search(candidate.rstrip(",，;；:："))
+            # Sentence-final 的 followed by a new question is not an unfinished modifier.
+            closed = (self.fast_zh and candidate.endswith(("的，", "的,"))
+                      and negative_statement(candidate) and _ZH_QUESTION.match(text[cut:].lstrip()))
+            if ((not closed and _UNSAFE.search(candidate.rstrip(",，;；:：")))
                     or (not opener and re.search(
                         r"\b(?:enough|until|when|which|who|some|very|more|most|less|than|such)$", candidate, re.I))
                     or any(a < cut < b for a, b in spans)):
@@ -278,12 +405,11 @@ class Continuation:
     source: str
     target: str
     fragment: str = ""
-    correction: bool = False
     retry_terms: tuple[str, ...] = ()
     carry: bool = False
-    compare_only: bool = False
     split_word: bool = False
-    edits: tuple = ()
+    negative: bool = False
+    retry_negative: bool = False
 
 
 @dataclass
@@ -296,38 +422,8 @@ class Spoken:
     fragment: str = ""
     period: str = ""
     completion: str = ""
-    # Only the newest small draft can be replaced. Older display groups
-    # and terminology, numbers, and polarity stay locked.
-    editable: tuple[str, str, float] | None = None
-
-    def editable_prefix(self, text, now):
-        if not self.editable or self.fragment:
-            return None
-        source, target, deadline = self.editable
-        if now > deadline or len(self.target) - len(target) > 8:
-            return None
-        tail = delta(source, text)
-        if not tail or not english(tail) or len(keys(tail)) > 14:
-            return None
-        if not may_compare(self.source[len(source):], tail):
-            return None
-        # layout() will open the last group again if it begins at this boundary.
-        prior = self.breaks[:-1] if self.breaks and self.breaks[-1][1] == len(target) else self.breaks
-        return Spoken(source, target, prior)
-
-    def recoverable_piece(self, text):
-        """An edit before an in-flight clause cannot mark that clause as read.
-
-        Match only at the end of the previously completed source, never by
-        searching for a later repetition of the interrupted phrase.
-        """
-        if not self.fragment or not self.source or not self.pending:
-            return ""
-        piece = delta(self.source, self.pending)
-        if not piece or delta(self.source, text) is not None:
-            return ""
-        _, tail = revision(self.source, text)
-        return piece if delta(piece, tail) is not None else ""
+    # Keep the original spoken input separate from the current ASR alignment.
+    heard: str = ""
 
     def confirmed(self, text):
         """Commit a withheld sentence stop only after checking the latest ASR boundary."""
@@ -350,190 +446,62 @@ class Spoken:
         return self.breaks
 
 
-def restarted(old, new):
-    before, after = keys(old), keys(new)
-    if len(before) > 12 or len(after) < 5:
-        return False
-    match = SequenceMatcher(None, before, after, autojunk=False).find_longest_match()
-    return match.size < 2 and len(after) > len(before)
+def unspoken_tail(old, new):
+    """Map the end of already spoken source to the revised ASR transcript.
+
+    Use the final aligned token rather than re-translating any earlier edits.
+    A changed last word and following speech can form a single replace opcode.
+    """
+    a, b = keys(old), keys(new)
+    if not a:
+        return new
+    ops = SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    op, i, j, x, y = ops[-1]
+    tokens = list(_TOKEN.finditer(new))
+    if op == "insert":
+        return new[tokens[x].start():].strip()
+    if op != "replace":
+        return ""
+    if y-x <= j-i:
+        return ""
+    # Prefer a new sentence/phrase following a changed last token.
+    start = tokens[x].start()
+    end = next((m.end() for m in _BREAK.finditer(new, start) if m.end() <= tokens[-1].start()), None)
+    if end is not None:
+        return new[end:].strip()
+    if i and (j-i == 1 or english(new)):
+        return new[tokens[x+j-i].start():].strip()
+    return ""
 
 
-def _minor_english_change(a, b, op):
-    """Ignore restarts, repaired spacing and standalone discourse fillers."""
-    _, i, j, k, end = op
-    before, after = a[i:j], b[k:end]
-    if not may_compare(" ".join(before), " ".join(after)):
-        return False
-    if "".join(before) == "".join(after):
-        return True
-    if not before or not after:
-        words = before or after
-        stream, pos = (a, i) if before else (b, k)
-        if (words == stream[max(0, pos-len(words)):pos]
-                or words == stream[pos+len(words):pos+2*len(words)]):
-            return True
-        if " ".join(words) in {"uh", "um", "um uh", "you know", "i mean"}:
-            return True
+def anchored_extension(previous, text):
+    """Require a unique unchanged end of the spoken clause before resuming a revised draft."""
+    a, b = keys(previous), keys(text)
+    for n in range(min(len(a), 8), 2, -1):
+        matches = [i for i in range(len(b)-n+1) if b[i:i+n] == a[-n:]]
+        if matches:
+            return len(matches) == 1 and matches[0] + n < len(b)
     return False
 
 
-def factual_edit(edits):
-    facts = re.compile(r"[+-]?\d+(?:[.,]\d+)*%?|\b(?:no|not|never|without|unless|cannot)\b|n['’]t\b", re.I)
-    return any(facts.findall(a.lower()) != facts.findall(b.lower()) for a, b in edits)
+def speech_only(text):
+    """Discard editorial prefixes even if the provider invents one."""
+    return re.sub(r"^\s*(?:【|\[)?(?:correction\b|更正|勘误)\s*[·:：\-]\s*(.*?)\s*[】\]]?$",
+                  r"\1", text, flags=re.I | re.S)
 
 
-def _changed_spans(old, new, changes, covered_end):
-    """Pair nearby ASR edits with just enough context to distinguish meaning."""
-    a = list(_TOKEN.finditer(old))
-    b = list(_TOKEN.finditer(new))[:covered_end]
-    spans = []
-    for _, i, j, x, y in changes:
-        if spans and x - spans[-1][3] <= 3:
-            i, _, x, _ = spans.pop()
-        spans.append((i, j, x, y))
-
-    def extract(text, words, start, end):
-        if not words:
-            return ""
-        lo, hi = max(0, start-3), min(len(words), end+3)
-        return text[words[lo].start():words[hi-1].end()]
-
-    return [(extract(old, a, i, j), extract(new, b, x, y)) for i, j, x, y in spans]
-
-
-def revision(old: str, new: str, *, edits=None) -> tuple[str, str]:
-    """Localize confirmed revisions at clause boundaries, retaining any new tail."""
-    a, b = keys(old), keys(new)
-    ops = SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
-    changes = [op for op in ops
-               if op[0] != "equal" and not (op[0] == "insert" and op[1] == len(a))]
-    if changes and english(old) and english(new):
-        changes = [op for op in changes if not _minor_english_change(a, b, op)]
-        if not changes:
-            if ops[-1][0] == "insert" and ops[-1][1] == len(a):
-                return "", new[list(_TOKEN.finditer(new))[ops[-1][3]].start():].strip()
-            return "", ""
-    if not changes:
-        return "", ""
-    # If the recognizer retracts only an already read tail, don't replay the whole row.
-    if len(changes) == 1 and changes[0][0] == "delete" and changes[0][2] == len(a):
-        return "", ""
-    tokens = list(_TOKEN.finditer(new))
-    start, stop = changes[0][3], changes[-1][4]
-    left = tokens[start].start() if start < len(tokens) else len(new)
-    right = tokens[stop-1].end() if stop else 0
-    # A final changed number followed by new speech appears as one replace opcode.
-    if (len(changes) == 1 and start < len(b) and changes[0][1] == len(a)-1
-            and changes[0][0] == "replace" and a[-1][:1].isdigit() and b[start][:1].isdigit()):
-        end = tokens[start].end()
-        return new[left:end], new[end:].lstrip(" ,，;；。.!?！？")
-    # Do not ask for a retranslation of scattered clauses across an entire
-    # row. Show the model only paired contexts around each actual edit.
-    if edits is not None and len(a) >= 12 and ops[-1][0] in ("equal", "insert"):
-        limit = ops[-1][3] if ops[-1][0] == "insert" else len(b)
-        edits.extend(_changed_spans(old, new, changes, limit))
-        tail = new[tokens[limit].start():] if limit < len(b) else ""
-        return " … ".join(after for _, after in edits), tail
-    # Standalone numerical correction is readable without repeating the clause.
-    if len(changes) == 1 and stop == start+1 and changes[0][0] == "replace" and re.fullmatch(
-            r"[+-]?\d+(?:[.,]\d+)*%?", b[start]):
-        fix = new[left:right]
-    else:
-        left = max((m.end() for m in _BREAK.finditer(new) if m.end() <= left), default=0)
-        right = next((m.end() for m in _BREAK.finditer(new) if m.start() >= right and m.end() > left), len(new))
-        fix = new[left:right].strip()
-        # Widely separated edits should not bring all intervening clauses back.
-        if len(fix) > 100 and len(changes) > 1:
-            affected = []
-            for _, _, _, first, last in changes:
-                pos = tokens[first].start() if first < len(tokens) else len(new)
-                stop = tokens[last-1].end() if last > first else pos
-                lo = max((m.end() for m in _BREAK.finditer(new) if m.end() <= pos), default=0)
-                hi = next((m.end() for m in _BREAK.finditer(new) if m.start() >= stop), len(new))
-                if affected and lo <= affected[-1][1]:
-                    lo = affected.pop()[0]
-                affected.append((lo, hi))
-            fix = " … ".join(new[lo:hi].strip() for lo, hi in affected)
-    last = ops[-1]
-    if last[0] == "insert" and last[1] == len(a) and english(new):
-        # A punctuation-free fast passage may run for many seconds. The
-        # unspoken suffix must not be swallowed by the correction span.
-        tail_start = tokens[last[3]].start()
-        if right > tail_start:
-            fix = new[left:tail_start].strip()
-            right = tail_start
-    if last[0] == "insert" and last[1] == len(a):
-        right = max(right, tokens[last[3]].start())
-        return fix, new[right:].strip()
-    return fix, ""
-
-
-def overlaps_final(previous, candidate):
-    """Gemini can replay the last finalized words at the start of a new interim.
-
-    On ambiguity wait for the final, which can also confirm a genuine repetition.
-    """
+def overlap_prefix(previous, candidate):
+    """Gemini interims sometimes start with a replay of the preceding final."""
     if not previous or not candidate:
-        return False
+        return ""
+    prev, curr = keys(previous)[-80:], keys(candidate)[:80]
+    for n in range(min(len(prev), len(curr)), 3, -1):
+        if prev[-n:] == curr[:n]:
+            return candidate[:list(_TOKEN.finditer(candidate))[n-1].end()]
     if (not ends_with_sentence(previous) and previous[-1] == candidate[0]
             and re.match(r"[\u3400-\u9fff]", candidate[0])):
-        return True
-    prev, curr = keys(previous)[-80:], keys(candidate)[:80]
-    return any(prev[-n:] == curr[:n] for n in range(min(len(prev), len(curr)), 3, -1))
-
-
-def correction_parts(fix, tail):
-    """Don't ask a single continuation to recover several clauses after a revision."""
-    parts = [(fix, True)] if fix and not filler_only(fix) else []
-    if tail:
-        # Keep a cut-off last sentence apart from any preceding complete utterance.
-        last = max((m.end() for m in re.finditer(r"[。！？!?]|\.(?=\s|$)", tail)), default=0)
-        if last and tail[last:].strip() and len(keys(tail[:last])) >= 4:
-            parts.extend([(tail[:last], False), (tail[last:].strip(), False)])
-        else:
-            parts.append((tail, False))
-    return parts
-
-
-def filler_only(fix):
-    """An isolated hesitation or discourse marker is never an audible correction."""
-    return bool(fix) and all(w in {"呃", "啊", "嗯", "哦", "呢", "嘛", "uh", "um"} for w in keys(fix))
-
-
-def may_compare(source, fix):
-    # Do not let the language model waive a change in quantity or polarity.
-    return not re.search(r"[\d%‰]|没有|不|否|未|无|非|不能|除非|禁止|\b(?:no|not|never|unless|without)\b|n['’]t\b",
-                         source + " " + fix, re.I)
-
-
-def unchanged_correction(locked, proposed):
-    """Only suppress a complete repeated clause. A short number or negation is significant."""
-    words = keys(proposed)
-    if len(words) < 3:
-        return False
-    return any(keys(part) == words for part in _BREAK.split(locked))
-
-
-def short_correction(locked, result):
-    """Avoid reading a long, unchanged lead-in twice in a factual correction."""
-    before = list(_TOKEN.finditer(locked))
-    after = list(_TOKEN.finditer(result))
-    if len(after) < 6:
-        return result
-    prefix = 0
-    for start in range(len(before)):
-        if start and not _BREAK.search(locked[before[start-1].end():before[start].start()]):
-            continue
-        shared = 0
-        for a, b in zip(before[start:], after):
-            if a.group().casefold() != b.group().casefold():
-                break
-            shared += 1
-        if shared > prefix:
-            prefix = shared
-    if 5 <= prefix < len(after):
-        return result[after[prefix].start():].rstrip(",，;；")
-    return result
+        return candidate[0]
+    return ""
 
 
 def carry_over(history, state):
@@ -553,13 +521,19 @@ def broken_word(src, piece):
 
 def without_echo(text: str, locked: str, fragment: str, *, preview=False, carry=False, split_word=False) -> str:
     """Suppress an echoed context before streaming even its first few words."""
-    out = text.strip()
+    out = speech_only(text.strip())
+    if preview and re.fullmatch(r"[【\[]?(?:[Cc]orrection|更正|勘误)?[：:·\- ]*", out):
+        return ""
     for prefix in (locked, fragment):
         if not prefix:
             continue
-        if preview and prefix.startswith(out):
+        # English continuations may echo the lead-in with a lower-case initial.
+        ignore_case = len(prefix.split()) >= 3 and prefix.isascii()
+        expected = prefix.lower() if ignore_case else prefix
+        actual = out.lower() if ignore_case else out
+        if preview and expected.startswith(actual):
             return ""
-        if out.startswith(prefix) and (prefix == fragment or len(prefix) >= 4) and len(out) > len(prefix):
+        if actual.startswith(expected) and (prefix == fragment or len(prefix) >= 4) and len(out) > len(prefix):
             rest = out[len(prefix):]
             if not (prefix[-1].isascii() and prefix[-1].isalnum() and rest[0].isalnum() and rest[0].isascii()):
                 out = rest.strip()
@@ -632,6 +606,48 @@ class Session:
     terms: dict[str, TermHint] = field(default_factory=dict)
     aliases: set[str] = field(default_factory=set)
     last_final: tuple[int, str] = (0, "")
+    previews: dict[int, str] = field(default_factory=dict)
+
+    def display_source(self, row, previous, text, final, candidate, gemini):
+        """Keep raw ASR events for timing and archival, stabilize only the reading surface."""
+        shown = self._source_prefix(row, previous, text, final, candidate, gemini)
+        prior = self.previews.get(row, "")
+        # A temporary prefix disagreement must not clear the line or roll it
+        # back to a much shorter prefix. Await the next stable continuation.
+        if final:
+            self.previews.pop(row, None)
+        elif len(shown) < len(prior):
+            return prior
+        else:
+            self.previews[row] = shown
+        return shown
+
+    def _source_prefix(self, row, previous, text, final, candidate, gemini):
+        state = self.rows.get(row)
+        if final:
+            shown = text
+        else:
+            shown = self.boundaries.preview(previous, text)
+            if candidate and len(candidate) > len(shown):
+                shown = candidate
+        if not state or not state.source:
+            if gemini and not final and self.boundaries.fast_zh and row == self.last_final[0]+1:
+                overlap = overlap_prefix(self.last_final[1], shown)
+                if overlap:
+                    shown = delta(overlap, shown) or ""
+            return shown
+        locked = state.heard or state.source
+        if not shown or delta(shown, state.source) is not None:
+            return locked
+        span = covered(state.source, shown)
+        if span:
+            # Preserve the speaker's first wording and any confirmed punctuation.
+            end, start = span
+            gap = shown[end:start].strip() if not _BREAK.search(locked[-1:]) else ""
+            return join(locked + gap, shown[start:])
+        if not final and not anchored_extension(state.source, shown):
+            return locked
+        return join(locked, unspoken_tail(state.source, shown))
 
     def align(self, state, text):
         """ASR may retract a spoken, glossary-confirmed acronym after its full name.
@@ -650,7 +666,7 @@ class Session:
                 continue
             aligned = state.source[:m.start(1)] + state.source[m.end(1):]
             if delta(aligned, text) is not None:
-                return Spoken(aligned, state.target, state.breaks, period=state.period)
+                return Spoken(aligned, state.target, state.breaks, period=state.period, heard=state.heard or state.source)
         return state
 
     def preferred(self, hints, piece="", previous=""):
@@ -713,7 +729,8 @@ class Session:
             return ""
         if last:
             addition = delta(last, stable)
-            if addition is None and not ends_with_sentence(stable) and delta(stable, old) is None:
+            if (addition is None and (self.boundaries.fast_zh or not ends_with_sentence(stable))
+                    and delta(stable, old) is None):
                 return ""
             if addition is not None:
                 if not addition or (len(addition) < cfg.grow_chars and not ends_with_sentence(stable)):

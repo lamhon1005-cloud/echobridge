@@ -108,12 +108,13 @@ def test_changed_fact_is_not_an_extension(a, b):
     assert ip.delta(a, b) is None
 
 
-def test_correct_local_number_then_continue():
-    eng, events = engine("Sales rose by 50%,", "15%", "led by exports.")
+def test_number_is_locked_even_if_asr_immediately_revises_it():
+    eng, events = engine("Sales rose by 50%,", "led by exports.")
     deliver(eng, "销售增长50%，", draft=True)
     deliver(eng, "销售增长15%，主要来自出口。")
-    assert [c[0] for c in eng._mt.calls] == ["销售增长50%，", "15%", "主要来自出口。"]
-    assert visible(events)[-1] == "Sales rose by 50%, 【Correction · 15%】 led by exports."
+    assert [c[0] for c in eng._mt.calls] == ["销售增长50%，", "主要来自出口。"]
+    assert visible(events)[-1] == "Sales rose by 50%, led by exports."
+    assert eng._context[-1][0] == "销售增长50%，主要来自出口。"
 
 
 def test_interrupted_stream_keeps_prefix_for_recovery():
@@ -196,7 +197,7 @@ def test_two_windows_keep_words_and_group_boundaries():
             v.apply_event(Event("final", 1, "销售增长15%。出口增长。", meta={"vid": 2, "rev": 1}))
             v._flush_dirty()
             assert v._dst_raw[1][0] == first
-            full = first + " 【Correction · 15%】 Exports rose."
+            full = first + " Exports rose."
             v.apply_event(Event("translation", 1, full, meta={"seq": 3, "rev": 1,
                           "spoken_breaks": ((8, len(first)),)}))
             v.apply_event(Event("translation", 1, "rewrite", meta={"seq": 4, "rev": 1, "spoken_breaks": ()}))
@@ -267,11 +268,14 @@ def test_deepseek_settings_roundtrip():
         dialog._refresh_visibility()
         assert not dialog.meeting_terms.isHidden()
         assert dialog.chk_interpreter.isChecked()
+        assert not dialog.chk_asr_terms.isChecked()
+        dialog.chk_asr_terms.setChecked(True)
         dialog.ed_terms.setText("terms.csv")
         dialog.ed_domain.setText("energy")
         dialog.chk_interpreter.setChecked(False)
         assert not dialog.meeting_terms.isEnabled()
         dialog._collect(cfg)
+        assert cfg.deepseek.asr_terms
         assert not cfg.deepseek.interpreter
         assert cfg.deepseek.glossary_domain == "energy"
         assert cfg.deepseek.glossary_path == "terms.csv"
@@ -299,23 +303,18 @@ def test_definitions_and_mixed_script_term_boundaries():
     assert not Term("API", "接口").found_in("CAPITAL")
     assert not ip.includes_term("CAD", "decade")
     assert ip.includes_term("CAD", "又称CAD。")
-    assert not ip.may_compare("The vote failed", "The vote did not pass.")
-    assert not ip.may_compare("增长百分之三", "增长3%")
-    assert not ip.may_compare("接受", "不接受")
 
 
-def test_filler_repair_and_repeated_clause():
-    assert ip.correction_parts("呃，", "市场保持稳定。") == [("市场保持稳定。", False)]
-    assert ip.unchanged_correction("Our sales went up, as planned.", "Our sales went up.")
-    assert not ip.unchanged_correction("Our sales went up.", "Our sales went down.")
-    assert not ip.unchanged_correction("We expect 20% growth.", "We expect 25% growth.")
+def test_revised_filler_and_real_repeated_clause():
+    assert ip.unspoken_tail("但是请注意。", "不过请注意。请注意。") == "请注意。"
+    assert ip.unspoken_tail("We made a decision.", "We, um, made a decision.") == ""
 
 
 def test_hold_uncertain_interim_row_overlap_only():
-    assert ip.overlaps_final("最后请代表发言。", "请代表发言。下一项是")
-    assert ip.overlaps_final("接下来介绍新材", "材料的特点。")
-    assert not ip.overlaps_final("今年业绩良好。", "明年继续努力。")
-    assert not ip.overlaps_final("是的。", "是的，没错。")
+    assert ip.overlap_prefix("最后请代表发言。", "请代表发言。下一项是")
+    assert ip.overlap_prefix("接下来介绍新材", "材料的特点。")
+    assert not ip.overlap_prefix("今年业绩良好。", "明年继续努力。")
+    assert not ip.overlap_prefix("是的。", "是的，没错。")
 
 
 def test_prepositional_complement_waits_for_its_object():
@@ -338,10 +337,9 @@ def test_cross_row_one_character_completion_is_not_a_second_word():
                            carry=True) == "Value? Let's continue."
 
 
-def test_correction_keeps_the_changed_word():
-    assert ip.short_correction("They said the result would be flat.",
-                               "They said the result would be positive.") == "positive."
-    assert ip.short_correction("There were 40.", "14") == "14"
+def test_replaced_last_word_does_not_swallow_next_clause():
+    assert ip.unspoken_tail("They were up", "They were down. Exports fell.") == "Exports fell."
+    assert ip.unspoken_tail("They were up", "They were down and prices fell") == "and prices fell"
 
 
 def test_leave_unfinished_connectors_with_the_next_phrase():
@@ -367,18 +365,16 @@ def test_earlier_revision_cannot_swallow_a_stream_in_progress():
     final = "不过请注意，成本没有下降。下一项。"
 
     def interrupted(progress):
-        progress("Costs have")
+        progress("Costs have not fallen yet")
         eng._interpreter.latest[1] = (3, final)
         return "Costs have not fallen."
 
-    eng, events = engine("But please note,", interrupted, "But please note,", "Next item.")
+    eng, events = engine("But please note,", interrupted, "Next item.")
     deliver(eng, "但是请注意，", draft=True)
     deliver(eng, "但是请注意，成本没有下降。", draft=True)
-    assert visible(events)[-1].endswith("Costs")
+    assert visible(events)[-1].endswith("Costs have not fallen")
     deliver(eng, final)
     assert visible(events)[-1] == "But please note, Costs have not fallen. Next item."
-    prior = ip.Spoken("但是请注意，", "But please note,", pending="但是请注意，成本没有下降。", fragment="Costs")
-    assert not prior.recoverable_piece("不过请注意，成本下降了。成本没有下降。")
 
 
 def test_spoken_handoff_waits_for_final_then_releases(monkeypatch):
@@ -420,42 +416,30 @@ def test_english_revision_does_not_wait_for_a_row_final():
     assert eng._mt.calls[-1][0] == "We spoke several times later."
 
 
-def test_replace_only_recent_small_tail_and_only_once():
+def test_no_tail_edit_even_for_a_one_word_revision():
     from echobridge.ui.caption import SpokenCaptions
-    eng, events = engine("今天讨论市场。", "需求很高", "需求强劲，供应有限。", src="en")
+    eng, events = engine("今天讨论市场。", "需求很高", "而供应有限。", src="en")
     deliver(eng, "Today we discuss markets.", draft=True)
     deliver(eng, "Today we discuss markets. Demand is high", draft=True)
     deliver(eng, "Today we discuss markets. Demand is strong and supply is limited.", draft=True)
-    assert events[-1].text == "今天讨论市场。需求强劲，供应有限"
-    assert events[-1].meta["spoken_tail"] == (7, "需求很高")
+    assert visible(events)[-1] == "今天讨论市场。需求很高而供应有限"
+    assert eng._mt.calls[-1][0] == "and supply is limited."
     captions = SpokenCaptions()
-    last = ""
-    for event in events:
-        if event.kind == "draft_translation":
-            assert captions.accept(event, last)
-            last = event.text
-    assert not captions.accept(events[-1], "开头不同，词也不同。")
-    assert eng._interpreter.rows[1].editable is None
-
-
-def test_edits_protect_numbers_negative_and_expired_words():
-    state = ip.Spoken("Orders grew", "订单增长", editable=("", "", 2.0))
-    assert state.editable_prefix("Orders fell", 2.5) is None
-    assert state.editable_prefix("Orders did not grow", 1.0) is None
-    assert state.editable_prefix("Orders rose by 20%", 1.0) is None
-    assert ip.revision("The price is 30 today", "The price is 40 today and orders rose.") == ("40", "and orders rose.")
+    captions[1] = ()
+    rewrite = Event("draft_translation", 1, "修改", meta={"spoken_breaks": (), "spoken_tail": (0, "原文")})
+    assert not captions.accept(rewrite, "原文")
+    assert ip.unspoken_tail("The price is 30 today", "The price is 40 today and orders rose.") == "and orders rose."
 
 
 def test_scattered_changes_are_local_and_exclude_unspoken_tail():
     old = "The first estimate was wrong. The team kept working throughout the summer. Demand grew sharply."
     new = "The first estimate was right. The team kept working throughout the summer. Demand fell sharply. Next slide."
-    edits = []
-    fix, rest = ip.revision(old, new, edits=edits)
-    assert rest == "Next slide."
-    assert len(edits) == 2 and "throughout" not in fix and "Next slide" not in fix
-    assert not ip.factual_edit(edits)
-    assert ip.factual_edit([("the price was 5%", "the price was 7%")])
-    assert ip.factual_edit([("we approved", "we did not approve")])
+    assert ip.unspoken_tail(old, new) == "Next slide."
+    eng, events = engine("今天报告结果。", "下一页。", src="en")
+    deliver(eng, old, draft=True)
+    deliver(eng, new)
+    assert visible(events)[-1] == "今天报告结果。下一页。"
+    assert [c[0] for c in eng._mt.calls] == [old, "Next slide."]
 
 
 def test_percentage_subject_and_unfinished_quantifiers_wait():
@@ -464,3 +448,85 @@ def test_percentage_subject_and_unfinished_quantifiers_wait():
                               ("We still have a little", " bit"),
                               ("This is important for any", " business")]:
         assert b.stable(prefix, prefix + following, 4) != prefix
+
+
+def test_revised_chinese_lead_in_can_continue_before_final():
+    eng, events = engine("Please note,", "sales rose.")
+    deliver(eng, "但是请大家注意，", draft=True)
+    deliver(eng, "不过请大家注意，销售额上升。", draft=True)
+    assert visible(events)[-1] == "Please note, sales rose"
+    assert eng._mt.calls[-1][0] == "销售额上升。"
+    assert ip.unspoken_tail("但是请大家注意", "不过请大家注意销售额上升") == "销售额上升"
+    assert not ip.anchored_extension("请大家注意", "请大家注意请大家注意下一项")
+
+
+def test_no_editorial_labels_or_retraction_in_spoken_text():
+    eng, events = engine("我们读到这里。", "更正：请继续。", src="en")
+    deliver(eng, "Orders rose.", draft=True)
+    deliver(eng, "Orders fell. Please continue.")
+    assert visible(events)[-1] == "我们读到这里。请继续。"
+    assert ip.speech_only("Correction: The amount is 50.") == "The amount is 50."
+    assert ip.speech_only("A market correction.") == "A market correction."
+    eng, events = engine("Demand grew again.")
+    deliver(eng, "需求再次增长", draft=True)
+    deliver(eng, "需求再次")
+    assert "withdrew" not in visible(events)[-1]
+
+
+def test_omitted_negative_is_retried_before_it_can_be_read():
+    eng, events = engine("Will costs rise?", "The problem will not disappear. Will costs rise?")
+    deliver(eng, "问题不会消失，会不会涨价？")
+    assert eng._mt.calls[-1][1].retry_negative
+    assert all("not" in t for t in visible(events))
+    assert not ip.negative_statement("会不会增长？有没有风险？是不是明天？")
+    assert ip.negative_statement("成本并没有下降，能不能继续？")
+
+
+def test_zh_boundary_before_new_question_and_after_range():
+    b = ip.Boundaries(None, "zh", "en", "")
+    lead = "风险不是自动消失的，"
+    assert b.stable(lead, lead + "会不会增加", 4) == lead
+    assert not b.stable(lead, lead + "相关数据", 4)
+    base = "本次销售额的回落"
+    assert b.stable(base + "大概", base + "大概有三成", 4) == base
+
+
+def test_gemini_replay_releases_new_speech_before_final():
+    eng, events = engine("We will start with prices.", "Sales are next.")
+    eng._interpreter.last_final = (1, "感谢发言人介绍。")
+    deliver(eng, "发言人介绍。我们先谈价格。", row=2, draft=True)
+    deliver(eng, "我们先谈价格。下面谈销量。", row=2)
+    assert [c[0] for c in eng._mt.calls] == ["我们先谈价格。", "下面谈销量。"]
+    assert visible(events)[-1] == "We will start with prices. Sales are next."
+
+def test_tag_question_cannot_release_speculative_one_character_predicate():
+    b = ip.Boundaries(None, "zh", "en", "")
+    t = "我们整体的表现非常好，对吧"
+    assert "非常好" not in b.stable(t, t + "？", 4)
+
+def test_hints_and_source_lock_are_directional_and_keep_technical_terms_whole():
+    glossary = Glossary([Term("heart failure", "心衰", "en", "zh", domain="clinical", mandatory=True),
+                         Term("GDP", "国内生产总值", "en", "zh", domain="markets"),
+                         Term("经济", "economy", "zh", "en")])
+    original = ["WHO"]
+    assert ip.recognition_terms(glossary, "en", "zh", "clinical", original) == ["WHO", "heart failure"]
+    assert original == ["WHO"]
+    b = ip.Boundaries(glossary, "en", "zh", "clinical")
+    assert b.preview("We treat heart", "We treat heart failure") == "We treat"
+    assert b.preview("We treat heart failure", "We treat heart failure today") == "We treat heart failure"
+    assert ip.term_text("今日 A 股") == "今日A股"
+    s = ip.Session(b)
+    s.rows[1] = ip.Spoken("Prices rose.", "价格上涨。")
+    assert s.display_source(1, "", "Prices fell. Costs rose.", True, "", False) == "Prices rose. Costs rose."
+
+
+def test_standalone_mandatory_term_uses_the_approved_entry_once():
+    term = Term("annual return", "年回报率", "en", "zh", mandatory=True)
+    eng, events = engine("在上升。", src="en")
+    eng._glossary = Glossary([term])
+    deliver(eng, "Annual return,", draft=True)
+    deliver(eng, "Annual return, is rising.")
+    assert visible(events)[-1] == "年回报率，在上升。"
+    assert [c[0] for c in eng._mt.calls] == ["is rising."]
+    hint = TermHint("annual return", "年回报率", False, ("annual return",))
+    assert not ip.fixed_translation("annual return", [hint], "zh")
