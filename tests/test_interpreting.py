@@ -527,6 +527,37 @@ def test_no_editorial_labels_or_retraction_in_spoken_text():
     assert "withdrew" not in visible(events)[-1]
 
 
+def test_gemini_revised_last_word_does_not_block_the_following_clauses():
+    eng, events = engine("We discussed the west zone,", "orders have grown.", "Let's continue.")
+    old = "我们刚才谈到西区，"
+    new = "我们刚才谈到 C 区, 订单增加了。"
+    deliver(eng, old, draft=True)
+    assert eng._interpreter.display_source(1, old, new, False, new, True) == old + "订单增加了。"
+    deliver(eng, new, draft=True)
+    assert visible(events)[-1] == "We discussed the west zone, orders have grown"
+    deliver(eng, new + "请继续。")
+    assert [c[0] for c in eng._mt.calls] == [old, "订单增加了。", "请继续。"]
+    assert eng._interpreter.rows[1].heard == old + "订单增加了。请继续。"
+
+
+@pytest.mark.parametrize("before,after", [
+    ("今天我们讨论西区，", "今天我们讨论 C 区的情况。"),
+    ("今天我们讨论西区", "今天我们讨论 C 区, 还有东区。"),
+    ("项目总预算是 30 万，", "项目总预算是 40 万，成本很高。"),
+    ("项目总预算是三万，", "项目总预算是四万，成本很高。"),
+    ("请看西区，", "请看 C 区, 再讨论西区。"),
+    ("今天我们讨论西区，", "大家开始讨论西区，今天我们讨论西区。"),
+])
+def test_revised_word_alignment_requires_common_prefix_and_matching_break(before, after):
+    assert ip.revised_clause_span(before, after) is None
+
+
+def test_revised_end_preserves_actual_repeat_in_following_sentence():
+    text = "我们讨论 C 区, 再讨论西区。"
+    _, start = ip.revised_clause_span("我们讨论西区，", text)
+    assert text[start:] == "再讨论西区。"
+
+
 def test_omitted_negative_is_retried_before_it_can_be_read():
     eng, events = engine("Will costs rise?", "The problem will not disappear. Will costs rise?")
     deliver(eng, "问题不会消失，会不会涨价？")
@@ -584,3 +615,142 @@ def test_standalone_mandatory_term_uses_the_approved_entry_once():
     assert [c[0] for c in eng._mt.calls] == ["is rising."]
     hint = TermHint("annual return", "年回报率", False, ("annual return",))
     assert not ip.fixed_translation("annual return", [hint], "zh")
+
+
+def test_gemini_chinese_can_show_first_packet_but_holds_partial_terms():
+    b = ip.Boundaries(Glossary([Term("供应链管理", "supply chain management")]), "zh", "en", "")
+    s = ip.Session(b)
+    assert s.display_source(1, "", "今天讨论", False, "", True) == "今天讨论"
+    assert s.display_source(1, "今天讨论", "今天讨论供应链", False, "", True) == "今天讨论"
+    assert s.display_source(1, "今天讨论供应链", "今天讨论供应链管理", False, "", True) == "今天讨论供应链管理"
+    assert not s.display_source(2, "", "其他引擎", False, "", False)
+    assert not s.display_source(3, "", "123", False, "", True)
+
+
+def test_gemini_display_offsets_use_the_first_reading_after_spacing_and_revisions():
+    from echobridge.ui.caption import SpokenCaptions
+    eng, events = engine("First,", "check the data.", "What is the difference?", "Please continue.")
+    deliver(eng, "首先,", draft=True)
+    deliver(eng, "首先, 核对数据。", draft=True)
+    deliver(eng, "首先, 核对数据。 差距有多大?", draft=True)
+    final = "首先要核对数据。差距有多大? 请继续。"
+    shown = eng._interpreter.display_source(1, "", final, True, "", True)
+    deliver(eng, final)
+    target = visible(events)[-1]
+    src, dst = SpokenCaptions({1: events[-1].meta["spoken_breaks"]}).groups(1, shown, target)
+    assert src == ["首先,核对数据。", "差距有多大?", "请继续。"]
+    assert dst == ["First, check the data.", "What is the difference?", "Please continue."]
+
+
+def test_gemini_revised_prefix_does_not_move_period_to_the_next_block():
+    eng, events = engine("Demand remains strong.", "Supply is limited.")
+    deliver(eng, "总体需求仍然旺盛。", draft=True)
+    deliver(eng, "整体需求仍然旺盛。供应有限。")
+    target = visible(events)[-1]
+    _, b = events[-1].meta["spoken_breaks"][0]
+    assert target[:b] == "Demand remains strong."
+    assert target[b:].strip() == "Supply is limited."
+
+
+def test_chinese_word_boundaries_protect_clause_and_pixel_cuts(monkeypatch):
+    from echobridge.asr import zh_boundary
+    from echobridge.ui.textflow import wrap_lines
+    b = ip.Boundaries(None, "zh", "en", "")
+    text = "这是我们之所以坚持"
+    monkeypatch.setattr(zh_boundary, "word_boundaries", lambda _: {2, 4, 7, 9})
+    assert b.stable(text, text + "的原因", 4) != "这是我们之"
+    measure = lambda s: len(s) * 10
+    assert wrap_lines(text, measure, 50, han_words=True) == ["这是我们", "之所以坚持"]
+    assert wrap_lines(text, measure, 50, balance_tail=False)[0] == "这是我们之"
+    sentence = "我们需要详细了解实际的供应链管理情况。"
+    monkeypatch.setattr(zh_boundary, "word_boundaries", lambda _: {2, 4, 6, 8, 10, 11, 14, 16, 18, 19})
+    assert wrap_lines(sentence, measure, 160, han_words=True)[-1] == "管理情况。"
+    assert wrap_lines(sentence[:-1]+",", measure, 160, han_words=True, balance_tail=False)[-1] == "管理情况,"
+    monkeypatch.setattr(zh_boundary, "word_boundaries", lambda _: None)
+    assert "".join(wrap_lines(text, measure, 50, han_words=True)) == text
+
+
+def test_han_short_tail_prefers_nearby_clause_when_dictionary_splits_compounds(monkeypatch):
+    from echobridge.asr import zh_boundary
+    from echobridge.ui.textflow import wrap_lines
+    monkeypatch.setattr(zh_boundary, "word_boundaries", lambda text: set(range(1, len(text)+1)))
+    measure = lambda s: len(s) * 10
+    for mark in ("，", ", "):
+        first = "今天我们讨论供电" + mark
+        tail = "请厂方发言。"
+        for balance in (True, False):
+            assert wrap_lines(first + tail, measure, measure(first) + 20, balance_tail=balance,
+                              han_words=True) == [first.rstrip(), tail]
+    assert wrap_lines("今天总营收是4,300万元。", measure, 110, han_words=True)[0].endswith("4,300")
+    assert wrap_lines("注意，今天我们讨论供电问题。", measure, 110, han_words=True)[0] != "注意，"
+
+
+def test_gemini_shorter_replacement_recovers_before_final_but_not_on_rollback():
+    s = ip.Session(ip.Boundaries(None, "zh", "en", ""))
+    bad = "很长但是和上下文无关的识别假设"
+    assert s.display_source(1, "", bad, False, "", True) == bad
+    assert s.display_source(1, bad, bad[:5], False, "", True) == bad
+    assert s.display_source(1, bad[:5], "今天开会", False, "", True) == bad
+    assert s.display_source(1, "今天开会", "今天开会。", False, "", True) == "今天开会。"
+
+
+def test_gemini_punctuated_replayed_character_requires_a_broken_word(monkeypatch):
+    from echobridge.asr import zh_boundary
+    monkeypatch.setattr(zh_boundary, "word_boundaries", lambda _: {2, 4, 6})
+    assert ip.overlap_prefix("我们研究金融。", "融，下一项是什么？") == "融"
+    assert not ip.overlap_prefix("我们研究金融。", "融资需求提高。")
+    assert not ip.overlap_prefix("我们研究金融。", "金融，没错。")
+    monkeypatch.setattr(zh_boundary, "word_boundaries", lambda _: {2, 4, 5, 6})
+    assert not ip.overlap_prefix("我们研究金融。", "融，下一项是什么？")
+
+
+def test_gemini_replayed_lead_in_does_not_split_final_noun_after_comma():
+    eng, events = engine("Here is our focus.", "Quality.")
+    eng._interpreter.last_final = (1, "下面进入第二阶段。")
+    deliver(eng, "进入第二阶段。今天的重点只有一个。", row=2, draft=True)
+    deliver(eng, "今天的重点只有一个, 质量。", row=2)
+    assert [item[0] for item in eng._mt.calls] == ["今天的重点只有一个。", "质量。"]
+    assert events[-1].meta["spoken_breaks"] == ()
+
+
+def test_gemini_short_closing_phrase_stays_on_long_previous_block():
+    state = ip.Spoken("还需要考虑一个因素。", "A" * 122, period=".")
+    assert not state.layout("还需要考虑一个因素, 成本。", reading_zh=True)
+    assert state.layout("还需要考虑一个因素, 大家可以猜一猜。", reading_zh=True)
+
+
+@pytest.mark.parametrize("word", ["了", "嘛", "吧"])
+def test_gemini_revised_stop_cannot_strand_a_particle(word):
+    eng, events = engine("The door opened.", "Please come in.")
+    old = "这扇大门已经打开。"
+    new = "那扇大门已经打开" + word + "，请大家进来。"
+    deliver(eng, old, draft=True)
+    shown = eng._interpreter.display_source(1, old, new, True, "", True)
+    deliver(eng, new)
+    assert shown == eng._interpreter.rows[1].heard == old[:-1] + word + "，请大家进来。"
+    assert not events[-1].meta["spoken_breaks"]
+    assert ip.join_reading(old, "啊，真的？", old + "啊，真的？") == old + "啊，真的？"
+
+
+def test_short_replay_needs_initial_packet_and_matching_previous_end():
+    s = ip.Session(ip.Boundaries(None, "zh", "en", ""))
+    s.last_final = (1, "首先介绍一下预算。")
+    assert not s.display_source(2, "", "预算。", False, "", True)
+    assert s.display_source(2, "预算。", "预算, 下一项是成本。", False, "", True) == "下一项是成本。"
+    assert s.replay_prefix(2, "预算, 下一项是成本。") == "预算"
+    assert not s.replay_prefix(2, "预算非常充足。")
+    assert s.display_source(2, "", "预算。", True, "", True) == "预算。"
+    s.last_final = (2, "预算。")
+    assert s.display_source(3, "", "预算。", False, "", True) == "预算。"
+
+
+def test_repeated_stem_inside_interim_word_is_not_a_second_copy(monkeypatch):
+    from echobridge.asr import zh_boundary
+    monkeypatch.setattr(zh_boundary, "word_boundaries", lambda _: {3, 4})
+    assert ip.join_turn("今天召开研讨", "研讨会。", draft=True) == "今天召开研讨会。"
+    assert ip.join_turn("今天召开研讨", "研讨会。", draft=False) == "今天召开研讨研讨会。"
+    monkeypatch.setattr(zh_boundary, "word_boundaries", lambda _: {2, 4})
+    assert ip.join_turn("一个", "一个来", draft=True) == "一个一个来"
+    assert ip.join_turn("今年要增加就业", "就业机会。", draft=True) == "今年要增加就业机会。"
+    assert ip.join_turn("今年要增加就业", "就业机会。", draft=False) == "今年要增加就业就业机会。"
+    assert ip.join_turn("大家可以一个", "一个来。", draft=True) == "大家可以一个一个来。"

@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 
 from ..capabilities import (
     LANG_NAME, LANG_SHORT, can_interp, can_reverse_direction, default_lang, langs_of,
-    uses_caption_en_audit, uses_caption_zh_audit, uses_google_zh_audit, uses_live_caption_units,
+    uses_caption_en_audit, uses_caption_zh_audit, uses_gemini_zh_audit, uses_google_zh_audit, uses_live_caption_units,
     uses_qwen_zh_audit, uses_reading_first_mai_zh,
 )
 from ..config import AppConfig, UiConfig
@@ -1047,6 +1047,9 @@ class Overlay(QWidget):
             self._reflow(seg_id)
 
     def apply_event(self, ev: Event) -> None:
+        if (self._wipe_busy and uses_gemini_zh_audit(self.cfg)
+                and ("spoken_source" in ev.meta or "spoken_breaks" in ev.meta)):
+            self._catch_up_wipe()
         if ev.meta.get("caption_only") and ev.meta.get("caption_previous"):
             if (not self._order.stale_translation(ev.seg_id, ev.meta)
                     and self._pairs.store_translation(ev, self._src_raw)):
@@ -1429,7 +1432,7 @@ class Overlay(QWidget):
         f.setBold(bold)
         return QFontMetrics(f).horizontalAdvance
 
-    def _wrap(self, text: str, measure) -> str:
+    def _wrap(self, text: str, measure, *, han_words: bool = False) -> str:
         """按宽度折好行再交给 QLabel。
 
         自己折有三个好处：中文按字断、英文按词断；行尾不会把"。"挤到下一行；
@@ -1437,7 +1440,8 @@ class Overlay(QWidget):
         """
         if not text:
             return ""
-        return "\n".join(wrap_lines(text, measure, max(80, self._content_width - 6), balance_tail=False))
+        return "\n".join(wrap_lines(text, measure, max(80, self._content_width - 6),
+                                    balance_tail=False, han_words=han_words))
 
     def _reflow(self, seg_id: int) -> None:
         if seg_id not in self._src_raw:
@@ -1644,7 +1648,8 @@ class Overlay(QWidget):
         row.dst.setFixedWidth(self._content_width)
         row.apply_font(target_px, src_px)
         row.set_source(
-            self._wrap(src, self._measure(src_px, False)),
+            self._wrap(src, self._measure(src_px, False),
+                       han_words=row.seg_id in self._spoken and uses_gemini_zh_audit(self.cfg)),
             draft=src_draft,
             visible=self.cfg.mode == "asr" or self.cfg.ui.show_source,
         )
@@ -2130,6 +2135,18 @@ class Overlay(QWidget):
         anim.finished.connect(self._complete_wipe)
         self._wipe_anim = anim
         self._apply_wipe_frame(0.0)
+        anim.start()
+
+    def _catch_up_wipe(self) -> None:
+        """已有更新排队时从当前位置加速剩余动效，避免原文等完整个幕帘。"""
+        anim = self._wipe_anim
+        if (anim is None or anim.state() != QVariantAnimation.State.Running
+                or anim.duration() <= MOTION_MS or anim.duration() - anim.currentTime() <= 180):
+            return
+        current = anim.currentValue()
+        anim.stop()
+        anim.setStartValue(current)
+        anim.setDuration(180)
         anim.start()
 
     def _apply_wipe_frame(self, value) -> None:

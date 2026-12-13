@@ -70,6 +70,33 @@ def delta(previous: str, current: str) -> str | None:
     return current[span[1]:].strip() if span is not None else None
 
 
+def revised_clause_span(previous: str, current: str):
+    """Locate a Chinese clause after a one-token correction near its end.
+
+    The unique suffix check cannot succeed when the last word itself changed.
+    Require the same punctuated boundary, a long unchanged lead and no change
+    to numbers. Never search ahead to a later occurrence of the old word.
+    """
+    if not _BREAK.search(previous[-1:]) or not re.search(r"[\u3400-\u9fff]", previous):
+        return None
+    before = list(_units(previous))
+    after = list(_units(current))
+    n = len(before)
+    if n < 6 or len(after) <= n:
+        return None
+    end, start = after[n-1][2], after[n][1]
+    if not _BREAK.search(current[end:start]):
+        return None
+    changed = [i for i, (a, b) in enumerate(zip(before, after)) if a[0] != b[0]]
+    if len(changed) != 1 or changed[0] < n-2:
+        return None
+    i = changed[0]
+    if not all(re.fullmatch(r"[\u3400-\u9fffa-z]", word) and word not in "零一二三四五六七八九十百千万亿两"
+               for word in (before[i][0], after[i][0])):
+        return None
+    return end, start
+
+
 def join(prefix: str, part: str) -> str:
     part = part.strip()
     if not prefix or not part:
@@ -79,6 +106,17 @@ def join(prefix: str, part: str) -> str:
     space = (prefix[-1].isascii() and part[0].isascii()
              and part[0] not in ",.;:?!%)]}'" and prefix[-1] not in "([{-/")
     return prefix + (" " if space else "") + part
+
+
+def join_reading(prefix: str, part: str, transcript: str) -> str:
+    """Keep first-read words, but let a newly confirmed sentence particle attach."""
+    if (prefix.endswith(("。", "！", "？", "!", "?"))
+            and re.match(r"^[了着过的吗呢嘛啊呀啦吧][，,。！？!?]", part)
+            and transcript.rstrip().endswith(part)):
+        before = transcript.rstrip()[:-len(part)].rstrip()
+        if before and before[-1] == prefix[-2:-1]:
+            prefix = prefix[:-1]
+    return join(prefix, part)
 
 
 def english(text):
@@ -99,6 +137,8 @@ def english_cuts(text, common, cuts):
         if cut > common or not text[cut:cut+1].isspace():
             continue
         tail = text[cut:].lstrip()
+        if re.fullmatch(r"(?:the|an?)", tail, re.I):
+            continue
         if re.match(r"(?:not|never|no|n't|of|to|from|with|in|on|for|at|by|about|than)\b", tail, re.I):
             continue
         if re.search(r"\b(?:i|we|they|he|she|you|it|this|that|our|its|their|my|your|his|her|"
@@ -218,7 +258,7 @@ class Boundaries:
                     if len(words) > 1:
                         self.starts.setdefault(words[0], []).append(words)
 
-    def preview(self, previous, text):
+    def preview(self, previous, text, *, live_han=False):
         """Show confirmed whole words, withholding an unfinished glossary entry."""
         tokens = list(_TOKEN.finditer(text))
         before = keys(previous)
@@ -227,6 +267,11 @@ class Boundaries:
             if m.group().casefold() != old:
                 break
             count += 1
+        # Gemini already supplies a rolling transcript. A Chinese update does
+        # not need another network packet just to reveal its last characters.
+        # Keep the existing protection for a number or incomplete Latin token.
+        if live_han and tokens and re.fullmatch(r"[\u3400-\u9fff]", tokens[-1].group()):
+            count = len(tokens)
         if count and re.search(r"\d", tokens[count-1].group()):
             count -= 1
         if not count:
@@ -255,6 +300,7 @@ class Boundaries:
         if self.fast_en and english(text):
             english_cuts(text, common, cuts)
         stable = text[:common]
+        points = set()
         cuts.extend(m.end() for m in _ZH_BOUNDARY.finditer(stable) if m.end() <= len(text)-2)
         if len(stable) >= 6 and re.search(r"[\u3400-\u9fff]", stable):
             # Time adjuncts and established topic/predicate boundaries. Check
@@ -311,6 +357,11 @@ class Boundaries:
                         spans.append((tokens[i].start(), end))
         # Avoid breaking across protected terms or parts of mixed-language words.
         for cut in sorted(set(cuts), reverse=True):
+            # A discourse marker may also be part of a longer word. Check
+            # every unpunctuated Han cut, including the early regex candidates.
+            if (self.fast_zh and points and cut not in points
+                    and re.fullmatch(r"[\u3400-\u9fff]{2}", text[cut-1:cut+1])):
+                continue
             candidate = text[:cut].strip()
             if len(candidate) < minimum:
                 break
@@ -348,6 +399,9 @@ class Boundaries:
             if cjk and len(keys(candidate)) < minimum:
                 continue
             if cjk:
+                if (self.fast_zh and not _BREAK.search(candidate[-1:])
+                        and len(_BREAK.split(candidate)[-1].strip()) == 1):
+                    continue
                 # A monosyllabic predicate can still acquire an initial character
                 # just as a tag question is punctuated. Wait for the next update.
                 if (self.fast_zh and re.search(
@@ -438,8 +492,35 @@ class Spoken:
             mark = "，" if self.period == "。" else ","
         return self.target + mark, end
 
-    def layout(self, next_source: str):
+    def layout(self, next_source: str, *, reading_zh=False):
         target, end = self.confirmed(next_source)
+        if reading_zh and self.source:
+            # The windows display heard, which can be shorter than the raw
+            # transcript (spaces, replayed text, earlier ASR revisions). Never
+            # use a raw transcript offset to slice that first reading.
+            spoken = self.heard or self.source
+            previous = self.breaks[-1] if self.breaks else (0, 0)
+            span = covered(self.source, next_source)
+            if span:
+                boundary = next_source[:span[1]].rstrip()
+                more = next_source[span[1]:].strip()
+            else:
+                # A correction earlier in the row can also retract the
+                # apparent sentence stop immediately before the new tail.
+                more = (unspoken_tail(self.source, next_source)
+                        if anchored_extension(self.source, next_source) else "")
+                boundary = next_source.rstrip()[:-len(more)].rstrip() if more else ""
+                # On revision _interpret releases a withheld stop on the old
+                # reading. Include that stop in the previous target block.
+                if self.period and not self.fragment and not ends_with_sentence(target):
+                    target += self.period
+            # A comma and a short closing phrase still belong together.
+            long_group = len(target) - previous[1] >= 115 and len(keys(more)) >= 4
+            if (more and len(spoken) > previous[0] and len(target) > previous[1]
+                    and (ends_with_sentence(boundary)
+                         or (long_group and _BREAK.search(boundary[-1:])))):
+                return self.breaks + ((len(spoken), len(target)),)
+            return self.breaks
         if (self.source and next_source != self.source and delta(self.source, next_source)
                 and (ends_with_sentence(target)
                      or len(target) - (self.breaks[-1][1] if self.breaks else 0) >= 115)):
@@ -461,6 +542,11 @@ def unspoken_tail(old, new):
     tokens = list(_TOKEN.finditer(new))
     if op == "insert":
         return new[tokens[x].start():].strip()
+    if (op == "equal" and 1 < len(a) < len(b) and ends_with_sentence(old)
+            and a[:-1] == b[:len(a)-1] and ends_with_sentence(new[:tokens[len(a)].start()].strip())):
+        # A later sentence can end with the old last word. Matching it there
+        # would swallow the entire new sentence after a one-word revision.
+        return new[tokens[len(a)].start():].strip()
     if op != "replace":
         return ""
     if y-x <= j-i:
@@ -499,10 +585,43 @@ def overlap_prefix(previous, candidate):
     for n in range(min(len(prev), len(curr)), 3, -1):
         if prev[-n:] == curr[:n]:
             return candidate[:list(_TOKEN.finditer(candidate))[n-1].end()]
+    # A punctuated replay can be only the last character of a word.
+    # Require a break inside a known word, never suppress a whole answer.
+    if (len(prev) >= 4 and ends_with_sentence(previous) and prev[-1] == candidate[0]
+            and re.match(r"[\u3400-\u9fff][，,。！？!?]", candidate)):
+        from ..asr.zh_boundary import word_boundaries
+        body = previous.rstrip("。！？!?… .")
+        points = word_boundaries(body)
+        if points and body.endswith(candidate[0]) and len(body)-1 not in points:
+            return candidate[0]
     if (not ends_with_sentence(previous) and previous[-1] == candidate[0]
             and re.match(r"[\u3400-\u9fff]", candidate[0])):
         return candidate[0]
     return ""
+
+
+def join_turn(head: str, tail: str, *, draft: bool) -> str:
+    """A Gemini interim may repeat the seam, while finals are consecutive."""
+    if draft and head:
+        overlap = overlap_prefix(head, tail)
+        if not overlap:
+            # The next partial may restart with a multi-character stem.
+            # A compound can be two dictionary words. Require either an
+            # internal word break or a short completion with a sentence stop.
+            for n in (3, 2):
+                if len(tail) > n and head.endswith(tail[:n]) and re.fullmatch(
+                        r"[\u3400-\u9fff]+", tail[:n+1]):
+                    from ..asr.zh_boundary import word_boundaries
+                    points = word_boundaries(tail)
+                    short_completion = (len(head) >= n + 4
+                                        and re.match(r"[\u3400-\u9fff]{2,3}[。！？!?]", tail[n:]))
+                    if (points and n not in points) or short_completion:
+                        overlap = tail[:n]
+                    break
+        if overlap:
+            # Keep punctuation immediately after the replayed characters.
+            tail = tail[len(overlap):].lstrip()
+    return head + tail
 
 
 def carry_over(history, state):
@@ -607,6 +726,7 @@ class Session:
     terms: dict[str, TermHint] = field(default_factory=dict)
     aliases: set[str] = field(default_factory=set)
     last_final: tuple[int, str] = (0, "")
+    short_replay: tuple[int, str] = (0, "")
     previews: dict[int, str] = field(default_factory=dict)
     number_views: dict[int, tuple[Spoken, Spoken]] = field(default_factory=dict)
 
@@ -630,6 +750,13 @@ class Session:
         if final and updated is state:
             self.number_views.pop(row, None)
 
+    def replay_prefix(self, row, text):
+        last, word = self.short_replay
+        if (row == last and word and text.startswith(word)
+                and _BREAK.match(text, len(word))):
+            return word
+        return overlap_prefix(self.last_final[1], text)
+
     def display_source(self, row, previous, text, final, candidate, gemini):
         """Keep raw ASR events for timing and archival, stabilize only the reading surface."""
         shown = self._source_prefix(row, previous, text, final, candidate, gemini)
@@ -638,9 +765,13 @@ class Session:
         # back to a much shorter prefix. Await the next stable continuation.
         if final:
             self.previews.pop(row, None)
-        elif len(shown) < len(prior) and row not in self.number_views:
-            return prior
         else:
+            if len(shown) < len(prior) and row not in self.number_views:
+                # A shorter but newly confirmed hypothesis can replace a bad
+                # guess. A plain rollback must not erase a readable suffix.
+                if not (gemini and self.boundaries.fast_zh and shown
+                        and delta(shown, prior) is None and covered(shown, previous)):
+                    return prior
             self.previews[row] = shown
         return shown
 
@@ -653,27 +784,41 @@ class Session:
         if final:
             shown = text
         else:
-            shown = self.boundaries.preview(previous, text)
+            shown = self.boundaries.preview(previous, text, live_han=gemini and self.boundaries.fast_zh)
             if candidate and len(candidate) > len(shown):
                 shown = candidate
         if not state or not state.source:
             if gemini and not final and self.boundaries.fast_zh and row == self.last_final[0]+1:
-                overlap = overlap_prefix(self.last_final[1], shown)
+                # A very short echo needs evidence from the very first
+                # packet. Ordinary repeated answers and finals stay intact.
+                if (not previous and re.fullmatch(r"[\u3400-\u9fff]{2,3}[。！？!?]", text)
+                        and self.last_final[1].endswith(text)
+                        and re.search(r"[\u3400-\u9fff]{2}$", self.last_final[1][:-len(text)])):
+                    self.short_replay = (row, text[:-1])
+                overlap = self.replay_prefix(row, shown)
                 if overlap:
                     shown = delta(overlap, shown) or ""
             return shown
         locked = state.heard or state.source
         if not shown or delta(shown, state.source) is not None:
             return locked
+        reading_zh = gemini and self.boundaries.fast_zh
         span = covered(state.source, shown)
+        if not span and reading_zh and locked != state.source:
+            span = covered(locked, shown)
+        if not span and reading_zh and not state.fragment:
+            span = revised_clause_span(state.source, shown)
         if span:
             # Preserve the speaker's first wording and any confirmed punctuation.
             end, start = span
             gap = shown[end:start].strip() if not _BREAK.search(locked[-1:]) else ""
-            return join(locked + gap, shown[start:])
-        if not final and not anchored_extension(state.source, shown):
-            return locked
-        return join(locked, unspoken_tail(state.source, shown))
+            locked += gap
+            tail = shown[start:]
+        else:
+            if not final and not anchored_extension(state.source, shown):
+                return locked
+            tail = unspoken_tail(state.source, shown)
+        return join_reading(locked, tail, shown) if reading_zh else join(locked, tail)
 
     def align(self, state, text):
         """ASR may retract a spoken, glossary-confirmed acronym after its full name.

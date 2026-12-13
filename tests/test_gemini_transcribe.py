@@ -1874,7 +1874,7 @@ def test_speech_progress_ignores_noise_silence_fast_flush_and_healthy_input(case
         assert not watch.observe_level(level, i / (100 if case == "catchup" else 10))
 
 
-@pytest.mark.parametrize("case", ["confirmed", "timeout", "pending_text", "setup_error", "goaway"])
+@pytest.mark.parametrize("case", ["confirmed", "timeout", "idle", "resumed", "draft", "pending_text", "setup_error", "goaway"])
 def test_recovery_keeps_pending_order_and_only_switches_on_clean_turn(monkeypatch, case):
     asr = build_asr(_cfg())
     asr._resume_handle = "existing"
@@ -1901,6 +1901,12 @@ def test_recovery_keeps_pending_order_and_only_switches_on_clean_turn(monkeypatc
 
     old, new = Socket(), Socket()
     asr._ws = old
+    if case in ("idle", "resumed", "draft"):
+        asr._handle({"voiceActivity": {"type": "ACTIVITY_END"}}, ws=old)
+        if case == "resumed":
+            asr._handle({"voiceActivity": {"type": "ACTIVITY_START"}}, ws=old)
+        elif case == "draft":
+            asr._handle({"serverContent": {"interimInputTranscription": {"text": "还在说"}}}, ws=old)
     monkeypatch.setattr(asr, "_dial", lambda: new)
     monkeypatch.setattr(asr, "_receive", lambda ws: None)
 
@@ -1914,7 +1920,8 @@ def test_recovery_keeps_pending_order_and_only_switches_on_clean_turn(monkeypatc
         return True
 
     def drain(timeout):
-        if case == "timeout":
+        assert timeout == (0.65 if case == "idle" else 3.5)
+        if case in ("timeout", "idle", "resumed", "draft"):
             return False
         if case == "goaway":
             asr._handle({"goAway": {"timeLeft": "30s"}}, ws=old)
@@ -1971,6 +1978,103 @@ def test_recovery_expires_after_recognition_resumes():
             watch.progress()
         watch.observe_level(400 + 800 * (idx % 2), idx / 10)
     assert not watch.still_slow(12)
+
+
+def _chinese_turns(monkeypatch):
+    from echobridge.mt import interpreting as ip
+    cfg = _cfg()
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    cfg.gemini_transcribe.auto_language = True
+    events = []
+    eng = Engine(cfg, events.append)
+    eng._asr = asr = build_asr(cfg)
+    eng._interpreter = ip.Session(ip.Boundaries(None, "zh", "en", ""))
+    asr.bind_final_sink(eng._on_asr_final)
+    monkeypatch.setattr(asr, "accept", lambda block: asr._current_text())
+    eng._vad = SimpleNamespace(in_speech=True, reset=lambda: None,
+                               process=lambda *_: VadResult(speech=True, db=-20))
+    eng._begin(0, 0)
+
+    def step(t, text="", draft=False):
+        if text:
+            key = "interimInputTranscription" if draft else "inputTranscription"
+            asr._handle({"serverContent": {key: {"text": text}}})
+        eng._process(Frame(round(t * 50), t, np.zeros(320, dtype=np.float32)), t, 0)
+
+    return eng, events, step
+
+
+@pytest.mark.parametrize("head,preview,tail", [
+    ("先了解一件", "事情，大家", "事情，大家要认真听。"),
+    ("我们应该怎样提高效", "效率？", "率？接下来介绍方法。"),
+    ("请检查原材", "料的质量", "料的质量。"),
+    ("每家都要重", "重新检查", "重新检查。"),
+])
+def test_gemini_open_chinese_final_continues_without_splitting_or_losing_text(
+        monkeypatch, head, preview, tail):
+    eng, events, step = _chinese_turns(monkeypatch)
+    step(1, head)
+    assert eng._seg.text == head and not any(e.kind == "final" for e in events)
+    step(1.5, preview, True)
+    step(1.52)
+    assert eng._seg.text == head + (preview[1:] if preview[0] == head[-1] else preview)
+    step(3, tail)
+    assert [e.text for e in events if e.kind == "final"] == [head + tail]
+    assert not eng._asr.take_sentence_flag()
+
+
+@pytest.mark.parametrize("case", ["punctuation", "timeout", "language", "disabled", "stop"])
+def test_gemini_turn_join_is_bounded_and_optional(monkeypatch, case):
+    eng, events, step = _chinese_turns(monkeypatch)
+    if case == "disabled":
+        eng._interpreter = None
+    text = "请听下一位发言" + ("。" if case == "punctuation" else "")
+    step(1, text)
+    if case == "timeout":
+        step(2.25, "谢谢大家", True)
+    elif case == "language":
+        step(1.4, "Next topic", True)
+    elif case == "stop":
+        monkeypatch.setattr(eng, "_tail_grace", lambda *_: None)
+        eng._flush_on_stop(1.1)
+    assert [e.text for e in events if e.kind == "final"] == [text]
+
+
+@pytest.mark.parametrize("receives_text", [True, False])
+def test_gemini_new_activity_allows_one_bounded_wait_for_first_packet(monkeypatch, receives_text):
+    eng, events, step = _chinese_turns(monkeypatch)
+    eng._asr._handle({"voiceActivity": {"type": "ACTIVITY_END"}})
+    step(1, "我们需要提升生产")
+    eng._asr._handle({"voiceActivity": {"type": "ACTIVITY_START"}})
+    step(2.1)
+    step(2.25, "效率" if receives_text else "", True)
+    assert not any(e.kind == "final" for e in events)
+    step(2.85, "效率。" if receives_text else "")
+    expected = "我们需要提升生产" + ("效率。" if receives_text else "")
+    assert [e.text for e in events if e.kind == "final"] == [expected]
+
+
+def test_joined_gemini_placeholder_and_late_final_keep_the_same_prefix(monkeypatch):
+    eng, events, step = _chinese_turns(monkeypatch)
+    step(1, "项目已经进入最后的阶")
+    step(1.4, "阶段", True)
+    step(1.42)
+    eng._finalize(1.5, keep_vad=False)
+    eng._asr._handle({"serverContent": {"inputTranscription": {"text": "段。"}}})
+    assert [(e.seg_id, e.text) for e in events if e.kind == "final"] == [
+        (1, "项目已经进入最后的阶段"), (1, "项目已经进入最后的阶段。")]
+
+
+def test_gemini_formatted_draft_does_not_replace_speech_or_hide_the_final():
+    asr = build_asr(_cfg())
+    initial = "这部分叫 Release Notes"
+    formatted = "*   **Outline**\n   * **Goals:** Follow up"
+    for text in (initial, formatted):
+        asr._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+    assert asr._current_text() == initial
+    asr._handle({"serverContent": {"inputTranscription": {"text": formatted}}})
+    assert asr.take_final(1)[0].startswith("*   **Outline**")
 
 
 def test_verbatim_auto_language_diagnostics_are_content_free_and_isolated(monkeypatch):

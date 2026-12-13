@@ -425,6 +425,7 @@ class GeminiTranscribeAsr:
         self._connect_used_handle = False
 
         self._progress = _SpeechProgress()
+        self._voice_active: bool | None = None
         self._recovering = False
         self._recovery_after = 0.0
         self._standby_for = None
@@ -709,9 +710,14 @@ class GeminiTranscribeAsr:
                     return
                 # 发送到低谷的最后一整包已成功。余下的半包由 accept 保序送入 pending。
                 self._audio_since_end = bool(self._pcm_buf)
-            self._trace("drain_start")
+                # 活动已经结束且没有待定原文时，服务端可能不再回 turnComplete。
+                # 只给确认留一个短窗口，超时照常回原连接，不能阻塞后续音频数秒。
+                with self._final_lock:
+                    idle = self._voice_active is False and not self._interim and not self._awaiting
+            timeout = 0.65 if idle else 3.5
+            self._trace("drain_start", timeout_ms=round(timeout * 1000))
             self._send_json(old, self.stream_end_frame())
-            confirmed = self._drain_done.wait(3.5)
+            confirmed = self._drain_done.wait(timeout)
             with self._state_lock:
                 if self._closed or self._ws is not old or not self._alive:
                     return
@@ -720,6 +726,7 @@ class GeminiTranscribeAsr:
                             and not self._rotate_needed):
                         retired = old
                         self._ws, standby = standby, None
+                        self._voice_active = None
                         self._opened_at = time.monotonic()
                         self._resume_handle = ""
                         self._connect_used_handle = False
@@ -978,6 +985,7 @@ class GeminiTranscribeAsr:
             if ws is not None and (ws is not self._ws or not self._alive):
                 return
             if "setupComplete" in obj:
+                self._voice_active = None
                 with self._final_lock:
                     self._zh_drafts.clear()
                     self._progress = _SpeechProgress()
@@ -986,6 +994,7 @@ class GeminiTranscribeAsr:
 
             voice = obj.get("voiceActivity")
             if isinstance(voice, dict) and voice.get("type") in ("ACTIVITY_START", "ACTIVITY_END"):
+                self._voice_active = voice["type"] == "ACTIVITY_START"
                 self._trace("voice", state=voice["type"], offset_s=_parse_duration_s(voice.get("audioOffset")))
 
             sru = obj.get("sessionResumptionUpdate")
@@ -1020,6 +1029,12 @@ class GeminiTranscribeAsr:
             if isinstance(interim_obj, dict)
             else ""
         )
+        # Occasionally a formatted generation (bullet plus bold heading)
+        # appears in place of a transcript. Ignore only that interim, never
+        # a final or ordinary foreign-language speech in automatic mode.
+        if chinese and re.match(r"^[-*+]\s+\*\*.+?\*\*", interim_text):
+            self._trace("discarded_interim", reason="formatted_list", chars=len(interim_text))
+            interim_text = ""
 
         sink_call: tuple[Any, int, str] | None = None
         now = time.perf_counter()
@@ -1205,6 +1220,13 @@ class GeminiTranscribeAsr:
     def take_sentence_flag(self) -> bool:
         with self._final_lock:
             return bool(self._turns)
+
+    def peek_turns(self) -> tuple[str, str, bool | None]:
+        """续行前读取队首定稿、紧随其后的文字和服务端语音活动状态。"""
+        with self._state_lock, self._final_lock:
+            head = self._turns[0] if self._turns else ""
+            following = self._turns[1] if len(self._turns) > 1 else self._interim
+            return head, following, self._voice_active
 
     def take_final(self, seg_id: int, *, with_audio: bool = False):
         t0 = time.perf_counter()

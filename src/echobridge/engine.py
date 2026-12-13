@@ -96,6 +96,10 @@ class _Segment:
     last_prov_text: str = ""   # 上一次真正送翻的草稿原文（截断后），内容没变就不重复调
     last_draft_mt: str = ""   # 上次推送的草稿译文，避免同一句重复刷屏
     quiet_since: float | None = None
+    # Gemini 可能把连续中文切在词中。只保留本段内已经取走的真实定稿。
+    joined_zh: str = ""
+    join_until: float = 0.0
+    join_activity: bool | None = None
     peak_db: float = -120.0
     soft_pause_ms: int = 0
     pause_peak_db: float = -120.0
@@ -1480,7 +1484,8 @@ class Engine:
             return
         if getattr(self._asr, "uses_server_turns", False):
             if self._punct_end():
-                self._roll(now, cut=True)
+                if not self._continue_gemini_zh(now):
+                    self._roll(now, cut=True)
             elif self._vad.in_speech:
                 self._seg.quiet_since = None
             elif self._seg.quiet_since is None:
@@ -1685,6 +1690,37 @@ class Engine:
         self._mt_warm_t = time.perf_counter()
         threading.Thread(target=self._mt.warmup, name="mt-warm", daemon=True).start()
 
+    def _continue_gemini_zh(self, now: float) -> bool:
+        """未带标点的中文尾巴先继续上屏，短暂等相邻话轮，不能阻塞音频线程。"""
+        if (not self._interpreter or not self._interpreter.boundaries.fast_zh
+                or self.cfg.asr.provider != "gemini_transcribe" or not hasattr(self._asr, "peek_turns")):
+            return False
+        seg = self._seg
+        head, following, active = self._asr.peek_turns()
+        if (not re.search(r"[\u3400-\u9fff]$", head) or len(seg.joined_zh) + len(head) >= 240):
+            return False
+        if not seg.join_until:
+            seg.join_until = now + 1.2
+        if now >= seg.join_until:
+            return False
+        if not following:
+            # 服务端已报下一次开口，首字仍在路上。只在一次明确的结束→开口后
+            # 给首包留时间。不能因为一直在讲话就无限延后落句。
+            if seg.join_activity is None and active is False:
+                seg.join_activity = False
+            elif seg.join_activity is False and active is True:
+                seg.join_activity = True
+                seg.join_until = max(seg.join_until, now + 0.6)
+            return True
+        if not re.match(r"[\u3400-\u9fff]", following):
+            return False
+        # 队首只由本线程取走。下一轮的假设可能回放上轮末字，真定稿则逐字保留。
+        seg.joined_zh += self._asr.take_final(seg.id)[0]
+        seg.join_until = 0.0
+        seg.join_activity = None
+        seg.quiet_since = None
+        return True
+
     def _punct_end(self) -> bool:
         """识别结果刚说完一整句（末尾是句号）→ 立刻落句。
 
@@ -1796,6 +1832,8 @@ class Engine:
             # 同一回包交给随后的定稿路径，避免先作为草稿触发一次排版。
             return
         server_turns = getattr(self._asr, "uses_server_turns", False)
+        if text and getattr(seg, "joined_zh", ""):
+            text = ip.join_turn(seg.joined_zh, text, draft=not self._asr.take_sentence_flag())
         if text:
             if not server_turns and len(text) < len(seg.text) and seg.text.startswith(text):
                 # 识别器只回了半截（定稿部分被挪走、或内部重新分句）。
@@ -2267,6 +2305,8 @@ class Engine:
         """
         owner = source_asr or self._asr
         if getattr(owner, "uses_server_turns", False) or getattr(owner, "independent_segments", False):
+            if not placeholder and getattr(seg, "joined_zh", ""):
+                text = seg.joined_zh + text
             return self._publish_final_one(
                 seg, text, end_t, now, placeholder, cut, seg.id, independent=True,
                 source_asr=source_asr, link=link,
@@ -3326,7 +3366,7 @@ class Engine:
                 if self._asr.take_sentence_flag():
                     break
                 if text:
-                    seg.text = text
+                    seg.text = ip.join_turn(getattr(seg, "joined_zh", ""), text, draft=True)
                 time.sleep(0.05)
                 continue
             if text and len(text) > last_len:
@@ -4198,13 +4238,23 @@ class Engine:
         state = spoken_numbers.revised(original, text, final=not draft)
         number_change = state is not original
         state = session.align(state, text)
-        remaining = ip.delta(state.source, text)
         live_en = session.boundaries.fast_en and ip.english(text)
         live_zh = session.boundaries.fast_zh and bool(re.search(r"[\u3400-\u9fff]", text))
-        if draft and not state.source and live_zh and self.cfg.asr.provider == "gemini_transcribe":
-            last_row, last_text = session.last_final
+        reading_zh = live_zh and self.cfg.asr.provider == "gemini_transcribe"
+        remaining = ip.delta(state.source, text)
+        if reading_zh and remaining is None and not state.fragment:
+            # The final may drop a replayed prefix or change the last word
+            # of a previous clause. Continue at its confirmed punctuation.
+            if state.heard and state.heard != state.source and ip.covered(state.heard, text):
+                state = replace(state, source=state.heard)
+                remaining = ip.delta(state.source, text)
+            elif span := ip.revised_clause_span(state.source, text):
+                state = replace(state, source=text[:span[1]].rstrip(), heard=state.heard or state.source)
+                remaining = text[span[1]:].strip()
+        if draft and not state.source and reading_zh:
+            last_row, _ = session.last_final
             if row == last_row + 1:
-                overlap = ip.overlap_prefix(last_text, text)
+                overlap = session.replay_prefix(row, text)
                 if overlap:
                     remaining = ip.delta(overlap, text)
                     if not remaining or len(ip.keys(remaining)) < 6:
@@ -4238,7 +4288,7 @@ class Engine:
                     numeric_update=(old, new, state.breaks))
             session.rows[row] = state
             bench.note("mt_number_update", row=row, rev=rev, target_changed=old != new)
-        breaks = state.layout(text)
+        breaks = state.layout(text, reading_zh=reading_zh)
         locked, _ = state.confirmed(text)
         correction = remaining is None or bool(state.fragment and ip.delta(state.pending, text) is None)
         resume = ""
@@ -4254,7 +4304,7 @@ class Engine:
                 return
             parts = [remaining]
             if state.fragment:
-                breaks = state.layout(state.pending)
+                breaks = state.layout(state.pending, reading_zh=reading_zh)
                 # Even an interrupted preview belongs to the original speech.
                 # Finish that piece from the original input, never its rewrite.
                 pending_piece = ip.delta(state.source, state.pending)
@@ -4396,7 +4446,7 @@ class Engine:
                 if out.endswith((".", "。")) and result.startswith(out[-1]):
                     result = result[1:].lstrip()
                 out = ip.join(out, result)
-                heard = ip.join(heard, piece)
+                heard = ip.join_reading(heard, piece, text) if reading_zh else ip.join(heard, piece)
                 if not missing:
                     used_terms.append((terms, result))
             out = out.strip()
@@ -4879,13 +4929,13 @@ class Engine:
                     ev.seg_id, old_text, ev.text, ev.kind == "final", candidate,
                     self.cfg.asr.provider == "gemini_transcribe")
                 if self.cfg.asr.provider == "gemini_transcribe":
-                    last_row, previous = session.last_final
+                    last_row, _ = session.last_final
                     if ev.kind == "final" and not ev.meta.get("placeholder") and ev.seg_id >= last_row:
                         session.last_final = (ev.seg_id, ev.text)
                     elif candidate and ev.seg_id > last_row:
                         # Retain the full source for revision tracking. The MT
                         # consumer skips only the replayed prefix on first use.
-                        overlap = ip.overlap_prefix(previous, candidate)
+                        overlap = session.replay_prefix(ev.seg_id, candidate)
                         if overlap:
                             fresh = ip.delta(overlap, candidate)
                             if ip.english(candidate):

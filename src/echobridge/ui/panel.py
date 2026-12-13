@@ -1024,7 +1024,8 @@ class ControlPanel(QWidget):
         if seg_id in self._spoken:
             units, targets = self._spoken.groups(seg_id, src, dst)
             width = self._text_width()
-            src_chunks = ["\n".join(wrap_lines(u, self._measure(self.stream_source_font_px), width))
+            src_chunks = ["\n".join(wrap_lines(u, self._measure(self.stream_source_font_px), width,
+                                                han_words=caps.uses_gemini_zh_audit(self.cfg)))
                           for u in units]
             dst_chunks = ["\n".join(wrap_lines(t, self._measure(self.stream_font_px), width))
                           for t in targets]

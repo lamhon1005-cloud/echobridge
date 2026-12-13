@@ -38,7 +38,26 @@ _TOKEN = re.compile(
 _CLOSE = "，。、；：！？…·,.;:!?)]}》」』”’"
 
 
-def wrap_lines(text: str, measure, width: int, *, balance_tail: bool = True) -> list[str]:
+def _han_tokens(text: str) -> list[str]:
+    """Prefer system word breaks between Han characters. Preserve Latin words and numbers."""
+    from ..asr.zh_boundary import word_boundaries
+    points = word_boundaries(text)
+    if not points:
+        return _TOKEN.findall(text)
+    words = []
+    for match in _TOKEN.finditer(text):
+        tok = match.group()
+        if (words and (tok in _CLOSE or (
+                match.start() not in points and re.fullmatch(r"[\u3400-\u9fff]", tok)
+                and re.search(r"[\u3400-\u9fff]$", words[-1])))):
+            words[-1] += tok
+        else:
+            words.append(tok)
+    return words
+
+
+def wrap_lines(text: str, measure, width: int, *, balance_tail: bool = True,
+               han_words: bool = False) -> list[str]:
     """按像素宽度折行。
 
     measure(s) 返回 s 的像素宽度（QFontMetrics.horizontalAdvance）。
@@ -53,7 +72,7 @@ def wrap_lines(text: str, measure, width: int, *, balance_tail: bool = True) -> 
     for para in str(text).split("\n"):
         lines: list[str] = []
         line = ""
-        for tok in _TOKEN.findall(para):
+        for tok in (_han_tokens(para) if han_words else _TOKEN.findall(para)):
             if tok.isspace():
                 if line:
                     line += tok
@@ -71,8 +90,10 @@ def wrap_lines(text: str, measure, width: int, *, balance_tail: bool = True) -> 
         if line.strip() or not lines:
             lines.append(line)
 
-        if balance_tail:
-            lines = _balance_last_line(lines, measure, width)
+        # Keep a growing line steady. Once it closes, avoid leaving just a
+        # word and its punctuation on the last line of either window.
+        if (balance_tail and not han_words) or (han_words and re.search(r"[，。！？；：,!?;:]$", para)):
+            lines = _balance_last_line(lines, measure, width, han_words=han_words)
         lines = [ln.rstrip() for ln in lines]
         out.extend(_avoid_leading_punct(lines))
 
@@ -94,7 +115,7 @@ def _avoid_leading_punct(lines: list[str]) -> list[str]:
     return lines
 
 
-def _balance_last_line(lines: list[str], measure, width: int) -> list[str]:
+def _balance_last_line(lines: list[str], measure, width: int, *, han_words: bool = False) -> list[str]:
     """最后一行别只剩两三个字。
 
     贪心折行的通病：前一行塞得满满的，最后一个词或标点被挤到下一行，
@@ -106,10 +127,20 @@ def _balance_last_line(lines: list[str], measure, width: int) -> list[str]:
         return lines
     target = width * 0.2
     prev, last = lines[-2], lines[-1]
+    # System dictionaries also return individual characters for unfamiliar
+    # compounds. Prefer a nearby clause break over splitting a short tail.
+    if han_words and measure(last.rstrip()) < width * 0.4:
+        clause = re.search(r"[，。！？；：,!?;:]\s*(?=[\u3400-\u9fff])[^，。！？；：,!?;:]*$", prev)
+        if clause:
+            cut = clause.start() + 1
+            moved = (prev[cut:] + last).lstrip()
+            if measure(prev[:cut]) >= width * 0.6 and target <= measure(moved.rstrip()) <= width:
+                lines[-2], lines[-1] = prev[:cut], moved
+                return lines
     if measure(last.rstrip()) >= target:
         return lines
 
-    toks = _TOKEN.findall(prev)
+    toks = _han_tokens(prev) if han_words else _TOKEN.findall(prev)
     while measure(last.rstrip()) < target:
         j = len(toks)
         while j > 0 and toks[j - 1].isspace():
@@ -121,7 +152,10 @@ def _balance_last_line(lines: list[str], measure, width: int) -> list[str]:
             start -= 1
         if len("".join(toks[:start]).strip()) < 2:
             break
-        last = "".join(toks[start:]) + last
+        moved = "".join(toks[start:]) + last
+        if han_words and measure(moved.strip()) > width:
+            break
+        last = moved
         toks = toks[:start]
 
     lines[-2], lines[-1] = "".join(toks), last.lstrip()
