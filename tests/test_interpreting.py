@@ -1024,3 +1024,31 @@ def test_two_windows_keep_source_ownership_when_mt_break_arrives_late():
     finally:
         for v in views:
             v.close()
+
+
+def test_gemini_multi_hanzi_tail_revision_does_not_freeze_source_or_draft_mt():
+    # 复现 21:32 row=14（多字词修订）和 G-zhmed row=3（4 字短前缀改 1 字）：不能锁死后续字幕与草稿译文
+    eng, events = engine("Fortunately we had medical staff, right,", "passersby gave him emergency care.")
+    old = "幸好我们有医务人员，是吧，"
+    new = "幸好我们有医生, 是吧, 路过把他给紧急救治了。"
+    deliver(eng, old, draft=True)
+    shown = eng._interpreter.display_source(1, old, new, False, new, True)
+    assert "路过把他给紧急救治了。" in shown
+    deliver(eng, new, draft=True)
+    assert eng._mt.calls[-1][0] == "路过把他给紧急救治了。"
+    assert "passersby gave him emergency care" in visible(events)[-1]
+
+    # 4 字短前缀单字替换同样立即解冻，不卡死到 final
+    eng2, events2 = engine("abandoned medicine,", "he turned to literature.")
+    deliver(eng2, "弃医从医,", draft=True)
+    new2 = "弃了从医, 他从事了文学。"
+    assert "他从事了文学。" in eng2._interpreter.display_source(1, "弃医从医,", new2, False, new2, True)
+    deliver(eng2, new2, draft=True)
+    assert eng2._mt.calls[-1][0] == "他从事了文学。"
+
+    # 严格保护数字与否定极性，以及错位/无标点场景
+    assert ip.revised_tail_span("项目总预算是 30 万，", "项目总预算是 40 万，成本很高。") is None
+    assert ip.revised_tail_span("项目总预算是三万，", "项目总预算是四万，成本很高。") is None
+    assert ip.revised_tail_span("这个问题会解决，", "这个问题不会解决，后续很麻烦。") is None
+    assert ip.revised_tail_span("今天我们讨论西区", "今天我们讨论 C 区, 还有东区。") is None
+    assert ip.revised_tail_span("今天我们讨论西区，", "大家开始讨论西区，今天我们讨论西区。") is None

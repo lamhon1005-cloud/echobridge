@@ -4261,7 +4261,8 @@ class Engine:
             if state.heard and state.heard != state.source and ip.covered(state.heard, text):
                 state = replace(state, source=state.heard)
                 remaining = ip.delta(state.source, text)
-            elif span := state.repaired_span(text) or ip.revised_clause_span(state.source, text):
+            elif span := (state.repaired_span(text) or ip.revised_clause_span(state.source, text)
+                          or ip.revised_tail_span(state.source, text)):
                 state = replace(state, source=text[:span[1]].rstrip(), heard=state.heard or state.source)
                 remaining = text[span[1]:].strip()
         if draft and not state.source and reading_zh:
@@ -4320,7 +4321,7 @@ class Engine:
             # If ASR revised the last word during streaming, the fragment still
             # belongs to the first reading. Locate the next clause by its original
             # boundary, even if the corrected word appears again much later.
-            span = ip.revised_clause_span(previous, text) if reading_zh and state.fragment else None
+            span = (ip.revised_clause_span(previous, text) or ip.revised_tail_span(previous, text)) if reading_zh and state.fragment else None
             if draft and (ip.delta(text, previous) is not None
                           or not (span or live_en or (live_zh and ip.anchored_extension(previous, text)))):
                 return

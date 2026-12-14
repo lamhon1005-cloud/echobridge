@@ -103,6 +103,82 @@ def revised_clause_span(previous: str, current: str):
     return end, start
 
 
+_ZH_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*|[零一二三四五六七八九十百千万亿两]")
+
+
+def revised_tail_span(previous: str, current: str) -> tuple[int, int] | None:
+    """在中文已译前缀末尾发生多字/短句词修订（如“医务人员→医生”“弃医从医→弃了从医”）时，
+    按匹配的同类标点边界定位后续新句，避免 display_source 与草稿翻译同步卡死直到 final。
+
+    严格保护数字与否定极性：数字或否定变化时返回 None，绝不静默跳过。
+    """
+    if not _BREAK.search(previous[-1:]) or not re.search(r"[\u3400-\u9fff]", previous):
+        return None
+    before_units = list(_units(previous))
+    after_units = list(_units(current))
+    n = len(before_units)
+    if n < 4 or len(after_units) <= max(2, n - 3):
+        return None
+    before_keys = [w for w, _, _ in before_units]
+    prev_nums = _ZH_NUM_RE.findall(previous)
+    prev_neg = negative_statement(previous)
+    lo = max(3, n - 4)
+    hi = min(len(after_units) - 1, n + 4)
+    for k in range(lo, hi + 1):
+        end = after_units[k - 1][2]
+        start = after_units[k][1]
+        if not _BREAK.search(current[end:start]):
+            continue
+        if not current[start:].strip():
+            continue
+        cand_text = current[:start].rstrip()
+        if _ZH_NUM_RE.findall(cand_text) != prev_nums:
+            continue
+        if negative_statement(cand_text) != prev_neg:
+            continue
+        cand_keys = [w for w, _, _ in after_units[:k]]
+        # 要求句首前缀锚定，防止前面整体插入新句导致错位
+        if before_keys[0] != cand_keys[0]:
+            continue
+        if n >= 6 and before_keys[:2] != cand_keys[:2]:
+            continue
+        sm = SequenceMatcher(None, before_keys, cand_keys, autojunk=False)
+        matched = sum(blk.size for blk in sm.get_matching_blocks())
+        if n < 6:
+            # 短前缀（4–5 字，如“弃医从医,”→“弃了从医,”）：只允许 1 个汉字同长替换
+            if k != n or matched < n - 1:
+                continue
+            diffs = [(a, b) for a, b in zip(before_keys, cand_keys) if a != b]
+            if not all(re.fullmatch(r"[\u3400-\u9fff]", w) for pair in diffs for w in pair):
+                continue
+        elif matched / max(n, k) < 0.65:
+            continue
+        return end, start
+    return None
+
+
+def _display_unfreeze_tail(previous: str, current: str) -> str:
+    """仅用于显示层（display_source）：当中文流式持续增长但已译前缀遭多字修订时，
+    按句首锚定与后续标点提取新文字，避免屏幕识别字幕卡死十余秒直到 final。
+    """
+    before = list(_units(previous))
+    after = list(_units(current))
+    n = len(before)
+    if n < 4 or len(after) < n + 6:
+        return ""
+    before_keys = [w for w, _, _ in before]
+    after_keys = [w for w, _, _ in after]
+    prefix_need = min(3, n)
+    if before_keys[:prefix_need] != after_keys[:prefix_need]:
+        return ""
+    for k in range(max(prefix_need, n - 4), len(after)):
+        end = after[k - 1][2]
+        start = after[k][1]
+        if _BREAK.search(current[end:start]) and current[start:].strip():
+            return current[start:].strip()
+    return ""
+
+
 def join(prefix: str, part: str) -> str:
     part = part.strip()
     if not prefix or not part:
@@ -1023,7 +1099,8 @@ class Session:
         if not span and reading_zh and locked != state.source:
             span = covered(locked, shown)
         if not span and reading_zh and not state.fragment:
-            span = state.repaired_span(shown) or revised_clause_span(state.source, shown)
+            span = (state.repaired_span(shown) or revised_clause_span(state.source, shown)
+                    or revised_tail_span(state.source, shown))
         if span:
             # Preserve the speaker's first wording and any confirmed punctuation.
             end, start = span
@@ -1032,6 +1109,10 @@ class Session:
             tail = shown[start:]
         else:
             if not final and not anchored_extension(state.source, shown):
+                if reading_zh:
+                    unfrozen = _display_unfreeze_tail(state.source, shown)
+                    if unfrozen:
+                        return join_reading(locked, unfrozen, shown)
                 return locked
             tail = unspoken_tail(state.source, shown)
         return join_reading(locked, tail, shown) if reading_zh else join(locked, tail)

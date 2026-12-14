@@ -323,6 +323,7 @@ class _SpeechProgress:
         self.gaps: deque[float] = deque(maxlen=3)
         self.started = 0.0
         self.voiced = 0
+        self.quiet_run = 0
         self.seen_text = False
         self.suspect = False
         self.last_slow = 0.0
@@ -332,6 +333,7 @@ class _SpeechProgress:
         self.suspect = False
         self.started = 0.0
         self.voiced = 0
+        self.quiet_run = 0
 
     def sent(self, pcm: bytes, now: float) -> bool:
         if len(pcm) != PCM_CHUNK_BYTES:
@@ -343,11 +345,14 @@ class _SpeechProgress:
     def observe_level(self, level: float, now: float) -> bool:
         self.levels.append(level)
         if level < 250:
-            if all(x < 250 for x in list(self.levels)[-5:]):
+            self.quiet_run += 1
+            # 短气口（0.5s）不重计停滞时长，持续 ≥1.0s 真正静音才清零
+            if self.quiet_run >= 10:
                 self.voiced = 0
                 self.suspect = False
                 self.started = 0.0
             return False
+        self.quiet_run = 0
         if not self.voiced:
             self.started = now
         self.voiced += 1
@@ -368,6 +373,13 @@ class _SpeechProgress:
     def still_slow(self, now: float) -> bool:
         # 预连接期间若已恢复正常出字，别在之后的第一个停顿再打断健康会话。
         return bool(self.last_slow and now - self.last_slow <= 4.0)
+
+    def hard_stalled(self, now: float) -> bool:
+        """连续 ≥8.5s 有声无任何识别输出且停滞未恢复：不再无限苦等音量低谷，直接允许切线。"""
+        return bool(
+            self.seen_text and self.still_slow(now)
+            and self.voiced >= 85 and (now - self.started) >= 8.5
+        )
 
     def at_pause(self) -> bool:
         # 持续底噪下取近三秒相对音量低谷。仅用于选换线点，不做日常断句。
@@ -671,7 +683,8 @@ class GeminiTranscribeAsr:
             with self._final_lock:
                 slow = self._progress.sent(pcm, now)
                 if (self._standby_for is ws and self._audio_since_end and not self._awaiting
-                        and self._progress.still_slow(now) and self._progress.at_pause()):
+                        and self._progress.still_slow(now)
+                        and (self._progress.at_pause() or self._progress.hard_stalled(now))):
                     self._flushing = True
                     self._connecting = True
                     self._drain_done.clear()
@@ -700,7 +713,7 @@ class GeminiTranscribeAsr:
                 if self._closed or self._ws is not old or not self._alive or self._rotate_needed:
                     return
                 self._standby_for = old
-            self._cut.wait(12)
+            self._cut.wait(5.0)
             with self._state_lock:
                 self._standby_for = None
                 if not self._cut.is_set() or self._closed or self._ws is not old:
@@ -722,7 +735,8 @@ class GeminiTranscribeAsr:
                 if self._closed or self._ws is not old or not self._alive:
                     return
                 with self._final_lock:
-                    if (confirmed and not self._interim and not self._awaiting
+                    idle_dead = idle and self._progress.hard_stalled(time.monotonic())
+                    if ((confirmed or idle_dead) and not self._interim and not self._awaiting
                             and not self._rotate_needed):
                         retired = old
                         self._ws, standby = standby, None
@@ -753,7 +767,8 @@ class GeminiTranscribeAsr:
             with self._state_lock:
                 self._standby_for = None
                 self._recovering = False
-                self._recovery_after = time.monotonic() + 45.0
+                # 成功换线冷却 25s；未发生切换仅短冷却 6s，避免一次超时后 45s 失去停滞保护
+                self._recovery_after = time.monotonic() + (25.0 if retired is not None else 6.0)
                 if draining:
                     self._connecting = False
                     self._flushing = False

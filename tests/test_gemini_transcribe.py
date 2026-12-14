@@ -2131,3 +2131,56 @@ def test_gemini_short_translation_keeps_source_and_does_not_repeat():
     dst2 = "Have they finished dealing with the issues from yesterday? All done."
     units2 = live_caption_units(src2, cfg)
     assert final_caption_layout(cfg, src2, src2, dst2, units2, units2, {})[2][-1] == "All done."
+
+
+def test_continuous_speech_hard_stall_switches_without_waiting_for_pause(monkeypatch):
+    # 连续演讲中夹杂 0.5s 短换气且无 300ms 音量低谷：8.5s 有声无字直接触发 hard_stalled 并切线
+    watch = _SpeechProgress()
+    watch.progress()
+    now = 0.0
+    for idx in range(92):
+        # 在第 40–44 帧插 0.5s 短气口，不应清零停滞计时
+        level = 120 if 40 <= idx < 45 else (600 + 900 * (idx % 2))
+        now = idx / 10
+        watch.observe_level(level, now)
+    assert watch.still_slow(now)
+    assert not watch.at_pause()
+    assert watch.hard_stalled(now)
+
+    # 处于 ACTIVITY_END 且无待定原文的僵死连接：超时未回 turnComplete 仍应果断切到 standby
+    asr = build_asr(_cfg())
+    asr._alive = asr._opened = asr._recovering = True
+    asr._progress = watch
+    closed = []
+
+    class Sock:
+        def send(self, frame):
+            pass
+
+        def recv(self):
+            return '{"setupComplete": {}}'
+
+        def settimeout(self, timeout):
+            pass
+
+        def close(self):
+            closed.append(self)
+
+    old, new = Sock(), Sock()
+    asr._ws = old
+    asr._handle({"voiceActivity": {"type": "ACTIVITY_END"}}, ws=old)
+    monkeypatch.setattr(asr, "_dial", lambda: new)
+    monkeypatch.setattr(asr, "_receive", lambda ws: None)
+    monkeypatch.setattr(asr._progress, "hard_stalled", lambda t: True)
+
+    def cut(timeout):
+        asr._flushing = asr._connecting = True
+        asr._cut.set()
+        return True
+
+    monkeypatch.setattr(asr._cut, "wait", cut)
+    monkeypatch.setattr(asr._drain_done, "wait", lambda timeout: False)
+    asr._recover(old)
+    assert asr.recovery_count == 1
+    assert asr._ws is new
+    assert closed == [old]
