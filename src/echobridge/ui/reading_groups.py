@@ -15,6 +15,7 @@ from typing import NamedTuple
 from ..mt import interpreting as ip
 from ..mt.numbers import numeric_only
 from ..subtitle import ends_with_sentence
+from .textflow import split_sentences
 
 _ZH_CHAR = re.compile(r"[\u3400-\u9fff]")
 _LATIN_WORD = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)?")
@@ -128,6 +129,8 @@ class SpokenRowState:
     cumulative_prefixes: dict[int, str] = field(default_factory=dict)
     unassigned_target: str = ""
     aligned_spans: list[tuple[int, int, int, int]] = field(default_factory=list)
+    # 按译文切点位置缓存首次解析出的首读原文偏移，避免后续 cover_text 改写导致旧切点漂移
+    resolved_breaks_cache: dict[int, int] = field(default_factory=dict)
 
 
 def _has_sentence_stop(text: str) -> bool:
@@ -305,28 +308,46 @@ def _apply_numeric_in_groups(groups: list[ReadingGroup], new_text: str) -> bool:
     return True
 
 
-def _map_prefix_to_display(prefix_text: str, display_text: str) -> int | None:
+def _split_incoming_clauses(text: str) -> list[str]:
+    """将首次到达的文本按真实句末标点切为子段，避免单包跨句追加或长 final 粘连成一块。"""
+    text = (text or "").strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in split_sentences(text) if p.strip()]
+    return parts if len(parts) > 1 else [text]
+
+
+def _map_prefix_to_display(
+    prefix_text: str,
+    display_text: str,
+    *,
+    min_pos: int = 0,
+    max_pos: int | None = None,
+) -> int | None:
     """将翻译层某个原文前缀安全校准到首读拼接原文上的字符偏移。"""
     prefix_text = (prefix_text or "").strip()
     if not prefix_text:
-        return 0
+        return min_pos
     if not display_text:
         return None
-    if display_text.startswith(prefix_text):
-        return len(prefix_text)
+    if min_pos == 0 and display_text.startswith(prefix_text):
+        pos = len(prefix_text)
+        return pos if (max_pos is None or pos <= max_pos) else None
     span = ip.covered(prefix_text, display_text)
     if span is not None:
         end, start = span
-        # 包含紧跟的标点（不含后导空格）
         between = display_text[end:start]
-        punct_len = len(between.rstrip())
-        return end + punct_len
+        pos = end + len(between.rstrip())
+        if pos >= min_pos and (max_pos is None or pos <= max_pos):
+            return pos
     # 若 display_text 本身是 prefix_text 的前缀（云端在尾部扩写）
-    if ip.covered(display_text, prefix_text) is not None:
+    if min_pos == 0 and ip.covered(display_text, prefix_text) is not None:
         return len(display_text)
-    # Token 级回退对齐（仅在匹配证据充分时接受，否则返回 None 表示对齐不确定）
+    # Token 级回退对齐：限制在 [0, limit] 局部范围内，绝不跳去匹配后文远处的重复词
+    limit = len(display_text) if max_pos is None else min(len(display_text), max_pos)
+    window = display_text[:limit]
     a = ip.keys(prefix_text)
-    b = list(ip._units(display_text))
+    b = list(ip._units(window))
     if not a or not b:
         return None
     b_keys = [w for w, _, _ in b]
@@ -335,59 +356,73 @@ def _map_prefix_to_display(prefix_text: str, display_text: str) -> int | None:
     if not blocks:
         return None
     matched = sum(blk.size for blk in blocks)
-    # 必须覆盖至少 60% 的 token，且最后一个匹配块贴近 prefix 尾部（允许末尾最多 2 个修订词）
     last = blocks[-1]
-    if matched / len(a) < 0.6 or (len(a) - (last.a + last.size)) > 2:
+    tail_slack = 2 if len(a) < 15 else min(6, max(2, len(a) // 10))
+    if matched / len(a) < 0.6 or (len(a) - (last.a + last.size)) > tail_slack:
         return None
     end_idx = min(len(b) - 1, last.b + last.size - 1 + (len(a) - (last.a + last.size)))
     pos = b[end_idx][2]
-    # 吸收紧随标点
-    while pos < len(display_text) and display_text[pos] in ",，.。!！?？;；:：…":
+    while pos < limit and display_text[pos] in ",，.。!！?？;；:：…":
         pos += 1
-    return pos
+    return pos if pos >= min_pos else None
 
 
-def _resolve_break_offset(raw_a: int, cover: str, heard: str, display_text: str) -> int | None:
-    """校准单个 spoken_breaks 原文切点 raw_a 到首读原文 display_text 上的位置。"""
+def _is_disp_boundary(display_text: str, pos: int) -> bool:
+    if pos <= 0 or pos > len(display_text):
+        return False
+    if pos == len(display_text):
+        return True
+    prev_ch, next_ch = display_text[pos - 1], display_text[pos]
+    if prev_ch in ",，.。!！?？;；:：… " or next_ch in " \t\n":
+        return True
+    return _ZH_CHAR.match(prev_ch) is not None and _ZH_CHAR.match(next_ch) is not None
+
+
+def _resolve_break_offset(
+    raw_a: int,
+    raw_b: int,
+    cover: str,
+    heard: str,
+    display_text: str,
+    *,
+    last_a: int = 0,
+    cache: dict[int, int] | None = None,
+) -> int | None:
+    """校准单个 spoken_breaks 原文切点到首读原文 display_text 上的位置。"""
     if raw_a <= 0:
-        return 0
-    # 1. 如果显式提供了首读原文 heard（或 display_text 对应位置正是标点/词边界）
+        return last_a
+    # 1. 复用该译文切点首次解析时锁定的精确首读位置（防止后续 cover_text 改写拉偏旧切点）
+    if cache and raw_b in cache:
+        pos = cache[raw_b]
+        if last_a <= pos <= len(display_text):
+            return pos
+    max_window = min(len(display_text), max(last_a, raw_a) + 32)
+    # 2. 显式首读原文 heard 优先
     if heard and raw_a <= len(heard):
-        mapped = _map_prefix_to_display(heard[:raw_a], display_text)
+        mapped = _map_prefix_to_display(heard[:raw_a], display_text, min_pos=last_a, max_pos=max_window)
         if mapped is not None:
             return mapped
-    # 2. 若 cover 与 display_text 存在差异（空格或改写），优先用 cover[:raw_a] 校验，
-    #    但若 raw_a 本身是 reading_zh 的 heard 偏移（即 display_text[:raw_a] 落在标点边界
-    #    而 cover[:raw_a] 落在空白/词中），则直接采用 raw_a。
-    disp_ok = (
-        raw_a <= len(display_text)
-        and (
-            raw_a == len(display_text)
-            or display_text[raw_a - 1] in ",，.。!！?？;；:：… "
-            or display_text[raw_a] in " \t\n"
-            or (
-                _ZH_CHAR.match(display_text[raw_a - 1]) is not None
-                and _ZH_CHAR.match(display_text[raw_a]) is not None
-            )
-        )
+    # 3. 若 cover 存在且 raw_a 在 cover 边界上（英文常有空格/改写偏移），先用局部窗口映射到 display_text；
+    #    若 raw_a 本身是 reading_zh 的 heard 偏移（display_text 在标点处而 cover 不在），直接采用 raw_a。
+    disp_at_punct = (
+        last_a <= raw_a <= len(display_text)
+        and (raw_a == len(display_text) or display_text[raw_a - 1] in ",，.。!！?？;；:：…")
     )
-    if cover:
-        if raw_a <= len(cover):
-            cover_at_punct = (
-                raw_a == len(cover)
-                or cover[raw_a - 1] in ",，.。!！?？;；:：… "
-                or cover[raw_a] in " \t\n"
-            )
-            disp_at_punct = (
-                raw_a <= len(display_text)
-                and (raw_a == len(display_text) or display_text[raw_a - 1] in ",，.。!！?？;；:：…")
-            )
-            if disp_at_punct and not cover_at_punct:
-                return raw_a
-            mapped = _map_prefix_to_display(cover[:raw_a], display_text)
+    if cover and raw_a <= len(cover):
+        cover_at_punct = (
+            raw_a == len(cover)
+            or cover[raw_a - 1] in ",，.。!！?？;；:：…"
+            or (raw_a >= 2 and cover[raw_a - 1] == " " and cover[raw_a - 2] in ",，.。!！?？;；:：…")
+        )
+        if disp_at_punct and not cover_at_punct:
+            return raw_a
+        if cover_at_punct or cover[raw_a - 1] == " " or (raw_a < len(cover) and cover[raw_a] in " \t\n"):
+            mapped = _map_prefix_to_display(cover[:raw_a], display_text, min_pos=last_a, max_pos=max_window)
             if mapped is not None:
                 return mapped
-    if disp_ok:
+    if disp_at_punct:
+        return raw_a
+    if last_a <= raw_a <= len(display_text) and _is_disp_boundary(display_text, raw_a):
         return raw_a
     return None
 
@@ -422,18 +457,30 @@ def _strip_locked_prefix(text: str, prefix: str) -> tuple[str, str] | None:
 
 
 def _overlap_groups(u: int, v: int, spans: list[tuple[int, int]], display_text: str) -> list[int]:
-    """返回原文区间 [u, v) 实质覆盖的阅读组索引列表。"""
-    hit = []
+    """返回原文区间 [u, v) 实质覆盖的阅读组索引列表，忽略 1–2 字的标点/空格边界偏移渗漏。"""
+    raw_hits: list[tuple[int, int, int]] = []
+    piece_eff = len(display_text[u:v].strip(" \t\r\n,，.。!！?？;；:：…"))
     for k, (s, e) in enumerate(spans):
         lo, hi = max(u, s), min(v, e)
-        if lo < hi and display_text[lo:hi].strip(" \t\r\n,，.。!！?？;；:：…"):
-            hit.append(k)
-    if not hit and u < v:
-        # 仅有标点时归属到包含 u 的组
+        if lo < hi:
+            ov = len(display_text[lo:hi].strip(" \t\r\n,，.。!！?？;；:：…"))
+            if ov > 0:
+                g_eff = max(1, len(display_text[s:e].strip(" \t\r\n,，.。!！?？;；:：…")))
+                raw_hits.append((k, ov, g_eff))
+    if len(raw_hits) > 1 and piece_eff > 0:
+        filtered = [
+            k for k, ov, g_eff in raw_hits
+            if not (ov <= 2 and ov / piece_eff < 0.25 and ov / g_eff < 0.5)
+        ]
+        if filtered:
+            return filtered
+    if raw_hits:
+        return [k for k, _, _ in raw_hits]
+    if u < v:
         for k, (s, e) in enumerate(spans):
             if s <= u < e:
                 return [k]
-    return hit
+    return []
 
 
 class ReadingGroupStore:
@@ -459,16 +506,24 @@ class ReadingGroupStore:
             return self.rows.get(row)
         state = self.rows.get(row)
         if state is None:
+            clauses = _split_incoming_clauses(shown)
+            first_clause = clauses[0]
             state = SpokenRowState(
                 session_id=self.session_id,
                 row=row,
-                groups=[ReadingGroup((self.session_id, row, 0), shown, len(shown) if final else 0)],
-                source_text=shown,
+                groups=[ReadingGroup((self.session_id, row, 0), first_clause, len(first_clause) if final else 0)],
+                source_text=first_clause,
                 raw_source=raw or shown,
                 final_seen=final,
                 group_targets=[""],
             )
             self.rows[row] = state
+            for clause in clauses[1:]:
+                self._append_single_clause(state, clause)
+            state.source_text, _ = _join_groups(state.groups)
+            if final:
+                for g in state.groups:
+                    g.confirmed_len = len(g.text)
             return state
 
         state.raw_source = raw or shown
@@ -556,8 +611,9 @@ class ReadingGroupStore:
             if cov is not None:
                 end, start = cov
                 new_tail = shown[start:].strip()
-                had_unconfirmed = bool(last.text[last.confirmed_len:].strip())
-                # 只修订最后一组未确认尾部；若该尾部本已在本组显示过，绝不抽去新开一组
+                old_unconfirmed = last.text[last.confirmed_len:].strip()
+                had_unconfirmed = bool(old_unconfirmed)
+                # 只修订最后一组未确认尾部；原已显示过的尾部保留在本组，超出原尾部的新句正常分段
                 kept = last.text[: last.confirmed_len]
                 between = shown[end:start].rstrip()
                 if kept and (between or len(last.text) > last.confirmed_len):
@@ -568,9 +624,24 @@ class ReadingGroupStore:
                 state.retracted_tail = ""
                 if new_tail:
                     if not last.text:
-                        last.text = new_tail
+                        clauses = _split_incoming_clauses(new_tail)
+                        last.text = clauses[0]
+                        for clause in clauses[1:]:
+                            self._append_single_clause(state, clause)
                     elif had_unconfirmed:
-                        last.text = ip.join(last.text, new_tail)
+                        # 把与原未确认尾部重叠的句留在 last 组（0 迁移），后续新增句子按自然边界分段
+                        clauses = _split_incoming_clauses(new_tail)
+                        stay = ""
+                        rest_clauses: list[str] = []
+                        old_keys = len(ip.keys(old_unconfirmed))
+                        for idx_c, clause in enumerate(clauses):
+                            if idx_c == 0 or len(ip.keys(stay)) < old_keys:
+                                stay = ip.join(stay, clause)
+                            else:
+                                rest_clauses.append(clause)
+                        last.text = ip.join(last.text, stay)
+                        for clause in rest_clauses:
+                            self._append_single_clause(state, clause)
                     else:
                         self._append_addition(state, new_tail)
                 state.source_text, _ = _join_groups(groups)
@@ -582,14 +653,18 @@ class ReadingGroupStore:
                 return state
         elif len(groups) == 1 and last.confirmed_len == 0:
             # 第一组尚未确认任何字（例如首包误识后立即整句更正）
-            last.text = shown
+            clauses = _split_incoming_clauses(shown)
+            last.text = clauses[0]
             last.revision_reason = "asr_tail_replace"
             state.revision_log.append(("asr_tail_replace", shown))
             state.retracted_tail = ""
+            for clause in clauses[1:]:
+                self._append_single_clause(state, clause)
+            state.source_text, _ = _join_groups(groups)
             if final:
-                last.confirmed_len = len(last.text)
+                for g in groups:
+                    g.confirmed_len = len(g.text)
                 state.final_seen = True
-            state.source_text = shown
             self._realign(state)
             return state
 
@@ -679,6 +754,13 @@ class ReadingGroupStore:
         return None
 
     def _append_addition(self, state: SpokenRowState, addition: str) -> None:
+        addition = addition.strip()
+        if not addition:
+            return
+        for clause in _split_incoming_clauses(addition):
+            self._append_single_clause(state, clause)
+
+    def _append_single_clause(self, state: SpokenRowState, addition: str) -> None:
         addition = addition.strip()
         if not addition:
             return
@@ -774,34 +856,44 @@ class ReadingGroupStore:
         display_text, spans = _join_groups(groups)
         total_len = len(display_text)
 
-        # 1. 校验并校准翻译片段在首读原文上的区间
+        # 1. 校验并校准翻译片段在首读原文上的区间（单条异常切点局部忽略，不拖垮整段后续对齐）
         valid_breaks: list[tuple[int, int]] = []
         last_a, last_b = 0, 0
-        uncertain = False
         for raw_a, raw_b in state.mt_breaks:
             if not (0 < raw_b <= len(target)) or raw_b <= last_b:
                 continue
-            mapped_a = _resolve_break_offset(raw_a, state.mt_cover, state.mt_heard, display_text)
+            mapped_a = _resolve_break_offset(
+                raw_a, raw_b, state.mt_cover, state.mt_heard, display_text,
+                last_a=last_a,
+                cache=state.resolved_breaks_cache,
+            )
             if mapped_a is None or mapped_a < last_a:
-                uncertain = True
-                break
+                continue
+            state.resolved_breaks_cache.setdefault(raw_b, mapped_a)
             valid_breaks.append((mapped_a, raw_b))
             last_a, last_b = mapped_a, raw_b
 
+        cover_end: int | None
         if state.mt_cover:
             cover_end = _map_prefix_to_display(state.mt_cover, display_text)
-            if cover_end is None:
-                uncertain = True
+            if cover_end is None and state.mt_heard:
+                cover_end = _map_prefix_to_display(state.mt_heard, display_text)
         elif state.mt_heard:
             cover_end = _map_prefix_to_display(state.mt_heard, display_text)
-            if cover_end is None:
-                uncertain = True
         else:
             cover_end = total_len
 
-        if uncertain or (cover_end is not None and valid_breaks and cover_end < valid_breaks[-1][0]):
-            self._apply_uncertain_fallback(state, target)
-            return
+        if cover_end is None:
+            if not state.target_draft:
+                cover_end = total_len
+            else:
+                self._apply_uncertain_fallback(state, target)
+                return
+        elif not state.target_draft and state.mt_cover and state.mt_cover == state.raw_source:
+            cover_end = max(cover_end, total_len)
+
+        # 过滤超出当前 cover_end 的异常切点，避免旧切点倒挂
+        valid_breaks = [(a, b) for a, b in valid_breaks if a <= cover_end]
 
         assert cover_end is not None
         # 构建翻译片段 (src_start, src_end, dst_start, dst_end, dst_piece)
@@ -840,7 +932,31 @@ class ReadingGroupStore:
                 cum_dst = ip.join(cum_dst, piece)
                 continue
 
-            # 跨多组片段：尝试通过已知历史组前缀锚点逐级剥离已显示译文
+            # 跨多组片段：
+            # (a) 若跨越的阅读组由真实句末标点隔开，且译文按真实句末标点句数严格匹配，按自然句界精确分配（不按比例硬切）
+            dst_sents = [s.strip() for s in split_sentences(piece) if s.strip()]
+            src_counts = [max(1, len([s for s in split_sentences(groups[g].text) if s.strip()])) for g in hit]
+            all_ended = all(_has_sentence_stop(groups[g].text) for g in hit[:-1])
+            if all_ended and len(dst_sents) >= len(hit):
+                if len(dst_sents) == sum(src_counts):
+                    cursor = 0
+                    for g_idx, cnt in zip(hit, src_counts):
+                        seg_txt = ""
+                        for sent in dst_sents[cursor : cursor + cnt]:
+                            seg_txt = ip.join(seg_txt, sent)
+                        cursor += cnt
+                        out[g_idx] = ip.join(out[g_idx], seg_txt)
+                        coverage[g_idx] = tuple(sorted(set(coverage.get(g_idx, ())) | {g_idx}))
+                        cum_dst = ip.join(cum_dst, seg_txt)
+                    continue
+                if len(dst_sents) == len(hit):
+                    for g_idx, sent in zip(hit, dst_sents):
+                        out[g_idx] = ip.join(out[g_idx], sent)
+                        coverage[g_idx] = tuple(sorted(set(coverage.get(g_idx, ())) | {g_idx}))
+                        cum_dst = ip.join(cum_dst, sent)
+                    continue
+
+            # (b) 否则尝试通过已知历史组前缀锚点逐级剥离已显示译文
             remaining_groups = list(hit)
             remaining_text = piece
             while len(remaining_groups) > 1 and remaining_text:
@@ -864,7 +980,7 @@ class ReadingGroupStore:
                     break
 
             if remaining_text:
-                # 保持跨组译文完整：放在覆盖范围末组下显示一次，并保留所覆盖组的关联
+                # (c) 真正无法逐组分清的跨组整段译文：放在覆盖范围末组下完整显示一次，保留所覆盖组的关联
                 last_k = remaining_groups[-1]
                 out[last_k] = ip.join(out[last_k], remaining_text)
                 coverage[last_k] = tuple(sorted(set(coverage.get(last_k, ())) | set(remaining_groups)))

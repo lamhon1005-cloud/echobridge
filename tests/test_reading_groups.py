@@ -178,6 +178,7 @@ def test_late_mt_breaks_never_move_displayed_source_zh_en(qapp):
 def test_late_mt_breaks_never_move_displayed_source_en_zh(qapp):
     panel, overlay = _both(qapp, "en", "zh", motion="off")
     try:
+        # 场景 1：首包内含完整句号，到达时即清晰分成 2 组，且 "Are we just not" + "patient enough?" 顺接在第 2 组内
         a = "Markets seemed unimpressed."
         b = "Are we just not"
         b_full = "Are we just not patient enough?"
@@ -188,8 +189,7 @@ def test_late_mt_breaks_never_move_displayed_source_en_zh(qapp):
             v.apply_event(Event("partial", 1, s2, meta={"vid": 2, "spoken_source": s2}))
         _flush(panel, overlay, qapp)
 
-        # s1 首次到达时作为一个整体组，s2 追加 "patient enough?" 顺接在同组
-        assert len(panel._blocks[1]) == 1 and len(overlay._blocks[1]) == 1
+        assert len(panel._blocks[1]) == 2 and len(overlay._blocks[1]) == 2
         t_full = "市场似乎无动于衷。难道我们只是不够耐心吗？"
         cut_src = len(a)
         cut_dst = len("市场似乎无动于衷。")
@@ -199,10 +199,25 @@ def test_late_mt_breaks_never_move_displayed_source_en_zh(qapp):
             }))
         _flush(panel, overlay, qapp)
 
-        # 切点落入已有组内部：不拆分、不迁移，两个译文片段依次合并到同一组内
-        assert len(panel._blocks[1]) == 1 and len(overlay._blocks[1]) == 1
-        assert overlay._blocks[1][0].caption[0] == s2
-        assert overlay._blocks[1][0].caption[2] == t_full
+        assert len(panel._blocks[1]) == 2 and len(overlay._blocks[1]) == 2
+        assert overlay._blocks[1][0].caption[0] == a
+        assert overlay._blocks[1][0].caption[2] == "市场似乎无动于衷。"
+        assert overlay._blocks[1][1].caption[0] == b_full
+        assert overlay._blocks[1][1].caption[2] == "难道我们只是不够耐心吗？"
+
+        # 场景 2：同一组内部（逗号衔接）收到迟到切点，不拆分、不迁移，两个译文片段合并到同一组内
+        c1 = "Markets seemed unimpressed, and are we just not"
+        c2 = c1 + " patient enough?"
+        for v in (panel, overlay):
+            v.apply_event(Event("partial", 2, c1, meta={"vid": 1, "spoken_source": c1}))
+            v.apply_event(Event("partial", 2, c2, meta={"vid": 2, "spoken_source": c2}))
+            v.apply_event(Event("draft_translation", 2, t_full, meta={
+                "seq": 1, "cover_text": c2, "spoken_breaks": ((len("Markets seemed unimpressed,"), cut_dst),),
+            }))
+        _flush(panel, overlay, qapp)
+        assert len(panel._blocks[2]) == 1 and len(overlay._blocks[2]) == 1
+        assert overlay._blocks[2][0].caption[0] == c2
+        assert overlay._blocks[2][0].caption[2] == t_full
     finally:
         panel.close()
         overlay.close()
@@ -479,3 +494,74 @@ def test_overlay_overflow_trims_previous_top_lines_and_keeps_font_size(qapp):
         assert ov._review_anchor is None
     finally:
         ov.close()
+
+
+# ------------------------------------------------------------------ 7. 实测问题回归：长段分段、旧切点防漂移与跨组句界对齐
+def test_single_packet_multi_sentence_and_unconfirmed_tail_still_segment():
+    """单包跨句界追加及未确认尾部修订后附带多句新内容，不能合坨成一大块。"""
+    store = ReadingGroupStore()
+    s1 = "We can't have names that only work in English, which is the anti-"
+    s2 = s1 + "obesity drug. Now, to make sure everybody's on the same page."
+    s3 = s2 + " What is the name of your drug? Okay, the name is Zepbound."
+    store.note_source(1, s1)
+    store.note_source(1, s2)
+    assert [v.source for v in store.display(1)] == [
+        "We can't have names that only work in English, which is the anti-obesity drug.",
+        "Now, to make sure everybody's on the same page.",
+    ]
+    # 修订最后一组未确认尾部并一次附带两句新话：原未确认句留在本组，后续新句继续分段
+    revised = s1 + "obesity drug. Now, to make sure everyone is on the same page. What is the name of your drug? Okay, the name is Zepbound."
+    store.note_source(1, revised, final=True)
+    views = store.display(1)
+    assert len(views) == 4
+    assert views[0].source.endswith("anti-obesity drug.")
+    assert views[1].source == "Now, to make sure everyone is on the same page."
+    assert views[2].source == "What is the name of your drug?"
+    assert views[3].source == "Okay, the name is Zepbound."
+
+
+def test_old_breaks_do_not_jump_to_repeated_words_or_shift_groups():
+    """云端改写加长 cover_text 且后文有重复词时，旧切点不漂移、不锁死整段对齐，跨组按句末标点归位。"""
+    store = ReadingGroupStore()
+    g0 = "Can I ask you about China?"
+    g1 = "Are we just not patient enough?"
+    g2 = "How do you look at the Chinese market?"
+    g3 = "So, we're about to"
+    store.note_source(1, g0)
+    store.note_source(1, f"{g0} {g1}")
+    store.note_source(1, f"{g0} {g1} How do you look")
+    t1 = "我可以问你关于中国的问题吗？是不是我们不够有耐心？你怎么看"
+    br1 = ((len(g0), len("我可以问你关于中国的问题吗？")), (len(g0) + 1 + len(g1), len("我可以问你关于中国的问题吗？是不是我们不够有耐心？")))
+    store.note_translation(1, t1, br1, cover=f"{g0} {g1} How do you look", draft=True)
+
+    # 新增 g2 结尾与 g3，同时云端在 cover_text 前半段多插了语气词使下标后移
+    store.note_source(1, f"{g0} {g1} {g2} {g3}", final=True)
+    t2 = "我可以问你关于中国的问题吗？是不是我们不够有耐心？你怎么看中国市场？那么，我们即将"
+    rewritten_cover = f"Um, well, {g0} You know, {g1} {g2} {g3}"
+    store.note_translation(1, t2, br1, cover=rewritten_cover, draft=False)
+    views = store.display(1)
+    assert not store.rows[1].unassigned_target
+    assert [v.target for v in views] == [
+        "我可以问你关于中国的问题吗？",
+        "是不是我们不够有耐心？",
+        "你怎么看中国市场？",
+        "那么，我们即将",
+    ]
+
+
+def test_one_char_boundary_bleed_does_not_pull_translation_into_next_group():
+    """1–2 字的标点/空格偏移渗漏不能把前一组整句译文拖进下一组。"""
+    store = ReadingGroupStore()
+    g0 = "十多年前呢,我也是一个普通的大夫,每天盲目奔波在这个临床的第一线抢救了很多病人。"
+    g1 = "我们心血管医生天天在教导别人改善生活方式。"
+    store.note_source(1, g0)
+    store.note_source(1, g0 + g1, final=True)
+    # 模拟上游因多一个逗号，切点落在 len(g0) + 1（渗入 g1 首字“我”）
+    t0_a = "More than ten years ago, on the clinical front line,"
+    t0_b = " saving many patients."
+    t1 = " We cardiovascular doctors teach others to improve their lifestyle."
+    breaks = ((33, len(t0_a)), (len(g0) + 1, len(t0_a + t0_b)))
+    store.note_translation(1, t0_a + t0_b + t1, breaks, cover=g0.replace("第一线抢", "第一线,抢") + g1, draft=False)
+    views = store.display(1)
+    assert views[0].target == (t0_a + t0_b).strip()
+    assert views[1].target == t1.strip()
