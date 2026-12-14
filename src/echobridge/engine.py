@@ -38,6 +38,7 @@ from .mt.context import ContextScope, ContextSnapshot, ContextWindow
 from .mt.factory import build_translator
 from .mt.glossary import Glossary, GlossaryError, InjectionPlan, TermHint, plan_injection
 from .mt import numbers as spoken_numbers
+from .term_watch import TermWatcher, watch_enabled
 from .subtitle import (
     PHRASE_BREAK,
     PUNCT_MIN_CHARS,
@@ -351,7 +352,13 @@ class Engine:
         #: 必然比屏上那版短——不记住这个，译文就会「缩回去再长出来」。
         self._mt_preview_last: dict[int, str] = {}
         self._mt_preview_lock = threading.Lock()
-        self._translate = cfg.mode != "asr"
+        self._translate = cfg.mode == "interp"
+        # 专业术语/专有名词旁路：独立线程，不占主翻译队列；只在本场 start 时激活。
+        self._term_watch = (
+            TermWatcher(cfg, self._on_terms_event)
+            if getattr(cfg, "terms", None) is not None
+            else None
+        )
         # 本地用量：各家都没有公开的额度查询 API，只能自己记实际送出去的音频时长
         self._usage = UsageTracker()
         # 异步落句：已发过字幕、还在等真 final 的句子（等到了要原地修正）
@@ -472,7 +479,7 @@ class Engine:
         self._vad = build_vad(vad, self.cfg.audio.block_ms)
         # 识别模式（只要原文）下翻译层整个空转：不建连接、不发草稿。
         # 放在这里而不是每次发事件时判断——省掉一次 TLS 建连和一堆空跑线程。
-        self._translate = self.cfg.mode != "asr"
+        self._translate = self.cfg.mode == "interp"
         if not self._translate or getattr(self._asr, "provides_translation", False):
             from .mt.base import PassthroughTranslator
 
@@ -885,6 +892,9 @@ class Engine:
                 )
                 self._cap = cap
             # 线程/设备在锁内启动，stop() 拿到的线程快照一定是活的
+            if self._term_watch is not None:
+                self._term_watch.reload(self.cfg)
+                self._term_watch.start(run)
             self._loop_t.start()
             self._feeder_t.start()
             self._mt_t.start()
@@ -925,6 +935,8 @@ class Engine:
             # “已停 + deadline 仍为 0”的空队列分支里直接 break，尾句不落稿也不 flush。
             self._drain_deadline = time.perf_counter() + 3.0
             self._stop.set()
+        if self._term_watch is not None:
+            self._term_watch.stop()
         # 锁外做所有可能阻塞的事：停设备、join、close、通知。
         # 顺序很重要：先停生产者，再让消费者把队列里剩下的音频处理完。
         # 原来的顺序是 `_stop.set()` → 立刻退循环，采集线程最后补的那 0.5 秒静音
@@ -1207,6 +1219,25 @@ class Engine:
             self._close_asr_instance(self._asr)
         self._asr = None
         self._mt = None
+        if self._term_watch is not None:
+            self._term_watch.stop()
+
+    def reload_terms_config(self) -> None:
+        """术语配置保存后刷新：重读术语表、重新判定模式是否启用旁路。"""
+        if self._term_watch is not None:
+            self._term_watch.reload(self.cfg, reload_glossary=True)
+
+    def terms_glossary_status(self) -> tuple[int, str]:
+        if self._term_watch is None:
+            return 0, ""
+        return self._term_watch.glossary_status()
+
+    def _on_terms_event(self, row_id: int, meta: dict, mode: str) -> None:
+        if meta.get("run") != self._run_no:
+            return
+        if not self.running and not self.draining:
+            return
+        self._emit(Event("terms", row_id, "", meta=dict(meta)))
 
     def provider_name(self) -> str:
         """当前真正在跑的引擎名（降级后要反映降级目标，不是配置里那个）。"""
@@ -2703,6 +2734,8 @@ class Engine:
         if self._mt_audit is not None:
             self._mt_audit.note("source_final", row=row_id, seg=seg_id, rev=rev, onset=seg.t_onset)
         self._emit(Event("final", row_id, text, meta=meta))
+        if not placeholder and self._term_watch is not None:
+            self._term_watch.submit_final(row_id, text, rev)
         # 一段一译：每行自己的译文贴自己的块。自带译文的引擎
         # （Azure/Qwen 一体）不走翻译线程，否则同一句会译两遍。
         # **按产出这段定稿的识别器判**：降级后旧识别器的迟到回调仍自带终译，
@@ -2798,6 +2831,8 @@ class Engine:
         )
         if not ok:
             return False, reason
+        if not draft and self._term_watch is not None:
+            self._term_watch.submit_translation(row_id, text)
         if preview_request is None:
             # 正式译文（写进 Line 的那条）到了：**它就是屏上这一版的基线**。
             # 下一条流式请求的头几个切片比它短就压住，等流过它再换。

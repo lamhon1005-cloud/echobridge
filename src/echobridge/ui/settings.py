@@ -17,6 +17,7 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QColorDialog,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
@@ -54,7 +55,7 @@ from .google_options import (
     compatible_location as google_compatible_location,
     suggest as google_suggest,
 )
-from .preview import SubtitlePreview
+from .preview import SubtitlePreview, TermPreview
 from .theme import BG, PANEL_QSS, style_all_combos
 
 # 引擎/语种都由 capabilities 派生，这里不再手写第二份清单
@@ -119,6 +120,7 @@ class SettingsDialog(QDialog):
         self._add_page("rumble2_flash", self._card_local_rumble())
         self._add_page("local_mt", self._card_local_mt())
         self._add_page("overlay", self._card_overlay())
+        self._add_page("terms", self._card_terms())
         card, layout = self._card("外观")
         self.appearance = AppearanceControls(cfg.ui)
         layout.addWidget(self.appearance)
@@ -473,6 +475,7 @@ class SettingsDialog(QDialog):
                 self._nav_item(cloud_mt, cap.choice_label(), "mt", key, cap=cap)
         self._nav_item(self.navigation, "本地运行设置", "shared")
         self._nav_item(self.navigation, "字幕条", "overlay")
+        self._nav_item(self.navigation, "专业术语", "terms")
         self._nav_item(self.navigation, "外观", "appearance")
         self._nav_item(self.navigation, "更新", "update")
         self._nav_item(self.navigation, "凭证包", "credentials")
@@ -1181,6 +1184,14 @@ class SettingsDialog(QDialog):
         self.chk_ov_src = QCheckBox("同时显示原文（小字在译文上方）")
         self.chk_ov_src.setToolTip("只看译文时关掉，字幕会更紧凑。")
         form.addRow("", self.chk_ov_src)
+        self.chk_ov_dst_bold = QCheckBox("常规译文加粗")
+        self.chk_ov_dst_bold.setToolTip(
+            "默认不加粗（Normal 400），这样专业术语加粗高亮时层次更分明。"
+        )
+        form.addRow("", self.chk_ov_dst_bold)
+        btn_terms = QPushButton("前往专业术语高亮设置 →")
+        btn_terms.clicked.connect(self._goto_terms_page)
+        form.addRow("", btn_terms)
         lay.addLayout(form)
 
         # 实时样品：改上面任一滑块立刻反映出来，不用跑去屏幕上试
@@ -1192,6 +1203,7 @@ class SettingsDialog(QDialog):
         ):
             w.valueChanged.connect(self._refresh_preview)
         self.chk_ov_src.toggled.connect(self._refresh_preview)
+        self.chk_ov_dst_bold.toggled.connect(self._refresh_preview)
 
         row = QHBoxLayout()
         btn = QPushButton("按屏幕宽度铺满")
@@ -1203,6 +1215,437 @@ class SettingsDialog(QDialog):
         lay.addLayout(row)
         return card
 
+    # ------------------------------------------------------------------ 专业术语
+    def _card_terms(self) -> QFrame:
+        from ..config import TermsConfig
+
+        card, lay = self._card(
+            "专业术语",
+            "术语来自本地术语表（L1）与 AI 抽取（L2）。可只做行内高亮，也可同时显示右侧术语框；"
+            "「专业术语」工作模式会以术语对为主体显示在字幕位置。",
+        )
+        self.term_preview = TermPreview()
+        lay.insertWidget(1, self.term_preview)
+        form = QFormLayout()
+        form.setSpacing(8)
+        form.addRow(QLabel("① 启用与来源"))
+        self.cmb_tr_display = QComboBox()
+        for label, value in (
+            ("关闭", "off"),
+            ("行内高亮", "inline"),
+            ("仅右侧术语框", "panel"),
+            ("行内高亮 + 右侧术语框", "both"),
+        ):
+            self.cmb_tr_display.addItem(label, value)
+        form.addRow("显示方式", self.cmb_tr_display)
+        self.cmb_tr_source = QComboBox()
+        for label, value in (
+            ("术语表 + AI", "hybrid"),
+            ("仅本地术语表", "glossary"),
+            ("仅 AI 抽取", "ai"),
+        ):
+            self.cmb_tr_source.addItem(label, value)
+        form.addRow("术语来源", self.cmb_tr_source)
+        self.chk_tr_asr = QCheckBox("识别模式下也启用行内术语高亮")
+        form.addRow("", self.chk_tr_asr)
+
+        form.addRow(QLabel("② 术语表与 AI 抽取"))
+        self.ed_tr_glossary = QLineEdit()
+        self.ed_tr_glossary.setPlaceholderText("本地 .json / .csv 术语表路径，留空则沿用翻译术语表")
+        row = QHBoxLayout()
+        row.addWidget(self.ed_tr_glossary, 1)
+        btn = QPushButton("浏览…")
+        btn.clicked.connect(self._terms_pick_glossary)
+        row.addWidget(btn)
+        btn_check = QPushButton("校验")
+        btn_check.clicked.connect(self._terms_validate_glossary)
+        row.addWidget(btn_check)
+        btn_tpl = QPushButton("导出模板")
+        btn_tpl.clicked.connect(self._terms_export_template)
+        row.addWidget(btn_tpl)
+        form.addRow("术语表文件", row)
+        self.lab_tr_glossary = QLabel("尚未配置术语表")
+        self.lab_tr_glossary.setObjectName("sub")
+        form.addRow("", self.lab_tr_glossary)
+        self.ed_tr_domain = QLineEdit()
+        self.ed_tr_domain.setPlaceholderText("领域（可空；如 legal / medical / it）")
+        form.addRow("领域", self.ed_tr_domain)
+
+        self.cmb_tr_ai_provider = QComboBox()
+        for label, value in (
+            ("自动（优先 DeepSeek）", "auto"),
+            ("DeepSeek", "deepseek"),
+            ("OpenAI 兼容", "llm"),
+            ("自定义", "custom"),
+        ):
+            self.cmb_tr_ai_provider.addItem(label, value)
+        form.addRow("AI 服务商", self.cmb_tr_ai_provider)
+        self.cmb_tr_ai_provider.currentIndexChanged.connect(self._terms_update_ai_rows)
+        self._tr_ai_custom_box = QWidget()
+        _cf = QFormLayout(self._tr_ai_custom_box)
+        _cf.setContentsMargins(0, 0, 0, 0)
+        _cf.setSpacing(8)
+        self.ed_tr_ai_base = QLineEdit()
+        self.ed_tr_ai_base.setPlaceholderText("https://api.example.com/v1")
+        _cf.addRow("AI 地址", self.ed_tr_ai_base)
+        self.ed_tr_ai_key = QLineEdit()
+        self.ed_tr_ai_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_tr_ai_key.setPlaceholderText("留空则沿用 DeepSeek 密钥")
+        _cf.addRow("AI 密钥", self.ed_tr_ai_key)
+        self.ed_tr_ai_model = QLineEdit()
+        self.ed_tr_ai_model.setPlaceholderText("模型名称")
+        _cf.addRow("AI 模型", self.ed_tr_ai_model)
+        form.addRow(self._tr_ai_custom_box)
+        row = QHBoxLayout()
+        btn_ai_test = QPushButton("测试术语抽取")
+        btn_ai_test.clicked.connect(self._terms_test_ai)
+        row.addWidget(btn_ai_test)
+        self.lab_tr_ai = QLabel("")
+        self.lab_tr_ai.setObjectName("sub")
+        row.addWidget(self.lab_tr_ai, 1)
+        form.addRow("", row)
+        self.spn_tr_ai_timeout = QDoubleSpinBox()
+        self.spn_tr_ai_timeout.setRange(1.0, 30.0)
+        self.spn_tr_ai_timeout.setDecimals(1)
+        self.spn_tr_ai_timeout.setSuffix(" s")
+        form.addRow("AI 超时", self.spn_tr_ai_timeout)
+        self.spn_tr_ai_max = QSpinBox()
+        self.spn_tr_ai_max.setRange(1, 6)
+        self.spn_tr_ai_max.setSuffix(" 条/句")
+        form.addRow("每句最多术语", self.spn_tr_ai_max)
+        self.chk_tr_proper = QCheckBox("抽取专有名词")
+        form.addRow("", self.chk_tr_proper)
+        self.chk_tr_domain_terms = QCheckBox("抽取专业术语")
+        form.addRow("", self.chk_tr_domain_terms)
+
+        form.addRow(QLabel("③ 术语高亮样式"))
+        presets = QHBoxLayout()
+        self._tr_color_presets = ("#FF6B6B", "#FFB84D", "#4DD0E1", "#5CE6A0", "#C084FC", "#FFFFFF")
+        for color in self._tr_color_presets:
+            sw = QPushButton("")
+            sw.setFixedSize(24, 24)
+            sw.setToolTip(color)
+            sw.setStyleSheet(
+                f"QPushButton {{ background: {color}; border: 1px solid rgba(0,0,0,0.35); border-radius: 6px; }}"
+            )
+            sw.clicked.connect(lambda _=False, c=color: self._terms_set_color(c))
+            presets.addWidget(sw)
+        presets.addStretch(1)
+        form.addRow("预设颜色", presets)
+        self.ed_tr_color = QLineEdit()
+        self.ed_tr_color.setMaxLength(7)
+        row = QHBoxLayout()
+        row.addWidget(self.ed_tr_color, 1)
+        btn_color = QPushButton("选颜色…")
+        btn_color.clicked.connect(lambda: self._terms_pick_color(self.ed_tr_color))
+        row.addWidget(btn_color)
+        form.addRow("高亮颜色", row)
+        self.cmb_tr_color_mode = QComboBox()
+        for label, value in (("统一颜色", "single"), ("同词同色配对", "paired")):
+            self.cmb_tr_color_mode.addItem(label, value)
+        form.addRow("高亮配色", self.cmb_tr_color_mode)
+        self.ed_tr_palette = QLineEdit()
+        self.ed_tr_palette.setPlaceholderText("#FF6B6B, #FFB84D, #4DD0E1, #B388FF")
+        form.addRow("调色板", self.ed_tr_palette)
+        self.chk_tr_bold = QCheckBox("高亮术语加粗")
+        form.addRow("", self.chk_tr_bold)
+        box, self.spn_tr_scale = self._make_slider(90, 140, 100, " %", step=5)
+        self.sld_tr_scale = self.spn_tr_scale
+        form.addRow("高亮字号", box)
+        self.chk_tr_tint = QCheckBox("高亮术语加底色")
+        form.addRow("", self.chk_tr_tint)
+        self.cmb_tr_scope = QComboBox()
+        for label, value in (
+            ("原文与译文同步", "both"), ("仅译文", "dst_only"), ("仅原文", "src_only")
+        ):
+            self.cmb_tr_scope.addItem(label, value)
+        form.addRow("高亮范围", self.cmb_tr_scope)
+
+        form.addRow(QLabel("④ 右侧伴随术语框与纯术语流"))
+        self.cmb_tr_panel_vis = QComboBox()
+        for label, value in (
+            ("出现术语时自动弹出", "auto"), ("始终停靠显示", "always")
+        ):
+            self.cmb_tr_panel_vis.addItem(label, value)
+        form.addRow("术语框可见性", self.cmb_tr_panel_vis)
+        self.cmb_tr_panel_side = QComboBox()
+        for label, value in (("右侧", "right"), ("左侧", "left")):
+            self.cmb_tr_panel_side.addItem(label, value)
+        form.addRow("术语框位置", self.cmb_tr_panel_side)
+        self.cmb_tr_scroll = QComboBox()
+        for label, value in (
+            ("行位对齐 + 自底向上", "row_synced"), ("紧凑连续向上", "compact_stream")
+        ):
+            self.cmb_tr_scroll.addItem(label, value)
+        form.addRow("术语框滚动", self.cmb_tr_scroll)
+        self.spn_tr_hide = QSpinBox()
+        self.spn_tr_hide.setRange(0, 180)
+        self.spn_tr_hide.setSingleStep(10)
+        self.spn_tr_hide.setSuffix(" s")
+        self.spn_tr_hide.setSpecialValueText("不自动隐藏")
+        self.spn_tr_hide.valueChanged.connect(self._tr_clamp_hide)
+        form.addRow("自动隐藏", self.spn_tr_hide)
+        self.spn_tr_width = QSpinBox()
+        self.spn_tr_width.setRange(220, 560)
+        self.spn_tr_width.setSuffix(" px")
+        form.addRow("术语框宽度", self.spn_tr_width)
+        self.spn_tr_font = QSpinBox()
+        self.spn_tr_font.setRange(12, 40)
+        self.spn_tr_font.setSuffix(" px")
+        form.addRow("术语框字号", self.spn_tr_font)
+        self.chk_tr_panel_bold = QCheckBox("术语框加粗")
+        form.addRow("", self.chk_tr_panel_bold)
+        self.ed_tr_panel_color = QLineEdit()
+        self.ed_tr_panel_color.setPlaceholderText("留空跟随高亮主色")
+        row = QHBoxLayout()
+        row.addWidget(self.ed_tr_panel_color, 1)
+        btn_pcolor = QPushButton("选颜色…")
+        btn_pcolor.clicked.connect(lambda: self._terms_pick_color(self.ed_tr_panel_color))
+        row.addWidget(btn_pcolor)
+        form.addRow("术语框文字颜色", row)
+        self.chk_tr_panel_color_follow = QCheckBox("跟随高亮主色")
+        form.addRow("", self.chk_tr_panel_color_follow)
+        self.chk_tr_explain = QCheckBox("术语框显示释义")
+        form.addRow("", self.chk_tr_explain)
+        self.spn_tr_max_rows = QSpinBox()
+        self.spn_tr_max_rows.setRange(10, 1000)
+        self.spn_tr_max_rows.setSuffix(" 条")
+        form.addRow("术语框最多保留", self.spn_tr_max_rows)
+        lay.addLayout(form)
+
+        self._tr_preview_src = self.term_preview.src_label
+        self._tr_preview_dst = self.term_preview.dst_label
+        self._tr_widgets = (
+            self.cmb_tr_display, self.cmb_tr_source, self.chk_tr_asr,
+            self.ed_tr_glossary, self.ed_tr_domain, self.cmb_tr_ai_provider,
+            self.ed_tr_ai_base, self.ed_tr_ai_key, self.ed_tr_ai_model,
+            self.spn_tr_ai_timeout, self.spn_tr_ai_max, self.chk_tr_proper,
+            self.chk_tr_domain_terms, self.ed_tr_color, self.cmb_tr_color_mode,
+            self.ed_tr_palette, self.chk_tr_bold, self.spn_tr_scale, self.chk_tr_tint,
+            self.cmb_tr_scope, self.cmb_tr_panel_vis, self.cmb_tr_panel_side,
+            self.cmb_tr_scroll, self.spn_tr_hide, self.spn_tr_width, self.spn_tr_font,
+            self.chk_tr_panel_bold, self.ed_tr_panel_color, self.chk_tr_panel_color_follow,
+            self.chk_tr_explain, self.spn_tr_max_rows,
+        )
+        self.cmb_tr_color_mode.currentIndexChanged.connect(self._refresh_terms_preview)
+        self.ed_tr_color.textChanged.connect(self._refresh_terms_preview)
+        self.ed_tr_palette.textChanged.connect(self._refresh_terms_preview)
+        self.chk_tr_bold.toggled.connect(self._refresh_terms_preview)
+        self.spn_tr_scale.valueChanged.connect(self._refresh_terms_preview)
+        self.chk_tr_tint.toggled.connect(self._refresh_terms_preview)
+        self.cmb_tr_scope.currentIndexChanged.connect(self._refresh_terms_preview)
+        for w in (
+            self.cmb_tr_display, self.cmb_tr_panel_vis, self.cmb_tr_panel_side,
+            self.cmb_tr_scroll, self.chk_tr_panel_bold, self.chk_tr_explain,
+        ):
+            if isinstance(w, QComboBox):
+                w.currentIndexChanged.connect(self._refresh_terms_preview)
+            else:
+                w.toggled.connect(self._refresh_terms_preview)
+        self.ed_tr_panel_color.textChanged.connect(self._refresh_terms_preview)
+        self.chk_tr_panel_color_follow.toggled.connect(self._tr_toggle_panel_color)
+        self.spn_tr_hide.valueChanged.connect(self._refresh_terms_preview)
+        self.spn_tr_width.valueChanged.connect(self._refresh_terms_preview)
+        self.spn_tr_font.valueChanged.connect(self._refresh_terms_preview)
+        return card
+
+    def _terms_pick_glossary(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择术语表", self.ed_tr_glossary.text().strip(),
+            "术语表 (*.json *.csv);;所有文件 (*)",
+        )
+        if path:
+            self.ed_tr_glossary.setText(path)
+
+    def _terms_pick_color(self, edit: QLineEdit) -> None:
+        current = QColor(edit.text().strip() or "#FF6B6B")
+        chosen = QColorDialog.getColor(current, self, "选择术语颜色")
+        if chosen.isValid():
+            edit.setText(chosen.name().upper())
+
+    def _terms_set_color(self, color: str) -> None:
+        self.ed_tr_color.setText(color)
+        self._refresh_terms_preview()
+
+    def _tr_clamp_hide(self, value: int) -> None:
+        if 0 < int(value) < 10:
+            self.spn_tr_hide.blockSignals(True)
+            self.spn_tr_hide.setValue(10)
+            self.spn_tr_hide.blockSignals(False)
+            self._refresh_terms_preview()
+
+    def _tr_toggle_panel_color(self, checked: bool) -> None:
+        if checked:
+            self.ed_tr_panel_color.setText("")
+        self.ed_tr_panel_color.setEnabled(not checked)
+        self._refresh_terms_preview()
+
+    def _terms_update_ai_rows(self, *_args) -> None:
+        provider = self.cmb_tr_ai_provider.currentData() or "auto"
+        self._tr_ai_custom_box.setVisible(provider == "custom")
+
+    def _terms_validate_glossary(self, *_args) -> None:
+        from ..config import resolved_glossary_path
+        draft = deepcopy(self.cfg)
+        self._collect_terms(draft.terms)
+        path = resolved_glossary_path(draft)
+        if not path:
+            self.lab_tr_glossary.setText("尚未配置术语表（AI 抽取仍可使用）")
+            return
+        try:
+            from ..mt.glossary import Glossary
+            glossary = Glossary.load(path)
+            self.lab_tr_glossary.setText(f"已加载 {len(glossary.terms)} 条 · {path}")
+        except Exception as exc:
+            self.lab_tr_glossary.setText(f"术语表无法加载：{exc}")
+
+    def _terms_export_template(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出术语表模板", "glossary-template.csv", "CSV 术语表 (*.csv)"
+        )
+        if not path:
+            return
+        try:
+            from ..mt.glossary import CSV_FIELDS
+            import csv
+            with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=CSV_FIELDS, lineterminator="\n")
+                writer.writeheader()
+                writer.writerow({
+                    "source": "Transformer", "target": "Transformer",
+                    "src_lang": "auto", "dst_lang": "auto", "domain": "general",
+                    "mandatory": "false", "aliases": "Transformers", "note": "",
+                })
+            self.lab_tr_glossary.setText(f"已导出模板：{path}")
+        except OSError as exc:
+            self.lab_tr_glossary.setText(f"导出失败：{exc}")
+
+    def _terms_test_ai(self) -> None:
+        draft = deepcopy(self.cfg)
+        try:
+            self._collect_terms(draft.terms)
+        except Exception as exc:
+            self.lab_tr_ai.setText(f"参数无效：{exc}")
+            return
+        self.lab_tr_ai.setText("测试中…")
+
+        def work():
+            from ..term_watch import probe_ai
+            return probe_ai(draft)
+
+        def done(result) -> None:
+            try:
+                items = result
+                if not items:
+                    self.lab_tr_ai.setText("未抽取到术语（请检查提示词/模型）")
+                    return
+                preview = "、".join(
+                    f"{x.get('source', '')}→{x.get('target', '')}" for x in items[:4]
+                )
+                self.lab_tr_ai.setText(f"抽取到 {len(items)} 条：{preview}")
+            except Exception as exc:
+                self.lab_tr_ai.setText(f"测试失败：{exc}")
+
+        run_background(self, work, done)
+
+    def _refresh_terms_preview(self, *_args) -> None:
+        if not hasattr(self, "_tr_preview_src"):
+            return
+        draft = deepcopy(self.cfg.terms)
+        try:
+            self._collect_terms(draft)
+        except Exception:
+            draft = self.cfg.terms
+        palette = [
+            p.strip().upper() for p in self.ed_tr_palette.text().replace("，", ",").split(",")
+            if p.strip()
+        ]
+        draft.paired_palette = palette or list(draft.paired_palette)
+        if hasattr(self, "term_preview"):
+            self.term_preview.refresh(draft)
+
+    def _load_terms(self, terms) -> None:
+        def select(cmb: QComboBox, value: str) -> None:
+            idx = cmb.findData(value)
+            if idx >= 0:
+                cmb.setCurrentIndex(idx)
+
+        select(self.cmb_tr_display, terms.display_mode)
+        select(self.cmb_tr_source, terms.source_mode)
+        self.chk_tr_asr.setChecked(bool(terms.enable_in_asr_mode))
+        self.ed_tr_glossary.setText(terms.glossary_path)
+        self.ed_tr_domain.setText(terms.glossary_domain)
+        select(self.cmb_tr_ai_provider, terms.ai_provider)
+        self._terms_update_ai_rows()
+        self.ed_tr_ai_base.setText(terms.ai_base_url)
+        self.ed_tr_ai_key.setText(terms.ai_api_key)
+        self.ed_tr_ai_model.setText(terms.ai_model)
+        self.spn_tr_ai_timeout.setValue(float(terms.ai_timeout_s))
+        self.spn_tr_ai_max.setValue(int(terms.ai_max_terms_per_sentence))
+        self.chk_tr_proper.setChecked(bool(terms.ai_extract_proper_nouns))
+        self.chk_tr_domain_terms.setChecked(bool(terms.ai_extract_domain_terms))
+        self.ed_tr_color.setText(str(terms.highlight_color or "#FF6B6B"))
+        select(self.cmb_tr_color_mode, terms.color_mode)
+        self.ed_tr_palette.setText(", ".join(terms.paired_palette or []))
+        self.chk_tr_bold.setChecked(bool(terms.highlight_bold))
+        self.spn_tr_scale.setValue(int(terms.inline_font_scale))
+        self.chk_tr_tint.setChecked(bool(terms.inline_bg_tint))
+        select(self.cmb_tr_scope, terms.inline_scope)
+        select(self.cmb_tr_panel_vis, terms.panel_visibility)
+        select(self.cmb_tr_panel_side, terms.panel_side)
+        select(self.cmb_tr_scroll, terms.panel_scroll_policy)
+        self.spn_tr_hide.setValue(int(terms.panel_auto_hide_s))
+        self.spn_tr_width.setValue(int(terms.panel_width))
+        self.spn_tr_font.setValue(int(terms.panel_font_px))
+        self.chk_tr_panel_bold.setChecked(bool(terms.panel_bold))
+        follow_panel = not str(terms.panel_color or "").strip()
+        self.chk_tr_panel_color_follow.setChecked(follow_panel)
+        self.ed_tr_panel_color.setEnabled(not follow_panel)
+        self.ed_tr_panel_color.setText(str(terms.panel_color or ""))
+        self.chk_tr_explain.setChecked(bool(terms.panel_show_explain))
+        self.spn_tr_max_rows.setValue(int(terms.panel_max_rows))
+        self._terms_validate_glossary()
+        self._refresh_terms_preview()
+
+    def _collect_terms(self, terms) -> None:
+        terms.display_mode = self.cmb_tr_display.currentData() or "off"
+        terms.source_mode = self.cmb_tr_source.currentData() or "hybrid"
+        terms.enable_in_asr_mode = self.chk_tr_asr.isChecked()
+        terms.glossary_path = self.ed_tr_glossary.text().strip()
+        terms.glossary_domain = self.ed_tr_domain.text().strip()
+        terms.ai_provider = self.cmb_tr_ai_provider.currentData() or "auto"
+        terms.ai_base_url = self.ed_tr_ai_base.text().strip()
+        terms.ai_api_key = self.ed_tr_ai_key.text().strip()
+        terms.ai_model = self.ed_tr_ai_model.text().strip()
+        terms.ai_timeout_s = float(self.spn_tr_ai_timeout.value())
+        terms.ai_max_terms_per_sentence = int(self.spn_tr_ai_max.value())
+        terms.ai_extract_proper_nouns = self.chk_tr_proper.isChecked()
+        terms.ai_extract_domain_terms = self.chk_tr_domain_terms.isChecked()
+        terms.highlight_color = self.ed_tr_color.text().strip() or "#FF6B6B"
+        terms.color_mode = self.cmb_tr_color_mode.currentData() or "single"
+        palette = [
+            p.strip().upper() for p in self.ed_tr_palette.text().replace("，", ",").split(",")
+            if p.strip()
+        ]
+        terms.paired_palette = palette
+        terms.highlight_bold = self.chk_tr_bold.isChecked()
+        terms.inline_font_scale = int(self.spn_tr_scale.value())
+        terms.inline_bg_tint = self.chk_tr_tint.isChecked()
+        terms.inline_scope = self.cmb_tr_scope.currentData() or "both"
+        terms.panel_visibility = self.cmb_tr_panel_vis.currentData() or "auto"
+        terms.panel_side = self.cmb_tr_panel_side.currentData() or "right"
+        terms.panel_scroll_policy = self.cmb_tr_scroll.currentData() or "row_synced"
+        terms.panel_auto_hide_s = int(self.spn_tr_hide.value())
+        terms.panel_width = int(self.spn_tr_width.value())
+        terms.panel_font_px = int(self.spn_tr_font.value())
+        terms.panel_bold = self.chk_tr_panel_bold.isChecked()
+        terms.panel_color = (
+            "" if self.chk_tr_panel_color_follow.isChecked()
+            else self.ed_tr_panel_color.text().strip()
+        )
+        terms.panel_show_explain = self.chk_tr_explain.isChecked()
+        terms.panel_max_rows = int(self.spn_tr_max_rows.value())
+
     def _refresh_preview(self) -> None:
         self.preview.refresh(
             int(self.sld_ov_width.value()),
@@ -1213,7 +1656,13 @@ class SettingsDialog(QDialog):
             source_scale=self.sld_ov_src_font.value(),
             rows=int(self.sld_ov_rows.value()),
             row_gap_px=int(self.sld_ov_gap.value()),
+            dst_bold=bool(self.chk_ov_dst_bold.isChecked()),
         )
+
+    def _goto_terms_page(self) -> None:
+        item = self._nav_items.get(("terms", ""))
+        if item is not None:
+            self.navigation.setCurrentItem(item)
 
     def _overlay_full_width(self) -> None:
         """一个动作把宽度设成屏宽的 80%——大部分人想要的就是这个。"""
@@ -1246,6 +1695,7 @@ class SettingsDialog(QDialog):
         self.ed_fy_secret.setText(self.cfg.fanyi.secret_key)
 
         self._refresh_visibility()
+        self._load_terms(self.cfg.terms)
         self._refresh_preview()
 
     @staticmethod
@@ -1440,6 +1890,7 @@ class SettingsDialog(QDialog):
         self.sld_ov_rows.setValue(int(getattr(ui, "overlay_rows", 0) or 0))
         self.sld_ov_gap.setValue(int(getattr(ui, "overlay_row_gap", 0) or 0))
         self.chk_ov_src.setChecked(bool(ui.show_source))
+        self.chk_ov_dst_bold.setChecked(bool(getattr(ui, "overlay_dst_bold", False)))
 
     def _refresh_visibility(self) -> None:
         """只决定「哪些行该显示」，绝不回写控件值。"""
@@ -1713,6 +2164,7 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------------ 保存
     def _collect(self, cfg: AppConfig) -> None:
         self.appearance.collect(cfg.ui)
+        self._collect_terms(cfg.terms)
         cfg.update.check_on_start = self.chk_auto_update.isChecked()
         cfg.baidu.app_id = self.ed_appid.text().strip()
         cfg.baidu.api_key = self.ed_apikey.text().strip()
@@ -1737,6 +2189,7 @@ class SettingsDialog(QDialog):
         cfg.ui.overlay_rows = max(0, min(6, int(self.sld_ov_rows.value())))
         cfg.ui.overlay_row_gap = max(0, min(160, int(self.sld_ov_gap.value())))
         cfg.ui.show_source = self.chk_ov_src.isChecked()
+        cfg.ui.overlay_dst_bold = bool(self.chk_ov_dst_bold.isChecked())
 
         cfg.aliyun.access_key_id = self.ed_ali_ak.text().strip()
         cfg.aliyun.access_key_secret = self.ed_ali_sk.text().strip()

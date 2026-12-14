@@ -7,6 +7,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QSpacerItem, QVBoxLayout, QWidget
 
 from .overlay import overlay_font_sizes, preferred_height, row_gap
+from .highlight_label import HighlightLabel, spans_for_text
 
 
 class SubtitlePreview(QWidget):
@@ -29,6 +30,7 @@ class SubtitlePreview(QWidget):
         self._font_scale = 100
         self._rows = 0
         self._row_gap = 0
+        self._dst_bold = False
         self._resizing = False
 
         outer = QVBoxLayout(self)
@@ -75,12 +77,12 @@ class SubtitlePreview(QWidget):
         self.hint.setWordWrap(True)
         outer.addWidget(self.hint)
 
-        self.refresh(self._width, self._height, self._alpha, self._show_src, asr_only=self._asr_only, font_scale=self._font_scale, source_scale=self._source_scale, rows=self._rows, row_gap_px=self._row_gap)
+        self.refresh(self._width, self._height, self._alpha, self._show_src, asr_only=self._asr_only, font_scale=self._font_scale, source_scale=self._source_scale, rows=self._rows, row_gap_px=self._row_gap, dst_bold=self._dst_bold)
 
     # ------------------------------------------------------------------ 刷新
     def refresh(
         self, width_px: int, height_px: int, alpha: float, show_src: bool, *, asr_only: bool = False, font_scale: int = 100,
-        source_scale: int = 100, rows: int = 0, row_gap_px: int = 0,
+        source_scale: int = 100, rows: int = 0, row_gap_px: int = 0, dst_bold: bool = False,
     ) -> None:
         self._width = max(320, int(width_px))
         self._alpha = max(0.05, min(1.0, float(alpha)))
@@ -91,6 +93,7 @@ class SubtitlePreview(QWidget):
         self._font_scale = font_scale
         self._rows = max(0, int(rows or 0))
         self._row_gap = max(0, int(row_gap_px or 0))
+        self._dst_bold = bool(dst_bold)
         height = preferred_height(self._width, self._height)
         base_src, font = overlay_font_sizes(self._width, height, source_scale, font_scale, asr_only)
 
@@ -117,7 +120,7 @@ class SubtitlePreview(QWidget):
         # heightForWidth() 会按默认字号分行，高度算不准（悬浮窗踩过一模一样的坑）
         f_dst = QFont(self.dst.font())
         f_dst.setPixelSize(f)
-        f_dst.setBold(True)
+        f_dst.setBold(bool(dst_bold))
         f_src = QFont(self.src.font())
         f_src.setPixelSize(s)
         f_src.setBold(False)
@@ -145,6 +148,94 @@ class SubtitlePreview(QWidget):
         # 窗口一变宽，等比缩放的基准就变了，重新画一遍
         self._resizing = True
         try:
-            self.refresh(self._width, self._height, self._alpha, self._show_src, asr_only=self._asr_only, font_scale=self._font_scale, source_scale=self._source_scale, rows=self._rows, row_gap_px=self._row_gap)
+            self.refresh(self._width, self._height, self._alpha, self._show_src, asr_only=self._asr_only, font_scale=self._font_scale, source_scale=self._source_scale, rows=self._rows, row_gap_px=self._row_gap, dst_bold=self._dst_bold)
         finally:
             self._resizing = False
+
+
+class TermPreview(QWidget):
+    """术语页顶部的双形态实时预览：左侧行内高亮 + 右侧伴随术语框。"""
+
+    SAMPLE_SRC = "接下来讨论 KV Cache 和 Transformer 推理延迟。"
+    SAMPLE_DST = "Next, let's discuss KV Cache and Transformer inference latency."
+    SAMPLE_ITEMS = (
+        {"key": "kv cache", "source": "KV Cache", "target": "KV Cache", "category": "term",
+         "src_surfaces": ["KV Cache"], "dst_surfaces": ["KV Cache"], "explain": "键值缓存"},
+        {"key": "transformer", "source": "Transformer", "target": "Transformer", "category": "proper_noun",
+         "src_surfaces": ["Transformer"], "dst_surfaces": ["Transformer"], "explain": "变换器模型"},
+        {"key": "latency", "source": "延迟", "target": "latency", "category": "term",
+         "src_surfaces": ["延迟"], "dst_surfaces": ["latency"], "explain": "推理时延"},
+    )
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._terms = None
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 4, 0, 8)
+        lay.setSpacing(10)
+
+        self.left = QFrame()
+        self.left.setObjectName("ovPreview")
+        left_lay = QVBoxLayout(self.left)
+        left_lay.setContentsMargins(14, 10, 14, 12)
+        left_lay.setSpacing(4)
+        self.src_label = HighlightLabel(self.SAMPLE_SRC)
+        self.dst_label = HighlightLabel(self.SAMPLE_DST)
+        for lab in (self.src_label, self.dst_label):
+            lab.setWordWrap(True)
+            left_lay.addWidget(lab)
+        self.left.setStyleSheet(
+            "QFrame#ovPreview { background: rgba(14,18,26,0.92); border: 1px solid rgba(255,255,255,0.10); border-radius: 12px; }"
+        )
+
+        self.right = QFrame()
+        self.right.setObjectName("termPreview")
+        right_lay = QVBoxLayout(self.right)
+        right_lay.setContentsMargins(12, 10, 12, 10)
+        right_lay.setSpacing(4)
+        self.right.setStyleSheet(
+            "QFrame#termPreview { background: rgba(20,24,34,0.95); border: 1px solid rgba(255,255,255,0.10); border-radius: 12px; }"
+        )
+        self.right.setFixedWidth(300)
+        self.term_labels: list[QLabel] = []
+        for item in self.SAMPLE_ITEMS:
+            lab = QLabel()
+            lab.setWordWrap(True)
+            right_lay.addWidget(lab)
+            self.term_labels.append(lab)
+        right_lay.addStretch(1)
+
+        lay.addWidget(self.left, 3)
+        lay.addWidget(self.right, 2)
+        self.refresh(None)
+
+    def refresh(self, terms) -> None:
+        self._terms = terms
+        if terms is None:
+            from ..config import TermsConfig
+            terms = TermsConfig()
+        items = [dict(x) for x in self.SAMPLE_ITEMS]
+        self.src_label.setText(self.SAMPLE_SRC)
+        self.dst_label.setText(self.SAMPLE_DST)
+        self.src_label.set_highlights(spans_for_text(self.SAMPLE_SRC, items, "src", terms))
+        self.dst_label.set_highlights(spans_for_text(self.SAMPLE_DST, items, "dst", terms))
+        f_src = QFont(self.src_label.font()); f_src.setPixelSize(14)
+        f_dst = QFont(self.dst_label.font()); f_dst.setPixelSize(17); f_dst.setBold(False)
+        self.src_label.setFont(f_src)
+        self.dst_label.setFont(f_dst)
+        self.src_label.setStyleSheet("color:#aeb9c9;")
+        self.dst_label.setStyleSheet("color:#ffffff;")
+        show_panel = str(getattr(terms, "display_mode", "both")) in ("panel", "both")
+        color = getattr(terms, "highlight_color", "#FF6B6B") or "#FF6B6B"
+        panel_color = str(getattr(terms, "panel_color", "") or "").strip() or color
+        px = max(12, min(40, int(getattr(terms, "panel_font_px", 17) or 17)))
+        bold = bool(getattr(terms, "panel_bold", True))
+        explain = bool(getattr(terms, "panel_show_explain", False))
+        self.right.setVisible(show_panel)
+        for lab, item in zip(self.term_labels, items):
+            text = f"{item['source']} → {item['target']}"
+            if explain:
+                text += f"   {item['explain']}"
+            lab.setText(text)
+            f = QFont(lab.font()); f.setPixelSize(px); f.setBold(bold); lab.setFont(f)
+            lab.setStyleSheet(f"color:{panel_color};")

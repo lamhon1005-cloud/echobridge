@@ -123,7 +123,8 @@ QSlider::handle:horizontal:hover {{
 QSlider::handle:horizontal:pressed {{
     background: {ACCENT};
 }}
-QPushButton#seg {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 8px; padding: 8px 14px; color: {TEXT_SUB}; }}
+QPushButton#seg {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 8px; padding: 7px 8px; color: {TEXT_SUB}; }}
+QPushButton#seg[modeSegment="true"] {{ padding: 7px 4px; font-size: 12px; }}
 QPushButton#seg:checked {{ background: #eaf1ff; border-color: {ACCENT}; color: {ACCENT}; font-weight: 600; }}
 QLabel#pill {{ border-radius: 9px; padding: 4px 10px; font-size: 12px; }}
 QLabel#itemSrc {{ color: {TEXT_SUB}; font-size: 13px; }}
@@ -229,8 +230,13 @@ QWidget#overlay {{
    12px 去算行数，字幕窗高度因此少算一半，后半句直接被裁掉。 */
 QLabel#src {{ color: {OVERLAY_SRC}; }}
 QLabel#srcDraft {{ color: {OVERLAY_SRC_DRAFT}; }}
-QLabel#dst {{ color: {OVERLAY_DST}; font-weight: 600; }}
-QLabel#dstDraft {{ color: {OVERLAY_DRAFT}; font-weight: 600; }}
+QLabel#dst {{ color: {OVERLAY_DST}; }}
+QLabel#dstDraft {{ color: {OVERLAY_DRAFT}; }}
+QLabel#termOverlay {{
+    background: {opacity_bg};
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 14px;
+}}
 QLabel#badge {{ color: rgba(255,255,255,0.42); font-size: 11px; }}
 QPushButton#ovBtn {{
     background: rgba(255,255,255,0.14);

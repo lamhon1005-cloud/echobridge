@@ -1,0 +1,182 @@
+"""专业术语模式 v2.0：配置、模式切换、纯术语流、术语框与设置页。"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtWidgets import QApplication
+
+from echobridge.config import AppConfig, TermsConfig
+from echobridge.engine import Engine
+from echobridge.events import Event
+from echobridge.ui.overlay import Overlay
+from echobridge.ui.panel import ControlPanel
+from echobridge.ui.term_overlay import TermOverlay
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication([])
+
+
+def _cfg(mode: str = "interp") -> AppConfig:
+    cfg = AppConfig()
+    cfg.mode = mode
+    cfg.mt.provider = "baidu"
+    cfg.mt.source_lang, cfg.mt.target_lang = "zh", "en"
+    cfg.azure.language = "zh"
+    cfg.ui.motion = "off"
+    return cfg
+
+
+def _term_event(seg: int, items: list[dict], *, merge: bool = False) -> Event:
+    return Event(
+        "terms", seg, "",
+        meta={"run": 1, "rev": 1, "merge": merge, "items": items},
+    )
+
+
+def test_terms_config_roundtrip_and_clean(tmp_path):
+    path = tmp_path / "config.json"
+    cfg = AppConfig()
+    cfg.terms.display_mode = "both"
+    cfg.terms.source_mode = "ai"
+    cfg.terms.glossary_path = str(tmp_path / "terms.csv")
+    cfg.terms.highlight_color = "#abc123"
+    cfg.terms.inline_font_scale = 999
+    cfg.terms.panel_width = 5
+    cfg.terms.panel_side = "middle"
+    cfg.terms.color_mode = "paired"
+    cfg.terms.paired_palette = ["#112233", "#445566"]
+    cfg.save(path)
+    loaded = AppConfig.load(path)
+    assert loaded.terms.display_mode == "both"
+    assert loaded.terms.source_mode == "ai"
+    assert loaded.terms.highlight_color == "#ABC123"
+    assert loaded.terms.inline_font_scale == 140
+    assert loaded.terms.panel_width == 220
+    assert loaded.terms.panel_side == "right"
+    assert loaded.terms.color_mode == "paired"
+    assert loaded.terms.paired_palette == ["#112233", "#445566"]
+    assert isinstance(loaded.terms, TermsConfig)
+
+
+def test_terms_mode_has_three_primary_buttons_in_order(qapp):
+    panel = ControlPanel(_cfg())
+    try:
+        buttons = [panel.btn_mode_asr, panel.btn_mode_interp, panel.btn_mode_terms]
+        assert [b.text() for b in buttons] == ["语音识别", "同声传译", "专业术语"]
+        panel._on_mode("terms")
+        assert panel.cfg.mode == "terms"
+        assert panel.btn_mode_terms.isChecked()
+        assert panel.cmb_dst.isEnabled()
+        assert not panel.cmb_mt.isEnabled()
+    finally:
+        panel.deleteLater()
+
+
+def test_terms_mode_engine_does_not_translate(qapp):
+    engine = Engine(_cfg("terms"), lambda *_: None)
+    assert engine._translate is False
+    interp = Engine(_cfg("interp"), lambda *_: None)
+    assert interp._translate is True
+
+
+def test_panel_terms_mode_only_renders_terms(qapp):
+    cfg = _cfg("terms")
+    panel = ControlPanel(cfg)
+    try:
+        panel.apply_event(Event("final", 1, "Transformer 蒸馏提升性能。", meta={"rev": 1}))
+        panel.apply_event(Event("translation", 1, "Transformer distillation improves performance.",
+                                meta={"rev": 1, "src_rev": 1}))
+        assert not panel._term_widgets
+        panel.apply_event(_term_event(1, [
+            {"key": "transformer", "source": "transformer", "target": "Transformer",
+             "category": "proper_noun", "origin": "ai"},
+            {"key": "distill", "source": "蒸馏", "target": "distillation", "origin": "glossary"},
+        ]))
+        assert set(panel._term_widgets) == {1}
+        widget = panel._term_widgets[1]
+        texts = "\n".join(lbl.text() for lbl in widget._labels)
+        assert "transformer  →  Transformer" in texts
+        assert "蒸馏  →  distillation" in texts
+        assert "术语表" in texts
+    finally:
+        panel.deleteLater()
+
+
+def test_overlay_terms_mode_hides_subtitles_and_renders_term_rows(qapp):
+    cfg = _cfg("terms")
+    ov = Overlay(cfg)
+    try:
+        ov.apply_event(Event("final", 1, "Transformer 蒸馏提升性能。", meta={"rev": 1}))
+        ov._flush_dirty()
+        ov._flush_layout()
+        assert not ov._blocks.get(1)
+        ov.apply_event(_term_event(1, [
+            {"key": "transformer", "source": "transformer", "target": "Transformer"},
+        ]))
+        assert ov._blocks.get(1)
+        src = ov._blocks[1][0].caption[0]
+        assert "transformer" in src
+    finally:
+        ov.deleteLater()
+
+
+def test_overlay_inline_highlight_and_panel_display_mode(qapp):
+    cfg = _cfg("interp")
+    cfg.terms.display_mode = "inline"
+    cfg.terms.highlight_color = "#FF6B6B"
+    ov = Overlay(cfg)
+    try:
+        ov.apply_event(Event("final", 1, "The transformer model runs fast.", meta={"rev": 1}))
+        ov.apply_event(Event("translation", 1, "Transformer 模型运行很快。",
+                             meta={"rev": 1, "src_rev": 1, "attach_rev": 1}))
+        ov.apply_event(_term_event(1, [
+            {"key": "transformer", "source": "transformer", "target": "Transformer",
+             "src_surfaces": ["transformer"], "dst_surfaces": ["Transformer"]},
+        ]))
+        ov._flush_dirty()
+        ov._flush_layout()
+        row = ov._blocks[1][0]
+        assert row.src.highlights()
+        assert row.dst.highlights()
+
+        cfg2 = _cfg("interp")
+        cfg2.terms.display_mode = "panel"
+        term_ov = TermOverlay(cfg2)
+        term_ov.apply_event(_term_event(3, [
+            {"key": "x", "source": "x", "target": "y"},
+        ]))
+        assert term_ov._items.get(3)
+        term_ov.apply_event(_term_event(3, [
+            {"key": "x", "source": "x", "target": "y2"},
+        ], merge=True))
+        assert term_ov._items[3]["x"]["target"] == "y2"
+        term_ov.sync_visibility()
+        assert not term_ov.isVisible()
+    finally:
+        ov.deleteLater()
+
+
+def test_settings_terms_page_loads_and_collects(qapp):
+    from echobridge.ui.settings import SettingsDialog
+
+    cfg = _cfg()
+    cfg.terms.display_mode = "both"
+    cfg.terms.panel_width = 360
+    dlg = SettingsDialog(cfg)
+    try:
+        assert dlg.cmb_tr_display.currentData() == "both"
+        assert dlg.spn_tr_width.value() == 360
+        dlg.cmb_tr_display.setCurrentIndex(dlg.cmb_tr_display.findData("panel"))
+        dlg.spn_tr_width.setValue(420)
+        draft = AppConfig()
+        dlg._collect_terms(draft.terms)
+        assert draft.terms.display_mode == "panel"
+        assert draft.terms.panel_width == 420
+    finally:
+        dlg.deleteLater()

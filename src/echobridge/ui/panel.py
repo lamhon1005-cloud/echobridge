@@ -58,9 +58,11 @@ from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_
 from .motion import MOTION_MS, enabled
 from .textflow import BLOCK_SENTENCES, AzureSentenceEvidence, align_blocks, azure_sentence_pairs, split_sentences, wrap_lines
 from .theme import PANEL_QSS, TEXT_SUB, style_all_combos
+from .. import term_watch
 
-MODES = [("语音识别", "asr"), ("同声传译", "interp")]
+MODES = [("语音识别", "asr"), ("同声传译", "interp"), ("专业术语", "terms")]
 PANEL_TITLE = f"EchoBridge 同传台 v{__version__}"
+TERMS_EMPTY_TIP = "专业术语模式 · 仅实时展示专业术语与专有名词"
 
 def _line_spot(text: str, offset: int) -> tuple[int, int] | None:
     """字符在块内的 `(行号, 行内列号)`；越界或落在换行上返回 None。"""
@@ -357,6 +359,79 @@ class MetricTile(QFrame):
         self.value.setText("—" if ms is None else f"{ms:.0f}")
 
 
+class TermStreamItem(QWidget):
+    """专业术语模式右侧流里的一条（某句命中的全部术语）。"""
+
+    def __init__(self, cfg: AppConfig, seg_id: int, timestamp: float, items: list[dict]) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.seg_id = seg_id
+        self.timestamp = timestamp
+        self._items: list[dict] = []
+        self._labels: list[QLabel] = []
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 2, 0, 6)
+        self._lay.setSpacing(2)
+        self._time = QLabel("", self)
+        self._time.setObjectName("metricUnit")
+        self._lay.addWidget(self._time)
+        self._render(items)
+
+    def _render(self, items: list[dict]) -> None:
+        self._items = [it for it in items if isinstance(it, dict)]
+        while self._lay.count() > 1:
+            item = self._lay.takeAt(1)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._labels = []
+        terms = self.cfg.terms
+        color = terms.panel_color or terms.highlight_color
+        font_px = max(12, int(terms.panel_font_px))
+        try:
+            stamp = time.strftime("%M:%S", time.localtime(self.timestamp)) if self.timestamp else ""
+        except Exception:
+            stamp = ""
+        self._time.setText(stamp)
+        show_explain = bool(terms.panel_show_explain)
+        for it in self._items:
+            src = str(it.get("source") or "").strip()
+            dst = str(it.get("target") or "").strip()
+            origin = str(it.get("origin") or "")
+            category = str(it.get("category") or "")
+            badge = "术语表" if origin == "glossary" else (
+                "专名" if category == "proper_noun" else "术语"
+            )
+            text = f"{src}  →  {dst}" if dst else src
+            text = f"{text}  · {badge}"
+            label = QLabel(text, self)
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            f = QFont(label.font())
+            f.setPixelSize(font_px)
+            f.setBold(bool(terms.panel_bold))
+            label.setFont(f)
+            label.setStyleSheet(f"color:{color}; background:transparent;")
+            self._lay.addWidget(label)
+            self._labels.append(label)
+            explain = str(it.get("explain") or "").strip() if show_explain else ""
+            if explain:
+                el = QLabel(explain, self)
+                el.setWordWrap(True)
+                ef = QFont(el.font())
+                ef.setPixelSize(max(9, font_px - 4))
+                el.setFont(ef)
+                el.setStyleSheet(f"color:{TEXT_SUB}; background:transparent;")
+                self._lay.addWidget(el)
+                self._labels.append(el)
+
+    def update_items(self, items: list[dict]) -> None:
+        self._render(items)
+
+    def apply_style(self) -> None:
+        self._render(self._items)
+
+
 class ControlPanel(QWidget):
     startRequested = Signal()
     stopRequested = Signal()
@@ -390,6 +465,11 @@ class ControlPanel(QWidget):
         self._dst_raw: dict[int, tuple[str, bool]] = {}
         self._dst_parts: dict[int, dict[int, CaptionPart]] = {}
         self._mt_preview: Event | None = None
+        self._term_items: dict[int, dict[str, dict]] = {}
+        self._term_widgets: dict[int, TermStreamItem] = {}
+        self._term_ts: dict[int, float] = {}
+        self._term_rev: dict[int, int] = {}
+        self._term_order: list[int] = []
         self._closed_mt_stream = 0
         self._dst_cover: dict[int, str] = {}
         self._azure_evidence: dict[int, AzureSentenceEvidence] = {}
@@ -645,12 +725,19 @@ class ControlPanel(QWidget):
     def _build_mode_card(self) -> QFrame:
         card, lay = self._card("工作模式")
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(4)
         self.grp_mode = QButtonGroup(self)
         self.btn_mode_asr = QPushButton(ui_icon("mode-transcribe", TEXT_SUB, checked=True), "语音识别")
         self.btn_mode_interp = QPushButton(ui_icon("mode-interpret", TEXT_SUB, checked=True), "同声传译")
-        for btn, mode in ((self.btn_mode_asr, "asr"), (self.btn_mode_interp, "interp")):
+        self.btn_mode_terms = QPushButton(ui_icon("mode-terms", TEXT_SUB, checked=True), "专业术语")
+        for btn, mode in (
+            (self.btn_mode_asr, "asr"),
+            (self.btn_mode_interp, "interp"),
+            (self.btn_mode_terms, "terms"),
+        ):
             btn.setObjectName("seg")
+            btn.setProperty("modeSegment", "true")
+            btn.setIconSize(QSize(12, 12))
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _checked=False, m=mode: self._on_mode(m))
@@ -1510,7 +1597,7 @@ class ControlPanel(QWidget):
         self.btn_loop.setChecked(self.cfg.audio.source == "loopback")
         self.btn_mic.setChecked(self.cfg.audio.source == "mic")
         self._sync_engine_choices()
-        (self.btn_mode_asr if self.cfg.mode == "asr" else self.btn_mode_interp).setChecked(True)
+        self._mode_button(self.cfg.mode).setChecked(True)
         self._fill_langs()
         self.btn_start.setText(f"开始{self._verb()}")
         for sld, val in (
@@ -1606,7 +1693,17 @@ class ControlPanel(QWidget):
             self.deviceChanged.emit(dev)
 
     def _verb(self) -> str:
-        return "识别" if self.cfg.mode == "asr" else "同传"
+        return {"asr": "识别", "interp": "同传", "terms": "术语"}.get(self.cfg.mode, "同传")
+
+    def _mode_button(self, mode: str) -> QPushButton:
+        return {
+            "asr": self.btn_mode_asr,
+            "interp": self.btn_mode_interp,
+            "terms": self.btn_mode_terms,
+        }.get(mode, self.btn_mode_interp)
+
+    def _placeholder_text(self) -> str:
+        return TERMS_EMPTY_TIP if self.cfg.mode == "terms" else self.EMPTY_TIP
 
     # ---------------------------------------------------------------- 语言联动
     def _can_interp(self) -> bool:
@@ -1628,6 +1725,7 @@ class ControlPanel(QWidget):
         can_interp = self._can_interp()
         self.btn_mode_interp.setEnabled(can_interp)
         self.btn_mode_interp.setToolTip("" if can_interp else "请先选择翻译引擎。")
+        self.btn_mode_terms.setEnabled(True)
 
         provider = self.cfg.asr.provider
         langs = caps.langs_of(provider)
@@ -1644,6 +1742,7 @@ class ControlPanel(QWidget):
         self.cmb_src.blockSignals(False)
 
         is_asr = self.cfg.mode == "asr"
+        is_terms = self.cfg.mode == "terms"
         self.lab_arrow.setVisible(not is_asr)
         self.cmb_dst.setVisible(not is_asr)
         if is_asr:
@@ -1653,11 +1752,13 @@ class ControlPanel(QWidget):
         # 识别器自带译文、或当前是识别模式时，翻译引擎选了也不生效。
         # 置灰但保留当前值，换回只识别的引擎时能立刻接着用。
         builtin = caps.has_builtin_translation(provider)
-        can_pick = not builtin
+        can_pick = not builtin and not is_terms
         self.cmb_mt.setEnabled(can_pick)
         self.cloud_usage.setVisible(provider not in caps.LOCAL_ASR)
         self.cmb_mt.setToolTip(
-            "当前识别引擎自带译文，翻译引擎不生效"
+            "专业术语模式不翻译整句，请在设置 → 专业术语中配置术语库或 AI 抽取模型"
+            if is_terms
+            else "当前识别引擎自带译文，翻译引擎不生效"
             if builtin
             else "\n".join(filter(None, (
                 "翻译模型将在同传模式下使用" if self.cfg.mode == "asr" else "",
@@ -1681,10 +1782,13 @@ class ControlPanel(QWidget):
             self.cmb_dst.blockSignals(False)
             self.cfg.mt.target_lang = src
             return
-        targets = [
-            t for t in caps.targets_of(self.cfg.asr.provider, self.cfg.mt.provider)
-            if t != src
-        ]
+        if self.cfg.mode == "terms":
+            targets = [t for t in caps.LANG_ORDER if t != src]
+        else:
+            targets = [
+                t for t in caps.targets_of(self.cfg.asr.provider, self.cfg.mt.provider)
+                if t != src
+            ]
         self.cmb_dst.blockSignals(True)
         self.cmb_dst.clear()
         for code in targets:
@@ -1704,7 +1808,12 @@ class ControlPanel(QWidget):
                 self.cfg.ui.last_target_lang = self.cfg.mt.target_lang
         self.cmb_dst.blockSignals(False)
         self.cmb_dst.setEnabled(bool(targets))
-        self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider, src, self.cfg.mt.target_lang))
+        if self.cfg.mode == "terms":
+            self.lab_arrow.setEnabled(
+                self.cfg.mt.target_lang in caps.langs_of(self.cfg.asr.provider)
+            )
+        else:
+            self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider, src, self.cfg.mt.target_lang))
 
     def _on_engine(self, val: str) -> None:
         if not val or val == self.cfg.asr.provider:
@@ -1738,6 +1847,7 @@ class ControlPanel(QWidget):
     def _on_mode(self, mode: str) -> None:
         if self.cfg.mode == mode:
             return
+        previous = self.cfg.mode
         if mode == "interp" and not self._can_interp():
             # 按钮本身已置灰，这里兜住键盘/代码触发的情况
             self.btn_mode_asr.setChecked(True)
@@ -1745,7 +1855,9 @@ class ControlPanel(QWidget):
         self.cfg.mode = mode
         # 代码直接调 `_on_mode`（字幕条上的模式按钮）时，两个分段按钮的
         # 选中态不会自己变——不补这一下，面板上显示的还是上一个模式。
-        (self.btn_mode_asr if mode == "asr" else self.btn_mode_interp).setChecked(True)
+        self._mode_button(mode).setChecked(True)
+        if previous == "terms" or mode == "terms":
+            self.clear_stream()
         self._fill_langs()
         self.btn_start.setText(("暂停" if self.running else "开始") + self._verb())
         self.modeChanged.emit()
@@ -1753,7 +1865,11 @@ class ControlPanel(QWidget):
     def toggle_mode(self) -> bool:
         """字幕条上的「同传 ⇄ 识别」。返回是否真的换了模式。"""
         before = self.cfg.mode
-        self._on_mode("asr" if before == "interp" else "interp")
+        if before == "terms":
+            target = "interp" if self._can_interp() else "asr"
+        else:
+            target = "interp" if before == "asr" else "asr"
+        self._on_mode(target)
         if self.cfg.mode == before:
             self.lab_engine.setText(
                 "没有可用的翻译引擎，暂时不能切到同传。请先在设置里选一家翻译。"
@@ -1776,6 +1892,12 @@ class ControlPanel(QWidget):
             nxt = langs[(index + 1) % len(langs)]
             self.cfg.mt.source_lang = nxt
             self.cfg.mt.target_lang = nxt
+        elif self.cfg.mode == "terms":
+            dst = (self.cfg.mt.target_lang or "").strip()
+            if not dst or dst == src or dst not in caps.langs_of(provider):
+                return False
+            self.cfg.mt.source_lang, self.cfg.mt.target_lang = dst, src
+            self.cfg.ui.last_target_lang = self.cfg.mt.target_lang
         else:
             dst = (self.cfg.mt.target_lang or "").strip()
             if not caps.can_reverse_direction(provider, self.cfg.mt.provider, src, dst):
@@ -1801,8 +1923,13 @@ class ControlPanel(QWidget):
         code = self.cmb_dst.currentData()
         if code:
             self.cfg.mt.target_lang = code
-        self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider,
-                                                             self.cfg.mt.source_lang, self.cfg.mt.target_lang))
+        if self.cfg.mode == "terms":
+            self.lab_arrow.setEnabled(
+                self.cfg.mt.target_lang in caps.langs_of(self.cfg.asr.provider)
+            )
+        else:
+            self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider,
+                                                                 self.cfg.mt.source_lang, self.cfg.mt.target_lang))
         self._apply_mode()
 
     def _apply_mode(self, silent: bool = False) -> None:
@@ -1837,6 +1964,20 @@ class ControlPanel(QWidget):
         if provider == "aliyun" and not self.cfg.aliyun.resolved_app_key():
             language = self.cfg.aliyun.project_label()
             error = f"请在设置中填写阿里云{language}项目的 AppKey。"
+        elif self.cfg.mode == "terms":
+            source_mode = self.cfg.terms.source_mode
+            try:
+                from ..config import resolved_glossary_path
+                has_glossary = bool(resolved_glossary_path(self.cfg))
+            except Exception:
+                has_glossary = False
+            has_ai = term_watch.ai_available(self.cfg)
+            if source_mode == "glossary" and not has_glossary:
+                error = "请先在设置 → 专业术语中选择本地术语表，或切换为 AI 实时识别。"
+            elif source_mode == "ai" and not has_ai:
+                error = "请先在设置中配置 DeepSeek / LLM / 专业术语 AI 密钥。"
+            elif source_mode == "hybrid" and not has_glossary and not has_ai:
+                error = "请至少导入一份本地术语表或配置 AI 密钥。"
         elif self.cfg.mode == "interp":
             if src == self.cfg.mt.target_lang:
                 error = "源语言和目标语言相同，请更换目标语言。"
@@ -1895,6 +2036,14 @@ class ControlPanel(QWidget):
 
     # ------------------------------------------------------------------ 事件
     def apply_event(self, ev: Event) -> None:
+        if self.cfg.mode == "terms":
+            if ev.kind == "terms":
+                self._apply_terms_event(ev)
+                return
+            if ev.meta.get("caption_only"):
+                return
+            if ev.kind in ("partial", "final", "draft_translation", "translation", "sealed", "retract"):
+                return
         if ev.meta.get("caption_only") and ev.meta.get("caption_previous"):
             if (not self._order.stale_translation(ev.seg_id, ev.meta)
                     and self._pairs.store_translation(ev, self._src_raw)):
@@ -2169,7 +2318,7 @@ class ControlPanel(QWidget):
         if getattr(self, "empty", None) is None:
             return
         self.empty.setStyleSheet("")
-        self.empty.setText(self.EMPTY_TIP)
+        self.empty.setText(self._placeholder_text())
         self.empty.show()
 
     def _apply_mt_preview(self, ev: Event) -> None:
@@ -2211,6 +2360,14 @@ class ControlPanel(QWidget):
             self.stream.removeWidget(w)
             w.deleteLater()
         self._flat.clear()
+        for w in list(self._term_widgets.values()):
+            self.stream.removeWidget(w)
+            w.deleteLater()
+        self._term_widgets.clear()
+        self._term_items.clear()
+        self._term_ts.clear()
+        self._term_rev.clear()
+        self._term_order.clear()
         self._blocks.clear()
         self._row_clock.clear()
         self._src_raw.clear()
@@ -2232,3 +2389,58 @@ class ControlPanel(QWidget):
         self._sealed.clear()
         self._stick = True
         self.clear_notice()
+
+    def _apply_terms_event(self, ev: Event) -> None:
+        items = [it for it in (ev.meta.get("items") or []) if isinstance(it, dict)]
+        seg = int(ev.seg_id)
+        merge = bool(ev.meta.get("merge"))
+        try:
+            rev = int(ev.meta.get("rev") or 0)
+        except (TypeError, ValueError):
+            rev = 0
+        last_rev = self._term_rev.get(seg)
+        if rev and last_rev is not None and rev < last_rev:
+            return
+        if rev:
+            self._term_rev[seg] = rev
+        mapping = dict(self._term_items.get(seg) or {}) if merge else {}
+        for it in items:
+            key = str(it.get("key") or it.get("source") or "")
+            if key:
+                mapping[key] = it
+        if not mapping:
+            self._term_items.pop(seg, None)
+            w = self._term_widgets.pop(seg, None)
+            if w is not None:
+                self.stream.removeWidget(w)
+                w.deleteLater()
+            self._term_ts.pop(seg, None)
+            if seg in self._term_order:
+                self._term_order.remove(seg)
+            if not self._term_order and self.cfg.mode == "terms":
+                self.empty.setText(self._placeholder_text())
+                self.empty.show()
+            return
+        self._term_items[seg] = mapping
+        ts = float(ev.t or 0.0) or time.time()
+        if ts > 1e11:
+            ts = ts / 1000.0
+        if seg in self._term_widgets:
+            self._term_widgets[seg].update_items(list(mapping.values()))
+        else:
+            widget = TermStreamItem(self.cfg, seg, ts, list(mapping.values()))
+            self._term_widgets[seg] = widget
+            self._term_ts[seg] = ts
+            if seg not in self._term_order:
+                self._term_order.append(seg)
+            self.stream.insertWidget(max(0, self.stream.count() - 1), widget)
+        self.empty.hide()
+        while len(self._term_order) > 200:
+            old = self._term_order.pop(0)
+            w = self._term_widgets.pop(old, None)
+            if w is not None:
+                self.stream.removeWidget(w)
+                w.deleteLater()
+            self._term_items.pop(old, None)
+            self._term_ts.pop(old, None)
+            self._term_rev.pop(old, None)

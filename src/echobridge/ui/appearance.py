@@ -120,6 +120,7 @@ def apply(window, mode):
     QLabel#modeError {{color:{'#f7b5a5' if dark else '#963c24'};}}
     QPushButton,QComboBox,QLineEdit,QSpinBox,QDoubleSpinBox,QTimeEdit {{
       color:{text};background:{bg};border:1px solid {border};border-radius:6px;padding:5px 8px;}}
+    QPushButton#seg[modeSegment="true"] {{padding:5px 2px;font-size:12px;}}
     QPushButton:enabled:hover,QComboBox:enabled:hover {{border-color:{border};
       background:qradialgradient(cx:0.5,cy:0.5,radius:0.78,fx:0.5,fy:0.5,
                                  stop:0 {hover},stop:0.72 {hover},stop:1 {halo});}}

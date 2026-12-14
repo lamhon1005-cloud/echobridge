@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -466,6 +467,148 @@ class UiConfig:
     motion_ms: int = 720
     #: 左侧字幕内容列占整条字幕带的宽度比例。字号随窗口尺寸缩放。
     content_ratio: float = 0.95
+    #: 悬浮字幕常规译文是否加粗。默认 False（Normal 400），
+    #: 使专业术语开启加粗高亮时与普通译文产生明确层次对比。
+    overlay_dst_bold: bool = False
+
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_TERMS_DISPLAY_MODES = ("off", "inline", "panel", "both")
+_TERMS_SOURCE_MODES = ("glossary", "ai", "hybrid")
+_TERMS_AI_PROVIDERS = ("auto", "deepseek", "llm", "custom")
+_TERMS_COLOR_MODES = ("single", "paired")
+_TERMS_INLINE_SCOPES = ("both", "dst_only", "src_only")
+_TERMS_SCROLL_POLICIES = ("row_synced", "compact_stream")
+_TERMS_VISIBILITY = ("auto", "always")
+
+
+@dataclass
+class TermsConfig:
+    """专业术语高亮 / 右侧伴随术语框 / 专业术语模式。"""
+
+    #: "off" | "inline" | "panel" | "both"
+    display_mode: str = "off"
+    #: "glossary" | "ai" | "hybrid"
+    source_mode: str = "hybrid"
+    enable_in_asr_mode: bool = True
+
+    # ---- L1 本地术语表 ----
+    glossary_path: str = ""
+    glossary_domain: str = ""
+
+    # ---- L2 AI 实时抽取（无领域先验，覆盖专有名词 + 专业术语） ----
+    ai_provider: str = "auto"
+    ai_base_url: str = ""
+    ai_api_key: str = field(default="", repr=False)
+    ai_model: str = ""
+    ai_timeout_s: float = 6.0
+    ai_extract_proper_nouns: bool = True
+    ai_extract_domain_terms: bool = True
+    ai_max_terms_per_sentence: int = 4
+    ai_min_chars_cjk: int = 6
+    ai_min_words_latin: int = 3
+
+    # ---- 行内高亮样式 ----
+    highlight_color: str = "#FF6B6B"
+    highlight_bold: bool = True
+    inline_font_scale: int = 100
+    inline_bg_tint: bool = False
+    color_mode: str = "single"
+    paired_palette: list[str] = field(
+        default_factory=lambda: ["#FF6B6B", "#FFB84D", "#4DD0E1", "#B388FF"]
+    )
+    inline_scope: str = "both"
+
+    # ---- 右侧伴随术语框 & 专业术语模式样式 ----
+    panel_scroll_policy: str = "row_synced"
+    panel_visibility: str = "auto"
+    panel_auto_hide_s: int = 45
+    panel_width: int = 320
+    panel_side: str = "right"
+    panel_font_px: int = 17
+    panel_bold: bool = True
+    panel_color: str = ""
+    panel_show_explain: bool = False
+    panel_max_rows: int = 200
+
+    def resolved_glossary_path(self, cfg: "AppConfig") -> str:
+        for value in (
+            self.glossary_path,
+            cfg.deepseek.glossary_path,
+            cfg.mt.glossary_path,
+        ):
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+
+def _color_or(value: Any, default: str, *, allow_empty: bool = False) -> str:
+    if allow_empty and (value in ("", None)):
+        return ""
+    if isinstance(value, str) and _HEX_COLOR_RE.match(value.strip()):
+        return value.strip().upper()
+    return default
+
+
+def _int_or(value: Any, default: int, low: int, high: int) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(low, min(high, n))
+
+
+def _clean_terms(terms: "TermsConfig", defaults: "TermsConfig") -> "TermsConfig":
+    """读档时的枚举与数值范围清洗；非法值一律回退默认。"""
+    if terms.display_mode not in _TERMS_DISPLAY_MODES:
+        terms.display_mode = defaults.display_mode
+    if terms.source_mode not in _TERMS_SOURCE_MODES:
+        terms.source_mode = defaults.source_mode
+    if terms.ai_provider not in _TERMS_AI_PROVIDERS:
+        terms.ai_provider = defaults.ai_provider
+    if terms.color_mode not in _TERMS_COLOR_MODES:
+        terms.color_mode = defaults.color_mode
+    if terms.inline_scope not in _TERMS_INLINE_SCOPES:
+        terms.inline_scope = defaults.inline_scope
+    if terms.panel_scroll_policy not in _TERMS_SCROLL_POLICIES:
+        terms.panel_scroll_policy = defaults.panel_scroll_policy
+    if terms.panel_visibility not in _TERMS_VISIBILITY:
+        terms.panel_visibility = defaults.panel_visibility
+    if terms.panel_side not in ("right", "left"):
+        terms.panel_side = defaults.panel_side
+    terms.highlight_color = _color_or(terms.highlight_color, defaults.highlight_color)
+    terms.panel_color = _color_or(terms.panel_color, "", allow_empty=True)
+    palette = []
+    for color in terms.paired_palette or []:
+        if isinstance(color, str) and _HEX_COLOR_RE.match(color.strip()):
+            palette.append(color.strip().upper())
+    terms.paired_palette = palette or list(defaults.paired_palette)
+    terms.inline_font_scale = _int_or(terms.inline_font_scale, defaults.inline_font_scale, 90, 140)
+    terms.panel_width = _int_or(terms.panel_width, defaults.panel_width, 220, 560)
+    terms.panel_font_px = _int_or(terms.panel_font_px, defaults.panel_font_px, 12, 40)
+    terms.panel_auto_hide_s = _int_or(terms.panel_auto_hide_s, defaults.panel_auto_hide_s, 0, 180)
+    if terms.panel_auto_hide_s and terms.panel_auto_hide_s < 10:
+        terms.panel_auto_hide_s = defaults.panel_auto_hide_s
+    terms.panel_max_rows = _int_or(terms.panel_max_rows, defaults.panel_max_rows, 10, 1000)
+    terms.ai_max_terms_per_sentence = _int_or(
+        terms.ai_max_terms_per_sentence, defaults.ai_max_terms_per_sentence, 1, 6
+    )
+    terms.ai_min_chars_cjk = _int_or(terms.ai_min_chars_cjk, defaults.ai_min_chars_cjk, 1, 40)
+    terms.ai_min_words_latin = _int_or(terms.ai_min_words_latin, defaults.ai_min_words_latin, 1, 40)
+    try:
+        terms.ai_timeout_s = max(1.0, min(30.0, float(terms.ai_timeout_s)))
+    except (TypeError, ValueError, OverflowError):
+        terms.ai_timeout_s = defaults.ai_timeout_s
+    for name in ("enable_in_asr_mode", "highlight_bold", "inline_bg_tint",
+                 "panel_bold", "panel_show_explain", "ai_extract_proper_nouns",
+                 "ai_extract_domain_terms"):
+        setattr(terms, name, bool(getattr(terms, name)))
+    return terms
+
+
+def resolved_glossary_path(cfg: "AppConfig") -> str:
+    """术语表路径三层兜底：terms → deepseek → mt。"""
+    return cfg.terms.resolved_glossary_path(cfg)
 
 
 @dataclass
@@ -580,6 +723,7 @@ CREDENTIAL_FIELDS: tuple[tuple[str, str], ...] = (
     ("gemini_transcribe", "api_key"),
     ("dashscope", "api_key"), ("tencent", "api_key"),
     ("mt", "api_key"), ("deepseek", "api_key"),
+    ("terms", "ai_api_key"),
 )
 
 
@@ -658,6 +802,7 @@ class AppConfig:
     local_mt: LocalMtConfig = field(default_factory=LocalMtConfig)
     fanyi: FanyiConfig = field(default_factory=FanyiConfig)
     mt: MtConfig = field(default_factory=MtConfig)
+    terms: TermsConfig = field(default_factory=TermsConfig)
     interim: InterimConfig = field(default_factory=InterimConfig)
     ui: UiConfig = field(default_factory=UiConfig)
     update: UpdateConfig = field(default_factory=UpdateConfig)
@@ -781,8 +926,9 @@ class AppConfig:
         # "没有对应的 GGUF 文件"、整条翻译降级。**只补缺、不覆盖**用户改过的路径。
         for tag, path in LOCAL_MT_FILES.items():
             cfg.local_mt.files.setdefault(tag, path)
-        if cfg.mode not in ("asr", "interp"):
+        if cfg.mode not in ("asr", "interp", "terms"):
             cfg.mode = "interp"
+        cfg.terms = _clean_terms(cfg.terms, TermsConfig())
         if cfg.ui.content_ratio == 0.70:
             cfg.ui.content_ratio = UiConfig.content_ratio
         return cfg
@@ -849,6 +995,7 @@ class AppConfig:
             ("gemini_transcribe", "api_key"),
             ("dashscope", "api_key"),
             ("tencent", "api_key"),
+            ("terms", "ai_api_key"),
         ):
             v = d[sec].get(key) or ""
             if v:

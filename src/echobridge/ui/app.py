@@ -28,6 +28,7 @@ from .fonts import apply_ui_font
 from .mt_paint_audit import MtPaintAudit
 from .overlay import Overlay
 from .panel import PANEL_TITLE, ControlPanel
+from .term_overlay import TermOverlay
 from .theme import install_wheel_guard
 
 
@@ -49,6 +50,8 @@ class Application:
     def __init__(self, cfg: AppConfig) -> None:
         self._mt_paint_audit = None
         self.cfg = cfg
+        # 仅用于判断「这次保存是否需要重建引擎」：ui/terms 都是运行中热更新项。
+        self._engine_cfg_snapshot = self._engine_cfg_view()
         self.app = QApplication(sys.argv)
         # 全局装上：滚轮别把下拉/数字框的值滚歪了
         install_wheel_guard(self.app)
@@ -61,6 +64,8 @@ class Application:
 
         self.panel = ControlPanel(cfg)
         self.overlay = Overlay(cfg)
+        self.term_overlay = TermOverlay(cfg)
+        self.term_overlay.attach_overlay(self.overlay)
         self.bridge = Bridge()
         self.meeting = None
         self.paused = False
@@ -107,8 +112,11 @@ class Application:
         self.overlay.runToggled.connect(self._toggle_run)
         # 字幕条自带的三个按钮：不起主界面就能换模式 / 换语向 / 改设置
         self.overlay.modeToggled.connect(self._toggle_mode)
+        self.overlay.modeSelected.connect(self._set_mode)
         self.overlay.langSwapRequested.connect(self._swap_language)
         self.overlay.settingsRequested.connect(self.open_settings)
+        self.overlay.termDisplayRequested.connect(self.open_settings)
+        self.term_overlay.settingsRequested.connect(self.open_settings)
         self.panel.sourceChanged.connect(self._on_mode)
         self.panel.deviceChanged.connect(self._on_mode)
         self.panel.updateRequested.connect(self._update_clicked)
@@ -307,6 +315,15 @@ class Application:
             return
         if self._engine is not None and self._engine.running:
             return
+        if self.cfg.mode == "terms":
+            from ..term_watch import terms_ready
+
+            if not terms_ready(self.cfg):
+                self.panel._refresh_hint()
+                self.panel.empty.setStyleSheet("color:#a22c38;")
+                self.panel.empty.setText("⚠ " + self.panel.lab_hint.text())
+                self.panel.empty.show()
+                return
         continuing = self.paused
         self.paused = False
         if continuing and self.meeting is not None:
@@ -321,6 +338,7 @@ class Application:
         recording = self.meeting
         self.panel.clear_stream()
         self.overlay.clear()
+        self.term_overlay.clear()
         self.panel.started_at = time.perf_counter()
         self._starting = True
         self.panel.set_busy("正在启动…")
@@ -351,6 +369,25 @@ class Application:
         self.panel.toggle_mode()
         self.overlay.refresh_mode()
         self.overlay.sync_controls()
+        self._sync_term_overlay()
+
+    def _set_mode(self, mode: str) -> None:
+        """字幕条右键菜单里直接指定工作模式（识别 / 同传 / 术语）。"""
+        if mode not in ("asr", "interp", "terms") or mode == self.cfg.mode:
+            self.overlay.refresh_mode()
+            self.overlay.sync_controls()
+            return
+        self.panel._on_mode(mode)
+        self.overlay.refresh_mode()
+        self.overlay.sync_controls()
+        self._sync_term_overlay()
+
+    def _sync_term_overlay(self) -> None:
+        if self.cfg.mode == "terms":
+            self.term_overlay.hide()
+            return
+        self.term_overlay.apply_settings()
+        self.term_overlay.sync_visibility()
 
     def _swap_language(self) -> None:
         """字幕条上的「中 → 英」：互换语向，面板下拉跟着变。"""
@@ -447,6 +484,7 @@ class Application:
         会继续用上一次那个识别器。而 `stop()` 已经把它 `close()` 了（WebSocket 断开、
         `_closed=True` 不再重连），表现就是：刚打开能用，用过一次再切模型就不出字。
         """
+        self._engine_cfg_snapshot = self._engine_cfg_view()
         if self._close_state != "idle":
             return
         if self.paused:
@@ -590,7 +628,21 @@ class Application:
         self.panel.refresh_engine_hint()
         # `apply_ui_settings()` 内部会把按钮文案（同传/识别、中→英）一起对齐
         self.overlay.apply_ui_settings()
-        self._restart_if_running()
+        self.overlay.apply_terms_settings()
+        self.term_overlay.apply_settings()
+        self._sync_term_overlay()
+        if self._engine is not None:
+            self._engine.reload_terms_config()
+        # 术语 / 界面设置只热更新：不重启引擎，音频流与 ASR 连接不中断。
+        current = self._engine_cfg_view()
+        if current != getattr(self, "_engine_cfg_snapshot", None):
+            self._restart_if_running()
+
+    def _engine_cfg_view(self) -> AppConfig:
+        view = deepcopy(self.cfg)
+        view.ui = type(view.ui)()
+        view.terms = type(view.terms)()
+        return view
 
     # ------------------------------------------------------------------ 事件
     def _on_event(self, ev: Event) -> None:
@@ -615,6 +667,7 @@ class Application:
         if self._mt_paint_audit is not None:
             self._mt_paint_audit.observe(ev)
         self.panel.apply_event(ev)
+        self.term_overlay.apply_event(ev)
         if self.meeting and ev.kind in ("partial","final","translation","draft_translation","sealed","retract"):
             self.meeting.caption(ev,*self.panel.transcript_row(ev.seg_id))
         # 隐藏时也照常更新：切到字幕条的那一刻要能看到刚才说的内容，不能是空的
@@ -665,10 +718,12 @@ class Application:
         self.panel.hide()
         self.overlay.show()
         self.overlay.raise_()
+        self._sync_term_overlay()
 
     def _to_panel(self) -> None:
         """从字幕条切回主界面。"""
         self.overlay.hide()
+        self.term_overlay.hide()
         self.panel.show()
         self.panel.raise_()
         self.panel.activateWindow()
@@ -689,6 +744,7 @@ class Application:
             pass
         # 字幕条上的模式/语向按钮要跟着面板走（两边都能改）
         self.overlay.sync_controls()
+        self._sync_term_overlay()
         # 语言/方向是识别器建连时定死的，不重启等于界面变了、实际还在听旧语言
         self._restart_if_running()
 

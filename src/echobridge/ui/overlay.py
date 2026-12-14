@@ -49,6 +49,7 @@ from .caption import (
     uses_local_mt,
 )
 from .event_order import RowOrderGuard
+from .highlight_label import HighlightLabel, spans_for_text
 from .icon_library import ui_icon
 from .motion import MOTION_MS
 from .motion import enabled as motion_enabled
@@ -268,11 +269,11 @@ class SubtitleRow(QWidget):
         self.stale = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 4, 0, 4)
-        self.src = QLabel("")
+        self.src = HighlightLabel("")
         self.src.setObjectName("src")
         self.src.setWordWrap(True)
         self.src.setFixedWidth(width)
-        self.dst = QLabel("")
+        self.dst = HighlightLabel("")
         self.dst.setObjectName("dst")
         self.dst.setWordWrap(True)
         self.dst.setFixedWidth(width)
@@ -309,7 +310,10 @@ class SubtitleRow(QWidget):
         source_on, target_on, divider_on = (
             not self.src.isHidden(), not self.dst.isHidden(), not self.line.isHidden(),
         )
-        key = (int(width), self.src.text(), self.dst.text(), source_on, target_on, divider_on, self._font_key)
+        key = (
+            int(width), self.src.text(), self.dst.text(), source_on, target_on, divider_on,
+            self._font_key, self.src.highlights(), self.dst.highlights(),
+        )
         if self._fit_key == key:
             return self.height()
         self._fit_key = key
@@ -337,18 +341,19 @@ class SubtitleRow(QWidget):
             0 if self.src.isHidden() else self.src.height() + layout.spacing()
         )
 
-    def apply_font(self, font_px: int, src_px: int | None = None) -> None:
+    def apply_font(self, font_px: int, src_px: int | None = None, dst_bold: bool = False,
+                   src_bold: bool = False) -> None:
         """字号直接写到 QFont，供 heightForWidth() 量行高。"""
-        key = (font_px, src_px)
+        key = (font_px, src_px, bool(dst_bold), bool(src_bold))
         if self._font_key == key:
             return
         f = QFont(self.dst.font())
         f.setPixelSize(font_px)
-        f.setBold(True)
+        f.setBold(bool(dst_bold))
         self.dst.setFont(f)
         g = QFont(self.src.font())
         g.setPixelSize(src_px if src_px else max(8, int(font_px * 0.70)))
-        g.setBold(False)
+        g.setBold(bool(src_bold))
         self.src.setFont(g)
         self.layout().setSpacing(max(3, min(12, round(font_px * 0.16))))
         self._font_key = key
@@ -383,8 +388,13 @@ class Overlay(QWidget):
     backRequested = Signal()   # 「回主界面」：把主窗口叫回来
     runToggled = Signal()      # 「开始 / 暂停」：字幕条上直接控制同传
     modeToggled = Signal()     # 「同传 / 识别」：不起主界面就换工作模式
+    modeSelected = Signal(str)
     langSwapRequested = Signal()   # 「中 → 英」：互换语向
     settingsRequested = Signal()   # 「设置」：打开设置窗口
+    termDisplayRequested = Signal()
+    #: [(seg_id, y_top_in_overlay, height)]，按屏幕从上到下排列
+    rowLayoutUpdated = Signal(list)
+    clickThroughChanged = Signal(bool)
 
     def __init__(self, cfg: AppConfig) -> None:
         super().__init__()
@@ -414,6 +424,8 @@ class Overlay(QWidget):
         self._pairs = PairedCaptions()
         self._local_previews = LocalMtPreviews()
         self._sealed: set[int] = set()
+        self._row_terms: dict[int, dict[str, dict]] = {}
+        self._term_rev: dict[int, int] = {}
         self._target_positions: dict[SubtitleRow, int] = {}
         self._visible_ids: set[int] = set()         # 当前真正显示的块
         self._shown = 0                              # 显示几块（高度不够时会减）
@@ -491,7 +503,7 @@ class Overlay(QWidget):
         self.btn_mode = QPushButton(self.frame)
         self.btn_mode.setObjectName("ovBtn")
         self.btn_mode.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_mode.clicked.connect(lambda: self.modeToggled.emit())
+        self.btn_mode.clicked.connect(self._open_mode_menu)
         self.btn_mode.adjustSize()
 
         self.btn_lang = QPushButton(self.frame)
@@ -583,8 +595,9 @@ class Overlay(QWidget):
 
     def _btn_texts(self) -> dict[str, tuple[str, str]]:
         """按钮的完整文案与图标。`_apply_btn_text` 按窗口宽度决定要不要收成图标。"""
-        mode_text = "同传" if self.cfg.mode != "asr" else "识别"
-        mode_icon = "mode-interpret" if self.cfg.mode != "asr" else "mode-transcribe"
+        mode_text = {"asr": "识别", "interp": "同传", "terms": "术语"}.get(self.cfg.mode, "同传")
+        mode_icon = {"asr": "mode-transcribe", "interp": "mode-interpret",
+                     "terms": "mode-terms"}.get(self.cfg.mode, "mode-interpret")
         return {
             "btn_back": ("主界面", "view-main-panel"),
             "btn_run": (self._run_text, self._run_icon),
@@ -629,6 +642,28 @@ class Overlay(QWidget):
             button.move(max(4, x), 8)
             x -= 8
 
+    def _mode_menu(self, parent: QMenu | None = None) -> QMenu:
+        menu = QMenu(parent or self)
+        menu.setStyleSheet(
+            "QMenu{background:#1b2130;color:#e8eef7;border:1px solid #2c3547;border-radius:8px;padding:6px;}"
+            "QMenu::item{padding:6px 22px;border-radius:6px;}"
+            "QMenu::item:selected{background:#2b3546;}"
+        )
+        for mode, label in (("asr", "语音识别（只出原文）"),
+                            ("interp", "同声传译（原文 + 译文）"),
+                            ("terms", "专业术语")):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self.cfg.mode == mode)
+            action.triggered.connect(lambda checked=False, m=mode: self.modeSelected.emit(m))
+        return menu
+
+    def _open_mode_menu(self) -> None:
+        menu = self._mode_menu()
+        self._mode_menu_obj = menu
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.btn_mode.mapToGlobal(QPoint(0, self.btn_mode.height() + 2)))
+
     def _direction(self) -> tuple[str, str]:
         """当前语向。`source_lang` 还是 `auto` 时按引擎默认语言显示。
 
@@ -658,6 +693,10 @@ class Overlay(QWidget):
             enabled = len(langs_of(self.cfg.asr.provider)) > 1
             action = "点击切换识别语言。" if enabled else "当前引擎仅支持这一种识别语言。"
             tip = f"识别语言：{source_name}。{action}"
+        elif self.cfg.mode == "terms":
+            enabled = dst in langs_of(self.cfg.asr.provider)
+            action = "点击互换方向。" if enabled else "当前识别引擎不支持该方向。"
+            tip = f"术语方向：{source_name} → {LANG_NAME.get(dst, lang_text(dst))}。{action}"
         else:
             enabled = can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider, src, dst)
             action = "点击互换方向。" if enabled else "当前引擎组合不支持反向。"
@@ -668,16 +707,18 @@ class Overlay(QWidget):
     def sync_controls(self) -> None:
         """按钮文案与 cfg 对齐（模式/语向/引擎在别处改过之后调用）。"""
         if getattr(self, "btn_mode", None) is not None:
-            interp = self.cfg.mode != "asr"
-            self.btn_mode.setToolTip(
-                "当前：同声传译（原文 + 译文）。点击切到纯识别。"
-                if interp else
-                "当前：语音识别（只出原文）。点击切到同声传译。"
-            )
+            mode = self.cfg.mode if self.cfg.mode in ("asr", "interp", "terms") else "interp"
             possible = can_interp(self.cfg.asr.provider, self.cfg.mt.provider)
-            self.btn_mode.setEnabled(interp or possible)
+            self.btn_mode.setToolTip({
+                "asr": "当前：语音识别（只出原文）。点击切换工作模式。",
+                "interp": "当前：同声传译（原文 + 译文）。点击切换工作模式。",
+                "terms": "当前：专业术语。点击切换工作模式。",
+            }.get(mode, ""))
+            self.btn_mode.setEnabled(mode != "interp" or possible)
             if not possible:
-                self.btn_mode.setToolTip("没有可用的翻译引擎：请先在设置里选一家。")
+                self.btn_mode.setToolTip(
+                    "术语模式可用；同声传译缺少翻译引擎（请先在设置里选一家）。"
+                )
         if getattr(self, "btn_lang", None) is not None:
             self._sync_lang_button()
         self._btn_level = -1
@@ -688,7 +729,12 @@ class Overlay(QWidget):
         self._finish_wipe()
         self._font_size_key = None
         self._sync_metrics()
-        self._reflow_all()
+        if self.cfg.mode == "terms":
+            self._show_terms_only()
+        else:
+            if not self._src_raw and self._flat:
+                self.clear()
+            self._reflow_all()
         self._flush_layout()
 
     def set_running(self, running: bool) -> None:
@@ -730,11 +776,23 @@ class Overlay(QWidget):
 
     def closeEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
         self._finish_wipe()
+        self._close_mode_menu()
         super().closeEvent(e)
 
     def hideEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
         self._finish_wipe()
+        self._close_mode_menu()
         super().hideEvent(e)
+
+    def _close_mode_menu(self) -> None:
+        menu = getattr(self, "_mode_menu_obj", None)
+        self._mode_menu_obj = None
+        if menu is not None:
+            try:
+                menu.close()
+                menu.deleteLater()
+            except RuntimeError:
+                pass
 
     # ------------------------------------------------------------------ 配置
     def _read_ui(self) -> None:
@@ -789,7 +847,7 @@ class Overlay(QWidget):
     def _font_sizes(self, width: int, height: int) -> tuple[int, int]:
         ui = self.cfg.ui
         return overlay_font_sizes(width, height, ui.overlay_source_font_scale, ui.overlay_font_scale,
-                                  self.cfg.mode == "asr")
+                                  self.cfg.mode != "interp")
 
     def _preferred_height(self, width: int) -> int:
         height = preferred_height(width, self.overlay_h)
@@ -864,6 +922,7 @@ class Overlay(QWidget):
             w = min(rect.width(), max(80, self._empty.width()))
             y = max(self._top_floor(rect), (rect.height() - self._empty.height()) // 2)
             self._empty.setGeometry(rect.x(), y, w, self._empty.height())
+            self.rowLayoutUpdated.emit([])
             return 0
         self._empty.hide()
         heights = [self._row_height(r, rect.width()) for r in rows]
@@ -929,7 +988,34 @@ class Overlay(QWidget):
             if r.geometry() != QRect(0, y, rect.width(), h):
                 r.setGeometry(0, y, rect.width(), h)
             y += h + gap
+        self._emit_row_layout()
         return total
+
+    def _emit_row_layout(self, rows: list[SubtitleRow] | None = None) -> None:
+        """把本窗内可见行的槽位快照发给术语栏：(seg_id, top, height)。"""
+        if self.cfg.mode == "terms":
+            self.rowLayoutUpdated.emit([])
+            return
+        source = list(rows) if rows is not None else (self._visible_rows() + list(self._wipe_clones))
+        entries: list[tuple[int, int, int]] = []
+        by_seg: dict[int, list[int]] = {}
+        for row in source:
+            if row.isHidden():
+                continue
+            geo = row.geometry()
+            if geo.height() <= 0:
+                continue
+            top = self.view.y() + geo.y()
+            span = by_seg.get(row.seg_id)
+            if span is None:
+                by_seg[row.seg_id] = [top, top + geo.height()]
+            else:
+                span[0] = min(span[0], top)
+                span[1] = max(span[1], top + geo.height())
+        for seg_id, (top, bottom) in by_seg.items():
+            entries.append((seg_id, top, max(1, bottom - top)))
+        entries.sort(key=lambda e: e[1])
+        self.rowLayoutUpdated.emit(entries)
 
     def _sentence_gap(self) -> int:
         return row_gap(self.font_px, self._gap_setting())
@@ -969,6 +1055,28 @@ class Overlay(QWidget):
         self._flush_layout()
         self._save_cfg()
 
+    def set_terms_display_mode(self, mode: str) -> None:
+        """菜单里快速切换术语展示方式（同一份配置也供主面板/设置页读写）。"""
+        mode = mode if mode in ("off", "inline", "panel", "both") else "off"
+        self.cfg.terms.display_mode = mode
+        self._save_cfg()
+        self._finish_wipe()
+        self._font_size_key = None
+        self._sync_metrics()
+        self._reflow_all()
+        self._flush_layout()
+
+    def apply_terms_settings(self) -> None:
+        """设置页改完术语配置后让已在屏上的行立即重绘。"""
+        self._finish_wipe()
+        self._font_size_key = None
+        self._sync_metrics()
+        if self.cfg.mode == "terms":
+            for seg_id in sorted(self._row_terms):
+                self._render_terms_seg(seg_id)
+        self._reflow_all()
+        self._flush_layout()
+
     # ------------------------------------------------------------------ 外观
     def _apply_style(self) -> None:
         alpha = max(0.72, min(1.0, self.cfg.ui.overlay_opacity))
@@ -1003,6 +1111,7 @@ class Overlay(QWidget):
 
     def set_click_through(self, on: bool) -> None:
         self._click_through = on
+        self.clickThroughChanged.emit(bool(on))
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, on)
         self.show()
 
@@ -1031,6 +1140,8 @@ class Overlay(QWidget):
         self._pairs.clear()
         self._local_previews.clear()
         self._sealed.clear()
+        self._row_terms.clear()
+        self._term_rev.clear()
         self._target_positions.clear()
         self._visible_ids.clear()
         self._shown = 0
@@ -1072,7 +1183,135 @@ class Overlay(QWidget):
         store = getattr(self._spoken, "_store", None)
         return bool(store and store.rows) or bool(self._spoken)
 
+    # ------------------------------------------------------------------ 术语
+    def _inline_terms_enabled(self) -> bool:
+        terms = self.cfg.terms
+        display = str(getattr(terms, "display_mode", "off") or "off")
+        if display not in ("inline", "both"):
+            return False
+        if self.cfg.mode == "asr":
+            return bool(getattr(terms, "enable_in_asr_mode", True))
+        return self.cfg.mode == "interp"
+
+    def _apply_row_highlights(self, row: SubtitleRow) -> None:
+        if self.cfg.mode == "terms" or not self._inline_terms_enabled():
+            row.src.set_highlights(())
+            row.dst.set_highlights(())
+            return
+        items = list(self._row_terms.get(row.seg_id, {}).values())
+        terms = self.cfg.terms
+        row.src.set_highlights(spans_for_text(row.src.text(), items, "src", terms))
+        row.dst.set_highlights(spans_for_text(row.dst.text(), items, "dst", terms))
+
+    def _apply_terms_event(self, ev: Event) -> None:
+        seg_id = ev.seg_id
+        items = ev.meta.get("items") or []
+        merge = bool(ev.meta.get("merge"))
+        try:
+            rev = int(ev.meta.get("rev") or 0)
+        except (TypeError, ValueError):
+            rev = 0
+        last_rev = self._term_rev.get(seg_id)
+        if rev and last_rev is not None and rev < last_rev:
+            return
+        if rev:
+            self._term_rev[seg_id] = rev
+        existing = self._row_terms.get(seg_id, {})
+        merged: dict[str, dict] = dict(existing) if merge else {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or item.get("source") or "")
+            if not key:
+                continue
+            merged[key] = item
+        if merged:
+            self._row_terms[seg_id] = merged
+        else:
+            self._row_terms.pop(seg_id, None)
+        if self.cfg.mode == "terms":
+            self._render_terms_seg(seg_id)
+            return
+        for row in self._blocks.get(seg_id, ()):
+            self._apply_row_highlights(row)
+            row._fit_key = None
+        if self._blocks.get(seg_id):
+            self._flush_layout()
+
+    def _render_terms_seg(self, seg_id: int) -> None:
+        items = list(self._row_terms.get(seg_id, {}).values())
+        if not items:
+            for row in self._blocks.pop(seg_id, []):
+                self._drop(row)
+            self._flush_layout()
+            return
+        show_explain = bool(getattr(self.cfg.terms, "panel_show_explain", False))
+        src_parts: list[str] = []
+        explain_parts: list[str] = []
+        for it in items:
+            source = str(it.get("source") or "").strip()
+            target = str(it.get("target") or "").strip()
+            explain = str(it.get("explain") or "").strip() if show_explain else ""
+            if not source and not target:
+                continue
+            line = f"{source}  →  {target}" if target else source
+            src_parts.append(line)
+            if explain:
+                explain_parts.append(explain)
+        src_text = "\n".join(p for p in src_parts if p)
+        dst_text = "\n".join(p for p in explain_parts if p)
+        rows = self._blocks.get(seg_id)
+        if not rows:
+            row = SubtitleRow(self._content_width, self.font_px, seg_id)
+            row.setParent(self.view)
+            row.setVisible(False)
+            self._blocks[seg_id] = [row]
+            self._flat.append(row)
+            self._empty.hide()
+            rows = self._blocks[seg_id]
+        while len(rows) > 1:
+            victim = rows.pop()
+            self._drop(victim)
+        row = rows[0]
+        row.caption = (src_text, False, dst_text, False)
+        self._render_row(row)
+        self.active_id = seg_id
+        self._dirty.discard(seg_id)
+        self._flush_layout()
+
+    def _show_terms_only(self) -> None:
+        """切到术语模式：撤掉整句行，只按已收术语重建术语流。"""
+        self._finish_wipe()
+        for row in list(self._flat):
+            row.setParent(None)
+            row.deleteLater()
+        self._blocks.clear()
+        self._flat.clear()
+        self._order = RowOrderGuard()
+        self._src_raw.clear()
+        self._spoken.clear()
+        self._dst_raw.clear()
+        self._dst_source.clear()
+        self._azure_evidence.clear()
+        self._dst_parts.clear()
+        self._stream_preview = None
+        self._dirty.clear()
+        self._sealed.clear()
+        self._visible_ids.clear()
+        self._shown = 0
+        self.active_id = None
+        self._target_positions.clear()
+        for seg_id in sorted(self._row_terms):
+            self._render_terms_seg(seg_id)
+
     def apply_event(self, ev: Event) -> None:
+        if self.cfg.mode == "terms":
+            if ev.kind == "terms":
+                self._apply_terms_event(ev)
+            return
+        if ev.kind == "terms":
+            self._apply_terms_event(ev)
+            return
         if (self._wipe_busy and (uses_gemini_zh_audit(self.cfg) or uses_spoken_reading_groups(self.cfg))
                 and ("spoken_source" in ev.meta or "spoken_breaks" in ev.meta)):
             self._catch_up_wipe()
@@ -1438,6 +1677,8 @@ class Overlay(QWidget):
             self._finish_wipe()
         for row in self._blocks.pop(seg_id, []):
             self._drop(row)
+        self._row_terms.pop(seg_id, None)
+        self._term_rev.pop(seg_id, None)
         self._src_raw.pop(seg_id, None)
         self._spoken.pop(seg_id, None)
         self._dst_raw.pop(seg_id, None)
@@ -1489,7 +1730,7 @@ class Overlay(QWidget):
                     for row, s_txt, d_txt in zip(rows, src_chunks, dst_chunks):
                         s_txt = s_txt.strip()
                         d_txt = d_txt.strip()
-                        waiting = not d_txt and self.cfg.mode != "asr"
+                        waiting = not d_txt and self.cfg.mode == "interp"
                         caption = (s_txt, src_draft, "…" if waiting else d_txt, waiting)
                         if caption != row.caption:
                             row.caption = caption
@@ -1513,12 +1754,12 @@ class Overlay(QWidget):
         group_ids: list[tuple[int, int, int]] | None = None
         if spoken:
             group_ids, src_chunks, dst_chunks = self._spoken.groups_with_ids(seg_id, src, dst)
-        elif self.cfg.mode != "asr" and self.cfg.asr.provider == "azure_translate" and dst:
+        elif self.cfg.mode == "interp" and self.cfg.asr.provider == "azure_translate" and dst:
             src_chunks, covered_chunks, dst_chunks = azure_sentence_pairs(
                 src, covered, dst, self._azure_evidence.get(seg_id),
                 allow_new_cuts=dst_draft, cfg=self.cfg,
             )
-        elif not segment and self.cfg.mode != "asr" and dst:
+        elif not segment and self.cfg.mode == "interp" and dst:
             # `cover_ok`：这条译文翻的原文还是现在正文的前缀吗？
             cover_ok = covered == src or is_prefix_version(covered, src)
             if cover_ok:
@@ -1543,7 +1784,7 @@ class Overlay(QWidget):
                 )
         preview = self._stream_preview
         if (
-            self.cfg.mode == "asr" or preview is None or preview.seg_id != seg_id
+            self.cfg.mode != "interp" or preview is None or preview.seg_id != seg_id
             or ("caption_index" not in preview.meta and self._order.stale_translation(seg_id, preview.meta))
         ):
             preview = None
@@ -1590,7 +1831,7 @@ class Overlay(QWidget):
                     aligned_final=bool(dst_chunks) and not dst_draft,
                 )
             captions.append(RowCaption(source, src_draft, target, target_draft))
-        if (not segment and self.cfg.mode != "asr" and dst.strip() and covered_chunks
+        if (not segment and self.cfg.mode == "interp" and dst.strip() and covered_chunks
                 and self.cfg.asr.provider != "azure_translate"
                 and not any(dst_chunks) and any(not c[2].strip() for c in captions)):
             # 整行译文拆不动（模型合句 / 句数对不上，`align_sentences` 给了空表）：
@@ -1632,7 +1873,7 @@ class Overlay(QWidget):
                 self.queue_reflow(other)
         rows = self._resize_blocks(seg_id, len(captions), group_ids=group_ids)
         for row, (source, src_draft, target, target_draft) in zip(rows, captions):
-            waiting = not target and self.cfg.mode != "asr"
+            waiting = not target and self.cfg.mode == "interp"
             caption = (source, src_draft, "…" if waiting else target, waiting or target_draft)
             if caption != row.caption:
                 if (not target or not is_prefix_version(row.caption[0], source)
@@ -1692,18 +1933,32 @@ class Overlay(QWidget):
         row.elided_height = None
         row.compact_height = None
         row.stale = False
-        target_px = self.font_px if target_px is None else target_px
-        src_px = max(1, round(self._source_base_px * target_px / self.font_px))
+        if self.cfg.mode == "terms":
+            terms = self.cfg.terms
+            target_px = max(12, min(40, int(getattr(terms, "panel_font_px", 17) or 17)))
+            src_px = target_px
+            dst_bold = False
+            src_bold = bool(getattr(terms, "highlight_bold", True))
+            color = terms.highlight_color or "#FF6B6B"
+            weight = "font-weight:600;" if src_bold else ""
+            row.src.setStyleSheet(f"color:{color};{weight}")
+            row.dst.setStyleSheet("color:#9AA4B2;")
+        else:
+            target_px = self.font_px if target_px is None else target_px
+            src_px = max(1, round(self._source_base_px * target_px / self.font_px))
+            dst_bold = bool(self.cfg.ui.overlay_dst_bold)
+            src_bold = False
         row.src.setFixedWidth(self._content_width)
         row.dst.setFixedWidth(self._content_width)
-        row.apply_font(target_px, src_px)
+        row.apply_font(target_px, src_px, dst_bold=dst_bold, src_bold=src_bold)
         row.set_source(
-            self._wrap(src, self._measure(src_px, False),
+            self._wrap(src, self._measure(src_px, src_bold),
                        han_words=self._is_spoken_row(row.seg_id) and uses_gemini_zh_audit(self.cfg)),
             draft=src_draft,
-            visible=self.cfg.mode == "asr" or self.cfg.ui.show_source,
+            visible=self.cfg.mode != "interp" or self.cfg.ui.show_source,
         )
-        row.set_target(self._wrap(dst, self._measure(target_px, True)), draft=dst_draft)
+        row.set_target(self._wrap(dst, self._measure(target_px, dst_bold)), draft=dst_draft)
+        self._apply_row_highlights(row)
 
     def _resize_blocks(
         self, seg_id: int, n: int, *, group_ids: list[tuple[int, int, int]] | None = None,
@@ -1798,6 +2053,8 @@ class Overlay(QWidget):
             self._azure_evidence.pop(seg_id, None)
             self._dst_parts.pop(seg_id, None)
             self._sealed.discard(seg_id)
+            self._row_terms.pop(seg_id, None)
+            self._term_rev.pop(seg_id, None)
             self._local_previews.drop(seg_id)
             self._order.drop(seg_id)
             self._retired_through = max(self._retired_through, seg_id)
@@ -1820,6 +2077,21 @@ class Overlay(QWidget):
         # 段数只跟窗口几何走：`_flush_layout` 是拖动/换句的唯一入口，
         # 在这里重算一次，拉高 20px 就能立刻多出一段。
         self._update_history()
+        if self.cfg.mode == "terms":
+            # 术语行每条单独上屏，不做续写合并，也不走字幕交接/延时。
+            self._history_hold = None
+            self._history_timer.stop()
+            self._short_tail = None
+            self._short_tail_timer.stop()
+            self._target_positions.clear()
+            review = self._review_window()
+            source = list(review) if review is not None else list(self._flat)
+            target = self._fitting_rows(source)
+            self._trim_history(target)
+            self._apply_visible(target)
+            self._place_rows()
+            self._place_review_badge()
+            return
         before = self._visible_rows()
         review = self._review_window()
         if review is not None:
@@ -2115,6 +2387,7 @@ class Overlay(QWidget):
                         self._render_row(row)
                         return False
         if self._row_height(row) <= budget:
+            self._apply_row_highlights(row)
             row.elided_height = budget
             return True
         if has_dst:
@@ -2126,8 +2399,10 @@ class Overlay(QWidget):
                 )
                 row.dst.setText("\n".join([head, *dst_lines[1:]]))
             if self._row_height(row) <= budget and dst_lines:
+                self._apply_row_highlights(row)
                 row.elided_height = budget
                 return True
+        self._apply_row_highlights(row)
         self._render_row(row)
         return False
 
@@ -2181,6 +2456,7 @@ class Overlay(QWidget):
                 "…" + wrapped[0], Qt.TextElideMode.ElideLeft, lab.width() - 6
             )
             lab.setText("\n".join([head, *wrapped[1:]]))
+        self._apply_row_highlights(row)
 
     # ------------------------------------------------------------------ 幕帘
     # 固定窗格。旧句上行并裁出视口，新句在边界下方上行就位。
@@ -2223,6 +2499,8 @@ class Overlay(QWidget):
                 visible=not row.src.isHidden(),
             )
             c.set_target(row.dst.text(), draft=row.dst.objectName() == "dstDraft")
+            c.src.set_highlights(row.src.highlights())
+            c.dst.set_highlights(row.dst.highlights())
             c.dst.setVisible(not row.dst.isHidden())
             c.set_divider(row.line.isVisible())
             c.setGeometry(geo)
@@ -2281,6 +2559,7 @@ class Overlay(QWidget):
         t = float(value)
         for row, start, end in self._wipe_rows:
             row.move(0, round(start + (end - start) * t))
+        self._emit_row_layout()
 
     def _drop_clones(self, clones: list[SubtitleRow]) -> None:
         for c in clones:
@@ -2657,9 +2936,17 @@ class Overlay(QWidget):
         act_click = QAction(("取消点击穿透" if self._click_through else "点击穿透"), self)
         act_run = QAction(self.btn_run.icon(), "暂停同传" if self._running else "开始同传", m)
         act_run.setEnabled(self.btn_run.isEnabled())
-        act_mode = QAction(
-            "切到语音识别（只出原文）" if self.cfg.mode != "asr" else "切到同声传译（原文 + 译文）", m)
-        act_mode.setEnabled(self.btn_mode.isEnabled())
+        mode_menu = self._mode_menu(m)
+        mode_menu.setTitle("工作模式")
+        mode_menu.setEnabled(self.btn_mode.isEnabled())
+        terms_menu = QMenu(f"术语显示（{ {'off': '关闭', 'inline': '行内高亮', 'panel': '仅右侧术语框', 'both': '行内 + 右侧术语框'}.get(self.cfg.terms.display_mode, '关闭') }）", m)
+        for label, value in (("关闭", "off"), ("行内高亮", "inline"), ("仅右侧术语框", "panel"), ("行内 + 右侧术语框", "both")):
+            action = terms_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self.cfg.terms.display_mode == value)
+            action.triggered.connect(lambda checked=False, v=value: self.set_terms_display_mode(v))
+        act_terms_settings = terms_menu.addAction("术语设置…")
+        act_terms_settings.triggered.connect(self.termDisplayRequested.emit)
         lang_action = "切换识别语言" if self.cfg.mode == "asr" else "互换语向"
         act_lang = QAction(f"{lang_action}（{self._lang_caption()}）", m)
         act_lang.setEnabled(self.btn_lang.isEnabled())
@@ -2668,7 +2955,6 @@ class Overlay(QWidget):
         act_clear = QAction(ui_icon("captions-clear", "#ffffff"), "清空", m)
         act_hide = QAction("隐藏字幕", self)
         act_run.triggered.connect(self.runToggled.emit)
-        act_mode.triggered.connect(lambda: self.modeToggled.emit())
         act_lang.triggered.connect(lambda: self.langSwapRequested.emit())
         act_settings.triggered.connect(self.settingsRequested.emit)
         act_op_up.triggered.connect(lambda: self.set_opacity_delta(0.06))
@@ -2678,7 +2964,8 @@ class Overlay(QWidget):
         act_clear.triggered.connect(self.clear)
         act_hide.triggered.connect(self.hide)
         m.addAction(act_run)
-        m.addAction(act_mode)
+        m.addMenu(mode_menu)
+        m.addMenu(terms_menu)
         m.addAction(act_lang)
         m.addSeparator()
         for title, scale, source in (

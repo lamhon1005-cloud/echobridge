@@ -1,4 +1,11 @@
-# DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-14）
+# DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-15）
+
+## 2026-12-15 · 专业术语模式落地（v2.0）
+
+- 按 `term_feature_tech_spec.md` v2.0 实现第三种模式「专业术语」（主模式 `asr / interp / terms`）：该模式不送整句翻译，只输出术语条目。新增 `TermsConfig`（词表、AI 生成、匹配与配色、专业术语悬浮窗、样式/轮转等，含凭证清空保护与脱敏），新增 `terms` 事件，原文优先、AI 兜底，结果按 `run/rev` 回传。
+- 识别后的术语匹配走 `term_watch.py`：L1 同步词表匹配、最长优先与别名边界，L2 独立后台线程与有界队列（8），3 次连续失败退避 30 秒，销毁/换引擎/改词表时重置会话缓存与过期待办；`probe_ai` 单独探测 AI 连通性。主面板与悬浮条新增专业术语模式、原文高亮与术语块（三行原文/词条/释义，字号缩放），高亮在克隆行/裁剪行时保留 span；新增独立 `TermOverlay` 术语悬浮窗（行位对齐、紧凑排布、停靠与回看、自动隐藏、rev 过期保留）。
+- 配置与界面：专业术语设置页（词表路径、AI 生成与探测、匹配/配色/悬浮窗/样式）、预览页、常规译文加粗开关、模式图标 `mode-terms.svg`；`AppConfig` 的凭证护栏与 redacted 纳入 `terms.ai_api_key`，词表路径按 terms → deepseek → mt 回退，三态模式的合法性校验与默认值。应用层接线、设置热更新与运行中重启 watcher。
+- 验收：新增 `tests/test_config_terms.py`、`tests/test_term_watch.py`、`tests/test_highlight_label.py`、`tests/test_overlay_terms.py`、`tests/test_term_overlay.py` 并扩展 `tests/test_terms_mode.py`，术语相关 35 passed。全量 `pytest tests -q`：1499 passed, 2 xfailed（89.55s）。临时配置界面快速回归 `tools/regress_all.py --quick`：39 项，通过 38、失败 0、跳过 1（云端链路按 --quick 跳过），全部通过。未打包或发布。
 
 ## 2026-12-14 · DeepSeek 双向顺句试译与原速在线复测
 

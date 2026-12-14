@@ -12,6 +12,9 @@ Kind = Literal[
     #: 撤掉一整行：真定稿证明这一行只是本段的错误预览（上一行收口后另起的空行），
     #: 两个界面都要把该行的块移除并把行号标成已退休，迟到事件不再上屏。
     "retract",
+    #: 专业术语 / 专有名词事件。seg_id 为所属行号，payload 见 meta:
+    #: {"run": int, "rev": int, "merge": bool, "items": [...]}。
+    "terms",
 ]
 
 
