@@ -775,6 +775,24 @@ def uses_caption_en_audit(cfg: Any) -> bool:
     return source == "en" and (cfg.mt.target_lang or "").strip().lower() not in ("", "en")
 
 
+def uses_spoken_reading_groups(cfg: Any) -> bool:
+    """Gemini Transcribe + DeepSeek 口译模式启用双窗共享阅读分组（环境变量可切回原路径）。"""
+    if cfg is None:
+        return False
+    import os
+    if os.environ.get("ECHOBRIDGE_SPOKEN_READING_GROUPS", "1").strip().lower() in ("0", "false", "off"):
+        return False
+    asr = getattr(cfg, "asr", None)
+    mt = getattr(cfg, "mt", None)
+    ds = getattr(cfg, "deepseek", None)
+    return (
+        getattr(cfg, "mode", "") == "interp"
+        and getattr(asr, "provider", "") == "gemini_transcribe"
+        and getattr(mt, "provider", "") == "deepseek"
+        and bool(getattr(ds, "interpreter", True))
+    )
+
+
 def engine_choices() -> list[tuple[str, str]]:
     """界面下拉：(显示文案, provider)。只列 ui=True 的。"""
     return [(c.choice_label(), c.key) for c in ASR_CAPS.values() if c.ui]

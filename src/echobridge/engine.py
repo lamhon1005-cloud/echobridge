@@ -2752,6 +2752,7 @@ class Engine:
         speech_pause_ms: int = 0,
         spoken_breaks: tuple | None = None,
         numeric_update: tuple | None = None,
+        spoken_heard: str | None = None,
     ) -> tuple[bool, str]:
         """发一条译文，返回 (是否受理, 理由码)。
 
@@ -2836,6 +2837,7 @@ class Engine:
                     "cover_text": source_text,
                     **({"spoken_breaks": spoken_breaks} if spoken_breaks is not None else {}),
                     **({"spoken_numbers": numeric_update} if numeric_update else {}),
+                    **({"spoken_heard": spoken_heard} if spoken_heard and spoken_heard != source_text else {}),
                     **({"speech_pause_ms": speech_pause_ms} if speech_pause_ms else {}),
                     # **界面按 `attach_rev` 判迟到**：受理那一刻正文到哪一版，
                     # 这条译文就挂在哪一版下。前缀版本 cover 旧、attach 新，
@@ -4306,7 +4308,7 @@ class Engine:
                 self._publish_translation_ex(
                     row, new, rev, draft=True, timing_id=seg, source_text=text,
                     preview_request="draft" if draft else "final", spoken_breaks=state.breaks,
-                    numeric_update=(old, new, state.breaks))
+                    numeric_update=(old, new, state.breaks), spoken_heard=state.heard or state.source)
             session.rows[row] = state
             bench.note("mt_number_update", row=row, rev=rev, target_changed=old != new)
         breaks = state.layout(text, reading_zh=reading_zh)
@@ -4351,7 +4353,8 @@ class Engine:
         if not correction and remaining and not state.fragment and locked != state.target:
             ok, _ = self._publish_translation_ex(
                 row, locked, rev, draft=True, timing_id=seg, source_text=text,
-                preview_request="draft" if draft else "final", spoken_breaks=state.breaks)
+                preview_request="draft" if draft else "final", spoken_breaks=state.breaks,
+                spoken_heard=state.heard or state.source)
             if ok:
                 state.target, state.period = locked, ""
                 session.rows[row] = state
@@ -4418,7 +4421,7 @@ class Engine:
                     ok, _ = self._publish_translation_ex(
                         row, ip.join(base, visible), rev, draft=True, timing_id=seg,
                         source_text=text, preview_request="draft" if draft else "final",
-                        spoken_breaks=breaks)
+                        spoken_breaks=breaks, spoken_heard=heard)
                     if ok:
                         state.pending, state.fragment, state.completion = text, visible, ""
                         last_emit = now
@@ -4516,7 +4519,7 @@ class Engine:
             return stale()
         ok, reason = self._publish_translation_ex(
             row, out, rev, draft=draft, timing_id=seg, source_text=text,
-            accept_prefix=True, spoken_breaks=breaks)
+            accept_prefix=True, spoken_breaks=breaks, spoken_heard=heard)
         if not ok:
             if not draft:
                 self._note_mt_suppressed(row, rev, out, reason=reason)

@@ -10,7 +10,7 @@ from PySide6.QtCore import QTimer
 
 from ..capabilities import (
     has_builtin_translation, uses_caption_en_audit, uses_caption_zh_audit, uses_gemini_zh_audit,
-    uses_google_zh_audit, uses_qwen_zh_audit, uses_reading_first_mai_zh,
+    uses_google_zh_audit, uses_qwen_zh_audit, uses_reading_first_mai_zh, uses_spoken_reading_groups,
 )
 from ..config import AppConfig
 from ..events import Event
@@ -18,48 +18,119 @@ from ..mt.numbers import numeric_only
 from ..subtitle import (caption_unit_sentences, chain_text, ends_with_sentence, group_pairs,
                         is_prefix_version, live_caption_units, same_phrase, single_caption_sentence)
 from .event_order import RowOrderGuard
+from .reading_groups import GroupView, ReadingGroupStore
 from .textflow import align_sentences, split_sentences
 
 _SPOKEN_UNIT = re.compile(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*|[\u3400-\u9fff]")
 
 
 class SpokenCaptions(dict):
-    """Both windows use actual translation boundaries, never redistribute old words."""
+    """Both windows share reading groups from the first source event; MT breaks only align translations."""
+
+    def __init__(self, *args, enabled: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._enabled: bool = enabled
+        self._store = ReadingGroupStore()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+
+    def clear(self) -> None:
+        super().clear()
+        self._store.clear()
+
+    def pop(self, key, *args):
+        self._store.drop(key)
+        return super().pop(key, *args)
+
+    def handles(self, row: int) -> bool:
+        return self._store.has_row(row) or row in self
+
+    def row_state(self, row: int):
+        return self._store.rows.get(row)
+
+    def note_source(self, event, *, enabled: bool | None = None) -> bool:
+        active = self._enabled if enabled is None else enabled
+        row = event.seg_id
+        # 仅对口译事件（带 spoken_source）或已接管的口译行建立/更新共享分组，不截胡普通句块路径。
+        if not self._store.has_row(row):
+            if not active or "spoken_source" not in event.meta:
+                return False
+        shown = event.meta.get("spoken_source", event.text)
+        if not (shown or "").strip():
+            return self._store.has_row(row)
+        self._store.note_source(row, shown, event.text, final=event.kind == "final")
+        return True
 
     def sync_numbers(self, event, targets):
         patch = event.meta.get("spoken_numbers")
         row = event.seg_id
-        if patch and row in self and row in targets:
+        if patch and (row in self or self._store.has_row(row)) and row in targets:
             old, new, breaks = patch
             text, draft = targets[row]
             if text == old and numeric_only(old, new):
                 targets[row] = (new, draft)
-                self[row] = breaks
+                if row in self or breaks is not None:
+                    self[row] = breaks
+                self._store.sync_numbers(row, old, new, breaks)
 
-    def accept(self, event, previous):
+    def accept(self, event, previous, *, source_fallback: str = ""):
         breaks = event.meta.get("spoken_breaks")
-        if event.seg_id in self:
-            if breaks is None:
+        row = event.seg_id
+        managed = row in self or self._store.has_row(row)
+        if managed:
+            if row in self and breaks is None:
                 return False
-            if not event.text.startswith(previous):
+            if previous and not event.text.startswith(previous):
                 patch = event.meta.get("spoken_numbers")
                 if (not patch or patch != (previous, event.text, breaks)
                         or not numeric_only(previous, event.text)):
                     return False
         if breaks is not None:
-            self[event.seg_id] = breaks
+            self[row] = breaks
+            if self._enabled and not self._store.has_row(row):
+                seed = (source_fallback or event.meta.get("cover_text") or "").strip()
+                if seed:
+                    self._store.note_source(row, seed, seed, final=event.kind == "translation")
+        if self._store.has_row(row) and breaks is not None:
+            self._store.note_translation(
+                row,
+                event.text,
+                breaks,
+                event.meta.get("cover_text") or "",
+                event.meta.get("spoken_heard") or "",
+                draft=event.kind == "draft_translation",
+            )
         return True
 
-    def groups(self, row, source, target):
+    def groups_with_ids(self, row, source, target) -> tuple[list[tuple[int, int, int]], list[str], list[str]]:
+        if self._store.has_row(row):
+            views = self._store.display(row, target)
+            return (
+                [v.group_id for v in views],
+                [v.source for v in views],
+                [v.target for v in views],
+            )
+        sources, targets = self._legacy_groups(row, source, target)
+        ids = [(self._store.session_id, row, i) for i in range(len(sources))]
+        return ids, sources, targets
+
+    def _legacy_groups(self, row, source, target):
         sources, targets = [], []
         i = j = 0
-        for a, b in self[row]:
+        for a, b in self.get(row, ()):
             sources.append(source[i:a].strip())
             targets.append(target[j:b].strip())
             i, j = a, b
         sources.append(source[i:].strip())
         targets.append(target[j:].strip())
         return sources, targets
+
+    def groups(self, row, source, target):
+        if self._store.has_row(row):
+            views = self._store.display(row, target)
+            return [v.source for v in views], [v.target for v in views]
+        return self._legacy_groups(row, source, target)
 
 
 class CaptionPart(NamedTuple):

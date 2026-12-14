@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 from ..capabilities import (
     LANG_NAME, LANG_SHORT, can_interp, can_reverse_direction, default_lang, langs_of,
     uses_caption_en_audit, uses_caption_zh_audit, uses_gemini_zh_audit, uses_google_zh_audit, uses_live_caption_units,
-    uses_qwen_zh_audit, uses_reading_first_mai_zh,
+    uses_qwen_zh_audit, uses_reading_first_mai_zh, uses_spoken_reading_groups,
 )
 from ..config import AppConfig, UiConfig
 from ..events import Event
@@ -254,6 +254,7 @@ class SubtitleRow(QWidget):
     def __init__(self, width: int, font_px: int = 30, seg_id: int = 0) -> None:
         super().__init__()
         self.seg_id = seg_id
+        self.group_key: tuple[int, int, int] | None = None
         self.caption = ("", False, "", False)
         self.elided_height: int | None = None
         self.translation_shown_at: float | None = None
@@ -394,7 +395,7 @@ class Overlay(QWidget):
         #: 迟到旧原文/旧译文的拦截台账（与主面板共用同一份判据）
         self._order = RowOrderGuard()
         self._src_raw: dict[int, tuple[str, bool]] = {}
-        self._spoken = SpokenCaptions()
+        self._spoken = SpokenCaptions(enabled=uses_spoken_reading_groups(self.cfg))
         self._dst_raw: dict[int, tuple[str, bool]] = {}
         self._dst_source: dict[int, str] = {}
         self._azure_evidence: dict[int, AzureSentenceEvidence] = {}
@@ -876,6 +877,7 @@ class Overlay(QWidget):
         local_live = (
             uses_local_mt(self.cfg) or uses_reading_first_mai_zh(self.cfg)
         ) and self._review_anchor is None
+        spoken_live = self._uses_spoken_layout(rows) and self._review_anchor is None
         if local_live and len(rows) == 2 and not rows[-1].src.isHidden():
             # Leave room for the newest source to wrap once. Consume that space
             # before moving its translation, even at the upper edge of the window.
@@ -888,8 +890,12 @@ class Overlay(QWidget):
                 reserve = min(reserve, self._target_positions[latest] - first_line)
             gap += max(0, reserve)
             total += max(0, reserve)
-        top = rect.top() + max(0, (rect.height() - badge_reserve - total) // 2)
-        top = max(top, self._top_floor(rect))
+        if spoken_live:
+            # 窗口有余量时固定顶部基线，不随总高度反复居中，避免已读译文上下漂移。
+            top = self._top_floor(rect)
+        else:
+            top = rect.top() + max(0, (rect.height() - badge_reserve - total) // 2)
+            top = max(top, self._top_floor(rect))
         if local_live:
             # Keep the first line of a retained translation from sliding down
             # when either source wraps, or a shorter HY revision frees space.
@@ -902,6 +908,14 @@ class Overlay(QWidget):
                         top = min(top, self._target_positions[row] - offsets[row])
                 offset += height + gap
             top = max(top, self._top_floor(rect))
+            self._target_positions = {row: top + dy for row, dy in offsets.items()}
+        elif spoken_live:
+            offsets = {}
+            offset = 0
+            for row, height in zip(rows, heights):
+                if row.caption[2] not in ("", "…"):
+                    offsets[row] = offset + row.target_offset()
+                offset += height + gap
             self._target_positions = {row: top + dy for row, dy in offsets.items()}
         else:
             self._target_positions.clear()
@@ -1046,8 +1060,20 @@ class Overlay(QWidget):
         for seg_id in dirty:
             self._reflow(seg_id)
 
+    def _is_spoken_row(self, seg_id: int) -> bool:
+        spoken = self._spoken
+        return spoken.handles(seg_id) if hasattr(spoken, "handles") else (seg_id in spoken)
+
+    def _uses_spoken_layout(self, rows: list[SubtitleRow] | None = None) -> bool:
+        if not uses_spoken_reading_groups(self.cfg):
+            return False
+        if rows is not None:
+            return any(self._is_spoken_row(r.seg_id) for r in rows)
+        store = getattr(self._spoken, "_store", None)
+        return bool(store and store.rows) or bool(self._spoken)
+
     def apply_event(self, ev: Event) -> None:
-        if (self._wipe_busy and uses_gemini_zh_audit(self.cfg)
+        if (self._wipe_busy and (uses_gemini_zh_audit(self.cfg) or uses_spoken_reading_groups(self.cfg))
                 and ("spoken_source" in ev.meta or "spoken_breaks" in ev.meta)):
             self._catch_up_wipe()
         if ev.meta.get("caption_only") and ev.meta.get("caption_previous"):
@@ -1074,8 +1100,12 @@ class Overlay(QWidget):
             cur_dst = self._dst_raw.get(ev.seg_id)
             audited_zh = uses_caption_zh_audit(self.cfg)
             audited_en = uses_caption_en_audit(self.cfg)
+            spoken_mode = uses_spoken_reading_groups(self.cfg)
+            self._spoken.set_enabled(spoken_mode)
+            spoken_row = self._is_spoken_row(ev.seg_id) or (spoken_mode and "spoken_source" in ev.meta)
             if (
-                (audited_zh or audited_en)
+                not spoken_row
+                and (audited_zh or audited_en)
                 and self.cfg.mode == "interp"
                 and (
                     not ev.meta.get("placeholder")
@@ -1117,6 +1147,7 @@ class Overlay(QWidget):
                     self._draft_handoff.arm(ev.seg_id)
             paired_azure = self.cfg.asr.provider == "azure_translate" and ev.seg_id in self._dst_raw
             self._spoken.sync_numbers(ev, self._dst_raw)
+            self._spoken.note_source(ev, enabled=spoken_mode)
             self._src_raw[ev.seg_id] = (
                 ev.meta.get("spoken_source", ev.text),
                 # 占位（云端真 final 还没回来）压暗一档：随后会被改写
@@ -1129,7 +1160,7 @@ class Overlay(QWidget):
                 ev.seg_id, ev.meta, prev_text=prev_src, new_text=ev.text
             ):
                 covered = self._dst_source.get(ev.seg_id, "")
-                if ev.seg_id not in self._spoken and (ev.meta.get("placeholder") or not is_prefix_version(covered, ev.text)):
+                if not self._is_spoken_row(ev.seg_id) and (ev.meta.get("placeholder") or not is_prefix_version(covered, ev.text)):
                     if (
                         uses_reading_first_mai_zh(self.cfg)
                         and self.cfg.mode == "interp"
@@ -1232,7 +1263,8 @@ class Overlay(QWidget):
                 and extends(prev[0], ev.text)
             ):
                 draft_flag = False
-            if not self._spoken.accept(ev, prev[0] if prev else ""):
+            self._spoken.set_enabled(uses_spoken_reading_groups(self.cfg))
+            if not self._spoken.accept(ev, prev[0] if prev else "", source_fallback=self._src_raw[ev.seg_id][0]):
                 return
             self._dst_raw[ev.seg_id] = (ev.text, draft_flag)
             self._order.note_translation(ev.seg_id, ev.meta)
@@ -1447,6 +1479,22 @@ class Overlay(QWidget):
         if seg_id not in self._src_raw:
             return
         if self._wipe_busy:
+            if uses_spoken_reading_groups(self.cfg) and self._is_spoken_row(seg_id):
+                # 动画期间同组原文/译文追加就地更新文本，新字无需等动画结束。
+                src, src_draft = self._src_raw[seg_id]
+                dst, _ = self._dst_raw.get(seg_id, ("", False))
+                group_ids, src_chunks, dst_chunks = self._spoken.groups_with_ids(seg_id, src, dst)
+                rows = self._blocks.get(seg_id, [])
+                if len(rows) == len(src_chunks) and rows:
+                    for row, s_txt, d_txt in zip(rows, src_chunks, dst_chunks):
+                        s_txt = s_txt.strip()
+                        d_txt = d_txt.strip()
+                        waiting = not d_txt and self.cfg.mode != "asr"
+                        caption = (s_txt, src_draft, "…" if waiting else d_txt, waiting)
+                        if caption != row.caption:
+                            row.caption = caption
+                            self._render_row(row)
+                            row.fit_height(self._content_width)
             self._dirty.add(seg_id)
             return
 
@@ -1461,9 +1509,10 @@ class Overlay(QWidget):
         #: 只是不再逐块核"块内文字逐字对得上"——见下面的 `_translation_fits`）。
         cover_ok = True
         segment = uses_local_mt(self.cfg)
-        spoken = seg_id in self._spoken
+        spoken = self._is_spoken_row(seg_id)
+        group_ids: list[tuple[int, int, int]] | None = None
         if spoken:
-            src_chunks, dst_chunks = self._spoken.groups(seg_id, src, dst)
+            group_ids, src_chunks, dst_chunks = self._spoken.groups_with_ids(seg_id, src, dst)
         elif self.cfg.mode != "asr" and self.cfg.asr.provider == "azure_translate" and dst:
             src_chunks, covered_chunks, dst_chunks = azure_sentence_pairs(
                 src, covered, dst, self._azure_evidence.get(seg_id),
@@ -1552,7 +1601,8 @@ class Overlay(QWidget):
         audited_zh = uses_caption_zh_audit(self.cfg)
         audited_en = uses_caption_en_audit(self.cfg)
         if (
-            (audited_zh or audited_en)
+            not spoken
+            and (audited_zh or audited_en)
             and self._blocks.get(seg_id)
         ):
             has_ready = bool(captions) and (
@@ -1570,7 +1620,7 @@ class Overlay(QWidget):
                     has_ready = False
             if self._draft_handoff.waiting(seg_id, has_ready):
                 return
-        if caption_unit_sentences(self.cfg) == 2 and len(captions) == 1:
+        if not spoken and caption_unit_sentences(self.cfg) == 2 and len(captions) == 1:
             paired = self._pairs.project(seg_id, captions[0])
             if paired:
                 seg_id, second, cell = paired
@@ -1580,7 +1630,7 @@ class Overlay(QWidget):
             other = self._pairs.drop(seg_id)
             if other is not None:
                 self.queue_reflow(other)
-        rows = self._resize_blocks(seg_id, len(captions))
+        rows = self._resize_blocks(seg_id, len(captions), group_ids=group_ids)
         for row, (source, src_draft, target, target_draft) in zip(rows, captions):
             waiting = not target and self.cfg.mode != "asr"
             caption = (source, src_draft, "…" if waiting else target, waiting or target_draft)
@@ -1649,14 +1699,24 @@ class Overlay(QWidget):
         row.apply_font(target_px, src_px)
         row.set_source(
             self._wrap(src, self._measure(src_px, False),
-                       han_words=row.seg_id in self._spoken and uses_gemini_zh_audit(self.cfg)),
+                       han_words=self._is_spoken_row(row.seg_id) and uses_gemini_zh_audit(self.cfg)),
             draft=src_draft,
             visible=self.cfg.mode == "asr" or self.cfg.ui.show_source,
         )
         row.set_target(self._wrap(dst, self._measure(target_px, True)), draft=dst_draft)
 
-    def _resize_blocks(self, seg_id: int, n: int) -> list[SubtitleRow]:
+    def _resize_blocks(
+        self, seg_id: int, n: int, *, group_ids: list[tuple[int, int, int]] | None = None,
+    ) -> list[SubtitleRow]:
         rows = self._blocks.setdefault(seg_id, [])
+        if group_ids is not None and len(group_ids) == n:
+            by_key = {row.group_key: row for row in rows if row.group_key is not None}
+            if by_key and any(gid in by_key for gid in group_ids):
+                keep_set = set(group_ids)
+                for row in list(rows):
+                    if row.group_key is not None and row.group_key not in keep_set:
+                        rows.remove(row)
+                        self._drop(row)
         if len(rows) < n:
             # 按首条原文事件排位，即使旧行变长或 partial 还在批处理。
             insert_at = 0
@@ -1682,6 +1742,9 @@ class Overlay(QWidget):
             if id(victim) in self._visible_ids:
                 dropped_visible = True
             self._drop(victim)
+        if group_ids is not None and len(group_ids) == len(rows):
+            for row, gid in zip(rows, group_ids):
+                row.group_key = gid
         if dropped_visible and rows and (uses_caption_zh_audit(self.cfg) or uses_caption_en_audit(self.cfg)):
             # 多块合并缩块时（如流式逗号拆块在定稿后合为自然句），把原尾块的可见槽位交接给新尾块，
             # 防止该行在 _flush_layout 前瞬间从 before 消失而跳过终译留读。
@@ -1808,11 +1871,17 @@ class Overlay(QWidget):
             if self._defer_short_tail(before, target) or self._defer_unread_translation(before, target):
                 target = before
             target = self._fitting_rows(target)
+        spoken_groups = self._uses_spoken_layout(target)
         animate = (
             self.isVisible()
             and motion_enabled(self.cfg)
             and not (self._drag or self._resize_edge)
-            and before and target and (target[-1] not in before or before[0] not in target)
+            and before and target
+            and (
+                (target[-1] not in before)
+                if spoken_groups
+                else (target[-1] not in before or before[0] not in target)
+            )
             and not self._continued_on_new_row(before[-1], target[-1])
         )
         old_view = self.view.geometry()
@@ -1840,11 +1909,16 @@ class Overlay(QWidget):
 
     def _spoken_handoff(self, target: list[SubtitleRow]) -> list[SubtitleRow] | None:
         """Keep a pending source from evicting the last words of a spoken row."""
-        if (not self._spoken or not self.isVisible() or not target
+        spoken = self._spoken
+        has_spoken = bool(spoken) or bool(getattr(spoken, "_store", None) and spoken._store.rows)
+        if (not has_spoken or not self.isVisible() or not target
                 or target[-1].caption[2] not in ("", "…")):
             return None
         last = next((r for r in reversed(self._flat) if r.caption[2] not in ("", "…")), None)
-        if last is None or last.seg_id not in self._spoken or last.seg_id >= target[-1].seg_id:
+        last_spoken = last is not None and (
+            spoken.handles(last.seg_id) if hasattr(spoken, "handles") else (last.seg_id in spoken)
+        )
+        if not last_spoken or last.seg_id >= target[-1].seg_id:
             return None
         # A readable preview is styled as final even when the engine still
         # owes the rest. Use the actual event status, not the label's color.
@@ -1977,17 +2051,20 @@ class Overlay(QWidget):
             return rows
         rect = self._content_rect_now()
         avail = max(1, rect.height() - self._top_floor(rect) - PAD_MIN - self._bottom_reserve())
+        spoken_groups = self._uses_spoken_layout(rows)
         latest = rows[-1]
         for row in rows:
-            if ((row.elided_height is not None and row.elided_height != avail)
-                    or (row.compact_height is not None and row.compact_height != avail)):
+            if row.elided_height is not None and (row is not latest or row.elided_height != avail):
+                self._render_row(row)
+            elif row.compact_height is not None and row.compact_height != avail:
                 self._render_row(row)
         if latest.elided_height == avail:
             return [latest]
         remaining = avail - self._row_height(latest)
         if remaining < 0:
-            if ((latest.seg_id in self._spoken or uses_reading_first_mai_zh(self.cfg)
-                 or uses_caption_zh_audit(self.cfg) or uses_caption_en_audit(self.cfg))
+            if (not spoken_groups
+                    and (self._is_spoken_row(latest.seg_id) or uses_reading_first_mai_zh(self.cfg)
+                         or uses_caption_zh_audit(self.cfg) or uses_caption_en_audit(self.cfg))
                     and not latest.caption[3]
                     and latest.caption[2] and self._fit_full_final(latest, avail)):
                 return [latest]
@@ -1997,11 +2074,62 @@ class Overlay(QWidget):
         first = len(rows) - 1
         gap = self._sentence_gap()
         while first > 0 and rows[first - 1].elided_height is None:
-            remaining -= gap + self._row_height(rows[first - 1])
-            if remaining < 0:
-                break
-            first -= 1
+            prev = rows[first - 1]
+            needed = gap + self._row_height(prev)
+            if remaining - needed >= 0:
+                remaining -= needed
+                first -= 1
+                continue
+            if spoken_groups and self._review_anchor is None:
+                budget = remaining - gap
+                if self._trim_top_lines(prev, budget):
+                    first -= 1
+            break
         return rows[first:]
+
+    def _trim_top_lines(self, row: SubtitleRow, budget: int) -> bool:
+        """空间不足时按实际行高只从上一组顶部移出必要完整行，保留放得下的末行。"""
+        if budget <= 0:
+            return False
+        min_line = max(row.dst.fontMetrics().lineSpacing(), row.src.fontMetrics().lineSpacing())
+        if budget < min_line + 8:
+            return False
+        # 先按完整内容重排，再自顶向下按行移除溢出
+        self._render_row(row)
+        if self._row_height(row) <= budget:
+            return True
+        has_dst = not row.dst.isHidden() and bool(row.dst.text().strip()) and row.caption[2] not in ("", "…")
+        if not row.src.isHidden():
+            src_lines = row.src.text().splitlines()
+            while src_lines and self._row_height(row) > budget:
+                src_lines.pop(0)
+                if src_lines:
+                    head = row.src.fontMetrics().elidedText(
+                        "…" + src_lines[0], Qt.TextElideMode.ElideLeft, row.src.width() - 6
+                    )
+                    row.src.setText("\n".join([head, *src_lines[1:]]))
+                else:
+                    if has_dst:
+                        row.src.hide()
+                    else:
+                        self._render_row(row)
+                        return False
+        if self._row_height(row) <= budget:
+            row.elided_height = budget
+            return True
+        if has_dst:
+            dst_lines = row.dst.text().splitlines()
+            while len(dst_lines) > 1 and self._row_height(row) > budget:
+                dst_lines.pop(0)
+                head = row.dst.fontMetrics().elidedText(
+                    "…" + dst_lines[0], Qt.TextElideMode.ElideLeft, row.dst.width() - 6
+                )
+                row.dst.setText("\n".join([head, *dst_lines[1:]]))
+            if self._row_height(row) <= budget and dst_lines:
+                row.elided_height = budget
+                return True
+        self._render_row(row)
+        return False
 
     def _fit_held_pair(self, leaving: SubtitleRow, tail: list[SubtitleRow]) -> list[SubtitleRow] | None:
         """Keep the already-visible successor on screen while fitting the held outgoing final above it."""

@@ -138,6 +138,7 @@ class SegmentItem(QWidget):
     def __init__(self, seg_id: int, font_px: int = 15, source_font_px: int = 13) -> None:
         super().__init__()
         self.seg_id = seg_id
+        self.group_key: tuple[int, int, int] | None = None
         self.font_px = max(11, int(font_px))
         self._src_color = ""
         self._dst_color = self._DST_FINAL_COLOR
@@ -385,7 +386,7 @@ class ControlPanel(QWidget):
         self._blocks: dict[int, list[SegmentItem]] = {}
         self._flat: list[SegmentItem] = []          # 按屏幕顺序排的全部块
         self._src_raw: dict[int, tuple[str, bool]] = {}
-        self._spoken = SpokenCaptions()
+        self._spoken = SpokenCaptions(enabled=caps.uses_spoken_reading_groups(self.cfg))
         self._dst_raw: dict[int, tuple[str, bool]] = {}
         self._dst_parts: dict[int, dict[int, CaptionPart]] = {}
         self._mt_preview: Event | None = None
@@ -1021,8 +1022,10 @@ class ControlPanel(QWidget):
         azure = self.cfg.asr.provider == "azure_translate"
         dst_chunks = []
         draft_flags = []
-        if seg_id in self._spoken:
-            units, targets = self._spoken.groups(seg_id, src, dst)
+        group_ids: list[tuple[int, int, int]] | None = None
+        spoken = self._spoken.handles(seg_id)
+        if spoken:
+            group_ids, units, targets = self._spoken.groups_with_ids(seg_id, src, dst)
             width = self._text_width()
             src_chunks = ["\n".join(wrap_lines(u, self._measure(self.stream_source_font_px), width,
                                                 han_words=caps.uses_gemini_zh_audit(self.cfg)))
@@ -1060,7 +1063,7 @@ class ControlPanel(QWidget):
                 src, self._dst_cover.get(seg_id, ""), dst, self._azure_evidence.get(seg_id),
                 allow_new_cuts=dst_draft, cfg=self.cfg,
             )
-        if not captioned and not dst_chunks:
+        if not spoken and not captioned and not dst_chunks:
             if caps.uses_reading_first_mai_zh(self.cfg):
                 width = self._text_width()
                 src_wrapped = "\n".join(wrap_lines(src, self._measure(self.stream_source_font_px), width))
@@ -1094,7 +1097,8 @@ class ControlPanel(QWidget):
         audited_zh = caps.uses_caption_zh_audit(self.cfg)
         audited_en = caps.uses_caption_en_audit(self.cfg)
         if (
-            (audited_zh or audited_en)
+            not spoken
+            and (audited_zh or audited_en)
             and self._blocks.get(seg_id)
         ):
             has_ready = bool(dst_chunks) and (
@@ -1112,7 +1116,7 @@ class ControlPanel(QWidget):
             if self._draft_handoff.waiting(seg_id, has_ready):
                 return
         paired = None
-        if caption_unit_sentences(self.cfg) == 2 and len(src_chunks) == 1:
+        if not spoken and caption_unit_sentences(self.cfg) == 2 and len(src_chunks) == 1:
             target = dst_chunks[0] if dst_chunks else ""
             if target and "".join(target.split()) == "".join(dst.split()):
                 target = dst
@@ -1134,7 +1138,8 @@ class ControlPanel(QWidget):
         live_google = segment and self.cfg.asr.provider == "google"
         previous_height = sum(item.height() for item in self._blocks.get(seg_id, ())) if live_google else 0
         self._remember_history_anchor(seg_id)
-        items = self._resize_blocks(seg_id, min(len(src_chunks), self.stream_keep))
+        keep_ids = group_ids[-self.stream_keep:] if group_ids else None
+        items = self._resize_blocks(seg_id, min(len(src_chunks), self.stream_keep), group_ids=keep_ids)
         probe_src = probe_dst = None
         # Native row timing joins require an exact row/source identity.
         if bench.ENABLED and not paired and len(items) == len(src_chunks):
@@ -1264,8 +1269,18 @@ class ControlPanel(QWidget):
             target = paired.text
         return source,target
 
-    def _resize_blocks(self, seg_id: int, n: int) -> list[SegmentItem]:
+    def _resize_blocks(
+        self, seg_id: int, n: int, *, group_ids: list[tuple[int, int, int]] | None = None,
+    ) -> list[SegmentItem]:
         items = self._blocks.setdefault(seg_id, [])
+        if group_ids is not None and len(group_ids) == n:
+            by_key = {item.group_key: item for item in items if item.group_key is not None}
+            if by_key and any(gid in by_key for gid in group_ids):
+                keep_set = set(group_ids)
+                for item in list(items):
+                    if item.group_key is not None and item.group_key not in keep_set:
+                        items.remove(item)
+                        self._drop(item)
         if len(items) < n:
             insert_at = 0
             for row_id in self._src_raw:
@@ -1280,6 +1295,9 @@ class ControlPanel(QWidget):
             insert_at += 1
         while len(items) > n:
             self._drop(items.pop())
+        if group_ids is not None and len(group_ids) == len(items):
+            for item, gid in zip(items, group_ids):
+                item.group_key = gid
         if n:
             self.empty.hide()
         self._trim_stream()
@@ -1915,8 +1933,12 @@ class ControlPanel(QWidget):
             cur_dst = self._dst_raw.get(ev.seg_id)
             audited_zh = caps.uses_caption_zh_audit(self.cfg)
             audited_en = caps.uses_caption_en_audit(self.cfg)
+            spoken_mode = caps.uses_spoken_reading_groups(self.cfg)
+            self._spoken.set_enabled(spoken_mode)
+            spoken_row = self._spoken.handles(ev.seg_id) or (spoken_mode and "spoken_source" in ev.meta)
             if (
-                (audited_zh or audited_en)
+                not spoken_row
+                and (audited_zh or audited_en)
                 and self.cfg.mode == "interp"
                 and (
                     not ev.meta.get("placeholder")
@@ -1958,6 +1980,7 @@ class ControlPanel(QWidget):
                     self._draft_handoff.arm(ev.seg_id)
             paired_azure = self.cfg.asr.provider == "azure_translate" and ev.seg_id in self._dst_raw
             self._spoken.sync_numbers(ev, self._dst_raw)
+            self._spoken.note_source(ev, enabled=spoken_mode)
             self._src_raw[ev.seg_id] = (
                 ev.meta.get("spoken_source", ev.text),
                 ev.kind == "final" and bool(ev.meta.get("placeholder")),
@@ -1969,7 +1992,7 @@ class ControlPanel(QWidget):
             if uses_local_mt(self.cfg) and not ev.meta.get("placeholder"):
                 covered = self._dst_cover.get(ev.seg_id)
                 drop = bool(covered) and not is_prefix_version(covered, ev.text)
-            if drop and ev.seg_id not in self._spoken:
+            if drop and not self._spoken.handles(ev.seg_id):
                 if (
                     caps.uses_reading_first_mai_zh(self.cfg)
                     and self.cfg.mode == "interp"
@@ -2033,7 +2056,8 @@ class ControlPanel(QWidget):
                 and extends(prev[0], ev.text)
             ):
                 draft_flag = False
-            if not self._spoken.accept(ev, prev[0] if prev else ""):
+            self._spoken.set_enabled(caps.uses_spoken_reading_groups(self.cfg))
+            if not self._spoken.accept(ev, prev[0] if prev else "", source_fallback=self._src_raw[ev.seg_id][0]):
                 return
             self._dst_raw[ev.seg_id] = (ev.text, draft_flag)
             self._dst_cover[ev.seg_id] = ev.meta.get("cover_text") or self._src_raw[ev.seg_id][0]
