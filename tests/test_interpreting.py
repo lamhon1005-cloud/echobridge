@@ -987,3 +987,40 @@ def test_relative_clause_waits_for_its_object_not_the_whole_sentence():
     full = "We met an engineer who designed our public library,"
     assert b.stable(full, full + " and we", 4) == full
     assert not ip.needs_english_complement("The scientists have introduced a new technique", "and we")
+
+
+def test_two_windows_keep_source_ownership_when_mt_break_arrives_late():
+    from PySide6.QtWidgets import QApplication
+    from echobridge.ui.overlay import Overlay
+    from echobridge.ui.panel import ControlPanel
+    app = QApplication.instance() or QApplication([])
+    eng, _ = engine()
+    views = ControlPanel(eng.cfg), Overlay(eng.cfg)
+    head = "十多年前我奔波在临床第一线，"
+    full_src = head + "抢救了很多病人。"
+    t_head = "Over ten years ago I worked on the clinical front line,"
+    t_full = t_head + " saving many patients."
+    try:
+        for v in views:
+            v.apply_event(Event("partial", 1, head, meta={"vid": 1, "spoken_source": head}))
+            v.apply_event(Event("partial", 1, full_src, meta={"vid": 2, "spoken_source": full_src}))
+            v._flush_dirty()
+            if hasattr(v, "_flush_layout"):
+                v._flush_layout()
+            assert len(v._blocks[1]) == 1
+            # 译文带回落入已有组内部的切点，不能把已显示的后半句抽到下一块
+            v.apply_event(Event("draft_translation", 1, t_full, meta={
+                "seq": 1, "cover_text": full_src, "spoken_breaks": ((len(head), len(t_head)),),
+            }))
+            v._flush_dirty()
+            if hasattr(v, "_flush_layout"):
+                v._flush_layout()
+            app.processEvents()
+            assert len(v._blocks[1]) == 1
+            shown_src = v._blocks[1][0].src.text().replace("\n", "") if hasattr(v._blocks[1][0], "timestamp") else v._blocks[1][0].caption[0]
+            shown_dst = v._blocks[1][0].dst.text().replace("\n", " ").strip() if hasattr(v._blocks[1][0], "timestamp") else v._blocks[1][0].caption[2]
+            assert shown_src == full_src
+            assert shown_dst == t_full
+    finally:
+        for v in views:
+            v.close()
