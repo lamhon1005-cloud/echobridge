@@ -754,3 +754,236 @@ def test_repeated_stem_inside_interim_word_is_not_a_second_copy(monkeypatch):
     assert ip.join_turn("今年要增加就业", "就业机会。", draft=True) == "今年要增加就业机会。"
     assert ip.join_turn("今年要增加就业", "就业机会。", draft=False) == "今年要增加就业就业机会。"
     assert ip.join_turn("大家可以一个", "一个来。", draft=True) == "大家可以一个一个来。"
+
+
+@pytest.mark.parametrize("src,old,tail", [
+    ("en", "Our local volunteers", "Our local volunteers work together"),
+    ("zh", "这座城市的居民", "这座城市的居民正在参加"),
+])
+def test_pause_can_advance_a_trial_but_not_force_its_publication(src, old, tail):
+    cfg = AppConfig().interim
+    session = ip.Session(ip.Boundaries(None, src, "zh" if src == "en" else "en", ""))
+    session.observe(1, 1, old, 1., cfg, True)
+    assert session.offer(1, old, tail, 1.6, cfg) is None
+    session.pause_until = 1.8
+    trial = session.offer(1, old, tail, 1.6, cfg)
+    assert trial and trial.pause and trial.options[-1] == old
+    assert not session.sent and not session.rows
+    session.tried[1] = (1.6, old)
+    assert session.offer(1, old, tail, 3., cfg) is None
+    assert not session.offer(1, old, tail, 4., SimpleNamespace(enabled=False))
+
+
+@pytest.mark.parametrize("old,now,zh", [
+    ("我们并不支持", "我们并不支持这项计划", True),
+    ("预算上限300", "预算上限300万元", True),
+    ("We have never approved", "We have never approved that", False),
+    ("Unless you have permission", "Unless you have permission from", False),
+    ("The northern region", "The southern region grew", False),
+    ("The result was", "The result was not clear", False),
+])
+def test_no_speculative_risk_or_repaired_prefix(old, now, zh):
+    assert not ip.early_options(old, now, zh, 4, {})
+    assert not ip.early_options("Our local volunteers", "Our local volunteers work", False, 4,
+                                {"local": [["local", "volunteers"]]})
+
+
+def _try_english(eng):
+    text = "Our local volunteers collect"
+    offer = ip.Offer("", ("Our local volunteers", text), " supplies", "fast", False)
+    eng._interpreter.latest[1] = (1, text + offer.lookahead)
+    eng._execute_mt((1, text, True, 4.9, 0, 1, None, offer), False)
+
+
+def test_trial_can_consume_only_part_and_leave_the_rest_for_final():
+    eng, events = engine("A|本地志愿者", "收集物资。", src="en")
+    _try_english(eng)
+    assert visible(events) == ["本地志愿者"]
+    assert eng._interpreter.rows[1].source == "Our local volunteers"
+    deliver(eng, "Our local volunteers collect supplies.")
+    assert eng._mt.calls[-1][0] == "collect supplies."
+    assert visible(events)[-1] == "本地志愿者收集物资。"
+
+
+@pytest.mark.parametrize("reply", ["0", "A|", "F|测试", "A|12个人", "A|一二|三", "A|English", "译文"])
+def test_unconfirmed_trial_keeps_the_full_source_for_final(reply):
+    eng, events = engine(reply, "当地志愿者收集物资。", src="en")
+    _try_english(eng)
+    assert not visible(events)
+    deliver(eng, "Our local volunteers collect supplies.")
+    assert eng._mt.calls[-1][0] == "Our local volunteers collect supplies."
+
+
+def test_trial_never_emits_partial_protocol_or_stale_guess():
+    def revised(progress):
+        progress("A|当地志愿者")
+        assert not visible(events)
+        eng._interpreter.latest[1] = (2, "Our local businesses collect supplies.")
+        return "A|当地志愿者"
+
+    eng, events = engine(revised, "当地企业收集物资。", src="en")
+    _try_english(eng)
+    assert not visible(events)
+    deliver(eng, "Our local businesses collect supplies.")
+    assert visible(events)[-1] == "当地企业收集物资。"
+
+
+def test_trial_requires_a_new_constituent_after_the_cut():
+    for old, tail, zh in [
+        ("我们工程技术", "人员参加培训", True),
+        ("我曾做过行政", "助理的工作", True),
+        ("They use cloud", " storage for backups", False),
+        ("We found a beautiful", " garden nearby", False),
+        ("They expect to celebrate", " 30 years", False),
+    ]:
+        assert not ip.early_options(old, old + tail, zh, 4, {})
+    assert ip.early_options("Our neighbors will ask about", "Our neighbors will ask about the plan",
+                            False, 4, {}) == ("Our neighbors will ask about",)
+
+
+def test_changed_last_hanzi_during_stream_does_not_block_new_clause():
+    eng, events = engine("Sales rose again,")
+    old = "这个项目来自西安。"
+    state = ip.Spoken("", "", pending=old, fragment="This project",
+                      completion="This project is from Xi'an.")
+    eng._interpreter.rows[1] = state
+    deliver(eng, "这个项目来自西宁。销量再次增加，", draft=True)
+    assert eng._mt.calls[-1][0] == "销量再次增加，"
+    assert visible(events)[-1] == "This project is from Xi'an. Sales rose again,"
+
+
+def test_do_not_release_single_english_word_or_partial_time_modifier():
+    b = ip.Boundaries(None, "zh", "en", "")
+    assert not b.stable("这是去年秋", "这是去年秋天的节目", 4).endswith("去年")
+    assert not ip.readable("invited guests", ip.Continuation([], "", ""))
+    assert ip.before_predicate("many visitors", "said it was lovely")
+    assert not ip.before_predicate("many visitors,", "said it was lovely")
+
+
+def test_changed_right_context_or_timeout_does_not_spend_words():
+    def changed(progress):
+        eng._interpreter.latest[1] = (2, "Our local volunteers collect donations.")
+        return "A|本地志愿者"
+
+    def timeout(progress):
+        raise TranslationError("timeout")
+
+    for response in (changed, timeout):
+        eng, events = engine(response, "志愿者们筹集捐款。", src="en")
+        _try_english(eng)
+        assert not visible(events)
+        deliver(eng, "Our local volunteers collect donations.")
+        assert eng._mt.calls[-1][0] == "Our local volunteers collect donations."
+
+
+def test_offer_payload_uses_labeled_options_and_no_model_thinking():
+    cfg = AppConfig()
+    cfg.deepseek.api_key = "fake"
+    tr = build(cfg)
+    try:
+        step = ip.Continuation([], "", "", offer=ip.Offer(
+            "", ("Our local volunteers",), "are", "normal", True))
+        req = tr.prepare_request("Our local volunteers", step)
+        data = json.loads(req["payload"]["messages"][1]["content"])
+        assert data["options"] == {"A": "Our local volunteers"}
+        assert data["pause"] and data["lookahead"] == "are"
+        assert req["payload"]["thinking"]["type"] == "disabled"
+    finally:
+        tr.close()
+
+
+def test_repaired_unpunctuated_tail_needs_the_original_right_context():
+    eng, events = engine("the local library,", "and create more jobs.")
+    old = "当地居民决定翻修"
+    state = ip.Spoken(old, "Residents decided to renovate", following=tuple("当地的图"))
+    eng._interpreter.rows[1] = state
+    new = "当地居民决定重建当地的图书馆，"
+    shown = eng._interpreter.display_source(1, old, new, False, new, True)
+    assert shown == old + "当地的图书馆，"
+    deliver(eng, new, draft=True)
+    assert eng._mt.calls[-1][0] == "当地的图书馆，"
+    deliver(eng, new + "并创造更多岗位。")
+    assert visible(events)[-1] == "Residents decided to renovate the local library, and create more jobs."
+    assert state.repaired_span("当地居民决定重建新的图书馆，") is None
+    assert state.repaired_span("当地居民决定不建当地的图书馆，") is None
+    assert state.repaired_span("当地居民决定重建5当地的图书馆，") is None
+    assert state.repaired_span("其他居民决定重建当地的图书馆，") is None
+    assert state.repaired_span("当地居民决定重建当地") is None
+
+
+def test_short_opening_still_requires_confirmation_and_no_pending_term():
+    cfg = AppConfig().interim
+    se = ip.Session(ip.Boundaries(None, "zh", "en", ""))
+    se.onset[1] = 1.
+    assert se.offer(1, "谢谢，", "谢谢。", 1.7, cfg).options == ("谢谢。",)
+    assert not se.offer(1, "谢谢，", "大家。", 1.7, cfg)
+    assert not se.offer(1, "五万！", "五万！", 1.7, cfg)
+    assert not se.offer(1, "然后，", "然后。", 1.7, cfg)
+    se.boundaries = ip.Boundaries(Glossary([Term("阶段目标", "milestone")]), "zh", "en", "")
+    assert not se.offer(1, "阶段。", "阶段。", 1.7, cfg)
+
+
+def test_quoted_names_are_kept_whole_in_candidates_and_continuations():
+    for name in ("《远方的朋友》", "“城里的孩子”", "「古老的城墙」"):
+        assert ip.delta("大家喜欢。", "大家喜欢。" + name + "正在演出") == name + "正在演出"
+        options = ip.early_options(name, name + "正在演出", True, 4, {})
+        assert options == (name,)
+        assert not ip.early_options(name[:-1], name[:-1] + "正在演出", True, 4, {})
+
+
+def test_long_spoken_prefix_cannot_confirm_a_new_short_ending():
+    s = ip.Session(ip.Boundaries(None, "zh", "en", ""))
+    cfg = AppConfig().interim
+    start = "现在请介绍下一位嘉宾。"
+    s.sent[1] = (0., start)
+    s.latest[1] = (1, start + "他")
+    assert not s.observe(1, 2, start + "他姓张。", 1., cfg, True)
+    assert s.observe(1, 3, start + "他姓张。我们", 1.5, cfg, True) == start + "他姓张。"
+
+
+def test_determiner_variation_can_preserve_a_lead_in_but_not_a_changed_verb():
+    piece = "We should ask about"
+    choice = ip.Offer("", (piece,), "a", "normal", False)
+    assert choice.matches(piece, piece + " those opportunities")
+    assert not choice.matches(piece, "We should forget about those opportunities")
+    assert not choice.matches(piece, piece + " whether")
+    assert not choice.matches(piece, piece)
+    ordinary = ip.Offer("", ("Our neighbors agree",), "that", "normal", False)
+    assert not ordinary.matches("Our neighbors agree", "Our neighbors agree we need more time")
+
+
+@pytest.mark.parametrize("newer", [False, True])
+def test_withdrawn_then_reconfirmed_draft_is_not_permanently_skipped(newer):
+    sentence = "When does the next train leave?"
+    def withdraw(progress):
+        se.latest[1] = (2, "When does the next")
+        if newer:
+            se.sent[1] = (5.1, sentence)
+        return "下一趟列车什么时候发车？"
+
+    eng, events = engine(withdraw, "下一趟列车什么时候发车？", src="en")
+    se = eng._interpreter
+    se.sent[1] = (4.9, sentence)
+    deliver(eng, sentence, draft=True)
+    assert not visible(events)
+    if newer:
+        assert se.sent[1] == (5.1, sentence)
+    else:
+        cfg = eng.cfg.interim
+        assert se.observe(1, 3, sentence, 6., cfg, True) == sentence
+        deliver(eng, sentence, draft=True)
+        assert visible(events)[-1] == "下一趟列车什么时候发车？"
+
+
+def test_relative_clause_waits_for_its_object_not_the_whole_sentence():
+    b = ip.Boundaries(None, "en", "zh", "")
+    for lead, tail in [
+        ("We met an engineer who designed", " our public library"),
+        ("She showed us a machine that's transformed", " the industry"),
+        ("We cannot accept an offer", " that carries extra fees"),
+    ]:
+        assert b.stable(lead, lead + tail, 4) != lead
+        assert lead not in ip.early_options(lead, lead + tail, False, 4, {})
+    full = "We met an engineer who designed our public library,"
+    assert b.stable(full, full + " and we", 4) == full
+    assert not ip.needs_english_complement("The scientists have introduced a new technique", "and we")

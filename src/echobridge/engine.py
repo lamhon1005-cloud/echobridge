@@ -1463,6 +1463,10 @@ class Engine:
         # 用消费时刻会把句子起点整体推后，测出来的延迟跟着失真。
         now = frame.t
         res = self._vad.process(frame.pcm, now)
+        if self._interpreter and res.soft_break and backlog_ms < 250:
+            # The recognizer can lag the audio by a few frames. Never force
+            # a cut, a turn change, or closure of a pending term on silence.
+            self._interpreter.pause_until = wall + 0.45
         if res.db > self.cfg.vad.floor_db + 6:
             self._last_loud_t = wall
         self._preroll.append(frame)
@@ -3203,7 +3207,8 @@ class Engine:
         return False
 
     def _enqueue_draft(
-        self, row_id: int, text: str, rev: int | None = None, seg_id: int | None = None
+        self, row_id: int, text: str, rev: int | None = None, seg_id: int | None = None,
+        *, offer: ip.Offer | None = None,
     ) -> bool:
         with self._mt_gate_lock:
             if not self._accept_finals and not getattr(
@@ -3211,10 +3216,11 @@ class Engine:
             ):
                 self._mt_stale_dropped += 1
                 return False
-            return self._enqueue_draft_locked(row_id, text, rev, seg_id)
+            return self._enqueue_draft_locked(row_id, text, rev, seg_id, offer=offer)
 
     def _enqueue_draft_locked(
-        self, row_id: int, text: str, rev: int | None = None, seg_id: int | None = None
+        self, row_id: int, text: str, rev: int | None = None, seg_id: int | None = None,
+        *, offer: ip.Offer | None = None,
     ) -> bool:
         """草稿不排队：同一段只留最新的一个。
 
@@ -3230,7 +3236,7 @@ class Engine:
         负等待，或把还没过期的草稿判成过期。节流仍由 `_maybe_provisional`
         用调用方 `now` 判断，两笔账各记各的。
         """
-        if self.cfg.mt.provider == "llamacpp" and (
+        if (offer or self.cfg.mt.provider == "llamacpp") and (
             self._mt_busy or self._mt_inbox or self._feeder_held is not None or not self._mtq.empty()
         ):
             return False
@@ -3238,6 +3244,8 @@ class Engine:
             rev = self._book.get(row_id).rev
         item = (row_id, text, True, self._clock(), rev, seg_id or row_id,
                 self._context_snapshot(row_id))
+        if offer:
+            item += (offer,)
         if self._mai_draft_enabled:
             if self._stop.is_set() or row_id <= self._mai_final_row or row_id < self._mai_display[0]:
                 return False
@@ -4234,7 +4242,10 @@ class Engine:
         """Only this MT consumer can extend the spoken record, including previews."""
         row, text, draft, queued, rev, seg = item[:6]
         session = self._interpreter
+        offer = item[7] if draft and len(item) > 7 else None
         original = session.rows.setdefault(row, ip.Spoken())
+        if offer and (original.source != offer.anchor or original.fragment or self._stop.is_set()):
+            return
         state = spoken_numbers.revised(original, text, final=not draft)
         number_change = state is not original
         state = session.align(state, text)
@@ -4248,7 +4259,7 @@ class Engine:
             if state.heard and state.heard != state.source and ip.covered(state.heard, text):
                 state = replace(state, source=state.heard)
                 remaining = ip.delta(state.source, text)
-            elif span := ip.revised_clause_span(state.source, text):
+            elif span := state.repaired_span(text) or ip.revised_clause_span(state.source, text):
                 state = replace(state, source=text[:span[1]].rstrip(), heard=state.heard or state.source)
                 remaining = text[span[1]:].strip()
         if draft and not state.source and reading_zh:
@@ -4259,6 +4270,8 @@ class Engine:
                     remaining = ip.delta(overlap, text)
                     if not remaining or len(ip.keys(remaining)) < 6:
                         return
+        if offer and (remaining != offer.options[-1] or number_change or state is not original):
+            return
         if draft and remaining == "" and not number_change:
             return
         line = self._book.get(row)
@@ -4274,6 +4287,14 @@ class Engine:
         def stale():
             if not draft:
                 self._note_mt_suppressed(row, rev, "", reason="stale_source")
+            elif not offer and not state.fragment and not line.sealed:
+                # An ASR rollback while the request was in flight can be
+                # transient. A sent but never published prefix is not spoken.
+                # Allow it again on reconfirmation, unless a newer job owns it.
+                with self._mt_gate_lock:
+                    when, sent = session.sent.get(row, (0, ""))
+                    if sent == text and when <= t_deq:
+                        session.sent[row] = (when, state.source)
 
         if not current():
             return stale()
@@ -4294,12 +4315,16 @@ class Engine:
         resume = ""
         if correction:
             previous = state.pending or state.source
+            # If ASR revised the last word during streaming, the fragment still
+            # belongs to the first reading. Locate the next clause by its original
+            # boundary, even if the corrected word appears again much later.
+            span = ip.revised_clause_span(previous, text) if reading_zh and state.fragment else None
             if draft and (ip.delta(text, previous) is not None
-                          or not (live_en or (live_zh and ip.anchored_extension(previous, text)))):
+                          or not (span or live_en or (live_zh and ip.anchored_extension(previous, text)))):
                 return
             # Reconcile ASR changes locally. The reader has already spoken this
             # prefix, so never request an editorial response or repeat it.
-            remaining = ip.unspoken_tail(previous, text)
+            remaining = text[span[1]:].strip() if span else ip.unspoken_tail(previous, text)
             if draft and not remaining:
                 return
             parts = [remaining]
@@ -4351,8 +4376,13 @@ class Engine:
                     history[:-1] if dst else history,
                     src or heard[-180:], dst or out[-240:], partial,
                     carry=bool(dst), split_word=ip.broken_word(src, piece),
-                    negative=live_zh and ip.negative_statement(piece),
+                    negative=live_zh and ip.negative_statement(piece), offer=offer,
                 )
+                if draft and live_en and not correction and not offer:
+                    # Only pass a grammatical hint. Unstable ASR words should
+                    # never be mistaken for text to translate.
+                    following = ip.delta(text, session.latest.get(row, (0, text))[1])
+                    step.subject = ip.before_predicate(piece, following)
                 plan = plan_injection(
                     self._glossary, ip.term_text(piece), src_lang=self._source_lang() or "auto",
                     dst_lang=cfg.target_lang, domain=self._term_domain or None,
@@ -4363,13 +4393,15 @@ class Engine:
                         plan, row=row, seg=seg, provider="deepseek", context_sent=len(step.history),
                         prepare_ms=(self._clock() - started) * 1000))
                 terms = session.preferred(plan.hints, piece, out[-120:])
+                if offer and (terms or step.carry or correction):
+                    return
                 last_emit = None
                 base = out
 
                 def progress(raw):
                     nonlocal last_emit, first
                     now = self._clock()
-                    if correction or (last_emit is not None and now-last_emit < 0.08):
+                    if offer or correction or (last_emit is not None and now-last_emit < 0.08):
                         return
                     # Only release complete words. Never expose an unverified mandatory term.
                     chunk = ip.readable(raw, step)
@@ -4408,7 +4440,21 @@ class Engine:
                         count += len(piece)
                         raw = self._mt.translate_stream(
                             piece, step, terms=terms, on_progress=progress,
-                            read_timeout_s=3.5 if draft else min(8.0, cfg.timeout_s))
+                            read_timeout_s=1.2 if offer else (3.5 if draft else min(8.0, cfg.timeout_s)))
+                        if offer:
+                            # No fragment, protocol token or unconfirmed option may
+                            # reach either view. Consume exactly the selected prefix.
+                            choice = offer.decode(raw, cfg.target_lang)
+                            latest = session.latest.get(row, (0, ""))[1]
+                            if (not choice or not current() or self._stop.is_set()
+                                    or not offer.matches(text, latest)):
+                                bench.note("mt_trial_hold", row=row, reason="wait" if not choice else "revision")
+                                return
+                            selected, raw = choice
+                            text = text[:len(text)-len(piece)] + selected
+                            piece = selected
+                            breaks = state.layout(text, reading_zh=reading_zh)
+                            bench.note("mt_trial_choice", row=row, chars=len(piece), pace=offer.pace, pause=offer.pause)
                         addition = ip.without_echo(raw, step.target, partial, carry=step.carry,
                                                    split_word=step.split_word)
                     if check_numbers:
@@ -4456,6 +4502,9 @@ class Engine:
             if not out:
                 raise TranslationError("顺句翻译为空")
         except Exception as exc:
+            if offer and isinstance(exc, TranslationError):
+                bench.note("mt_trial_hold", row=row, reason="unavailable")
+                return
             self._fail_mt(row, rev, type(exc).__name__, draft=draft, cause=exc)
             self._emit(Event("error", seg, str(exc) if isinstance(exc, TranslationError)
                              else f"顺句翻译失败（{type(exc).__name__}）", meta={"scope": "mt"}))
@@ -4474,8 +4523,17 @@ class Engine:
             return
         for terms, result in used_terms:
             session.remember(terms, result)
-        session.rows[row] = ip.Spoken(text, out, breaks, period=period, heard=heard)
+        following = ()
+        if draft and reading_zh:
+            latest = session.latest.get(row, (0, text))[1]
+            following = tuple(ip.keys(ip.delta(text, latest) or "")[:4])
+        session.rows[row] = ip.Spoken(text, out, breaks, period=period, heard=heard, following=following)
         session.number_views.pop(row, None)
+        if offer:
+            with self._mt_gate_lock:
+                # A regular continuation may already be queued behind the trial.
+                if session.sent.get(row, (-1, ""))[0] <= queued:
+                    session.sent[row] = (queued, text)
         bench.note("mt_interpret", row=row, rev=rev, draft=draft, input_chars=count,
                    correction=correction, first_ms=round(((first or end)-queued)*1000))
         if not draft:
@@ -4918,6 +4976,7 @@ class Engine:
         session = self._interpreter
         caption_update = None if session else self._note_caption_row(ev)
         candidate = ""
+        offer = None
         if session and ev.kind in ("partial", "final"):
             with self._mt_gate_lock:
                 old_text = session.latest.get(ev.seg_id, (0, ""))[1]
@@ -4925,6 +4984,8 @@ class Engine:
                                             self._clock(), self.cfg.interim, ev.kind == "partial")
                 if session.latest.get(ev.seg_id) == (ev.meta.get("vid", 0), ev.text):
                     session.number_preview(ev.seg_id, ev.text, ev.kind == "final", ev.meta)
+                    if not candidate and ev.kind == "partial" and not self._mt_busy:
+                        offer = session.offer(ev.seg_id, old_text, ev.text, self._clock(), self.cfg.interim)
                 ev.meta["spoken_source"] = session.display_source(
                     ev.seg_id, old_text, ev.text, ev.kind == "final", candidate,
                     self.cfg.asr.provider == "gemini_transcribe")
@@ -4962,5 +5023,13 @@ class Engine:
                         and session.latest.get(ev.seg_id) == (ev.meta.get("vid", 0), ev.text)
                         and self._enqueue_draft(ev.seg_id, candidate, seg_id=ev.meta.get("seg"))):
                     session.sent[ev.seg_id] = (self._clock(), candidate)
+        elif offer:
+            with self._mt_gate_lock:
+                span = ip.covered(offer.anchor, ev.text)
+                if (span and session is self._interpreter
+                        and session.latest.get(ev.seg_id) == (ev.meta.get("vid", 0), ev.text)
+                        and self._enqueue_draft(ev.seg_id, ev.text[:span[1]] + offer.options[-1],
+                                                seg_id=ev.meta.get("seg"), offer=offer)):
+                    session.tried[ev.seg_id] = (self._clock(), offer.options[-1])
         if not self._live_caption_done and ev.kind in ("partial", "final") and "vid" in ev.meta:
             self._offer_live_caption(caption_update or ev)

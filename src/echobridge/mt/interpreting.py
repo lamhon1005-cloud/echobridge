@@ -18,7 +18,7 @@ _UNSAFE = re.compile(
     r"\b(?:if|unless|not|no|the|an?|of|to|and|or|but|for|in|on|at|with|is|are|was|will|can|would|"
     r"one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand|million|billion))$", re.I)
 _ZH_BOUNDARY = re.compile(
-    r"(?:今年|去年|明年|[上下]半年|季度|以来|期间|目前|(?<=[0-9零一二三四五六七八九十])[年月日]|我们认为|我们预计|我们决定|表示|指出)"
+    r"(?:(?:今|去|明)年(?:[春夏秋冬][季天]|[上中下]旬|[初底末])?|[上下]半年|季度|以来|期间|目前|(?<=[0-9零一二三四五六七八九十])[年月日]|我们认为|我们预计|我们决定|表示|指出)"
     r"|(?=我们|他们|将会|已经|正在|同比|环比|增长|下降|提高|降低|包括|但是|其中|并且|所以|因为)")
 
 
@@ -61,7 +61,13 @@ def covered(previous, current):
                 break
         else:
             return None
-    return new[n-1][2], new[n][1] if n < len(new) else len(current)
+    end = new[n-1][2]
+    start = new[n][1] if n < len(new) else len(current)
+    # The opening delimiter belongs to the *next* phrase. Keep it with
+    # its contents both for matching and for downstream translation.
+    if n < len(new) and start > end and current[start-1] in "《「『“":
+        start -= 1
+    return end, start
 
 
 def delta(previous: str, current: str) -> str | None:
@@ -121,6 +127,21 @@ def join_reading(prefix: str, part: str, transcript: str) -> str:
 
 def english(text):
     return bool(re.search(r"[a-zA-Z]{2}", text)) and not re.search(r"[\u3400-\u9fff]", text)
+
+
+def needs_english_complement(clause, tail):
+    """Let a short relative clause acquire its object before rendering it.
+
+    In Chinese the object often precedes the head noun. Cutting on either
+    side of the relative marker can force the translator to repeat that noun.
+    Keep the hold local, so longer clauses can still stream.
+    """
+    if len(clause.split()) > 12:
+        return False
+    if re.match(r"(?:that|which|who)(?:['’]s)?\b", tail, re.I):
+        return True
+    return bool(re.search(r"\b(?:that|which|who)(?:['’]s)?(?:\s+\S+){0,3}$", clause, re.I)
+                and re.match(r"(?:a|an|the|this|these|those|your|his|her|our|their)\b", tail, re.I))
 
 
 def english_cuts(text, common, cuts):
@@ -377,11 +398,16 @@ class Boundaries:
                 sentence = re.split(r"[.!?]", candidate)[-1]
                 if re.search(r"\b(?:when|whenever|unless|if)\b", sentence, re.I):
                     continue
+            if (self.fast_zh and re.search(r"(?:年|月|周|季度)$", candidate)
+                    and re.match(r"春|夏|秋|冬|上半|下半|初|末|底|中旬|上旬|下旬|同期|\d", text[cut:].lstrip())):
+                continue
             opener = cut in openers
             if not cjk and not opener and not _BREAK.search(candidate[-1:]):
                 # Do not release a short dependent fragment just because its next
                 # word starts a relative clause.
                 clause = _BREAK.split(candidate)[-1].strip()
+                if self.fast_en and needs_english_complement(clause, text[cut:].lstrip()):
+                    continue
                 # Keep a short percentage subject with its predicate. The
                 # Chinese continuation otherwise often repeats the whole ratio.
                 if (len(clause.split()) <= 9 and re.search(r"\d\s*%|\bpercent\b", clause, re.I)
@@ -454,6 +480,117 @@ class Boundaries:
         return ""
 
 
+# Only speculate over low-risk words. Other cases keep the normal term,
+# number, negation and dependent-clause checks in the main translation path.
+_RISK = re.compile(
+    r"\d|[%‰+−]|不|并非|没有|未|无|否|如果|除非|只有|只要|尽管|虽然|即使|"
+    r"[零两一二三四五六七八九十百千万亿]|"
+    r"\b(?:not|no|never|without|neither|nor|unless|if|whether|although|either|"
+    r"one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand|million|billion)\b|n't\b", re.I)
+
+
+@dataclass(frozen=True)
+class Offer:
+    """Unpublished alternatives, all anchored at the same spoken boundary."""
+    anchor: str
+    options: tuple[str, ...]
+    lookahead: str
+    pace: str
+    pause: bool
+
+    def matches(self, text, latest):
+        # The next word is part of the evidence for a safe boundary. Ignore
+        # punctuation changes but never use a retracted grammatical cue.
+        expected = keys(self.lookahead)[:1]
+        tail = delta(text, latest)
+        if not expected:
+            return bool(tail is not None and (not tail or latest.startswith(text)))
+        if tail is None:
+            return False
+        actual = keys(tail)[:1]
+        if actual == expected:
+            return True
+        # The determiner is context only. A change in number or definiteness
+        # of the upcoming object cannot alter a translated verbal lead-in.
+        return bool(actual and _EN_OPEN.search(self.options[-1])
+                    and expected[0] in _DETERMINERS and actual[0] in _DETERMINERS)
+
+    def decode(self, raw, target):
+        match = re.fullmatch(r"([A-F])\s*[|｜]\s*([^|｜\r\n]+)", raw.strip())
+        if not match:
+            return None
+        i = ord(match[1]) - ord('A')
+        out = match[2].strip()
+        if (i >= len(self.options) or not out or re.search(r"\d|[%‰【】{}|｜]", out)
+                or re.match(r"^(?:option|选项|译文|translation)\b", out, re.I)
+                or (target == "zh" and not re.search(r"[\u3400-\u9fff]", out))
+                or (target == "en" and not english(out))):
+            return None
+        return self.options[i], out
+
+
+# ICU/whitespace boundaries alone still split titles, compounds and modifiers.
+# Require evidence of a new constituent, not just a plausible end on the left.
+_ZH_NEXT = re.compile(
+    r"^(?:[，。？！,!?]|正在|可以|应当|应该|会在|已经|将要|持续|需要|能够|就是|还是|"
+    r"可能|每天|每年|天天|一直|经常|通常|目前|开始|继续|主要|仍然|分别|也会|其实|"
+    r"最近|现在|接下来|在这|在那|我们|他们|大家|如何|怎么|为什么|哪些|通过|为了|希望|[他她它](?:也|还|又|要|想|会|用|以|把|正|是|在))")
+_EN_NEXT = re.compile(
+    r"^(?:[,!?]|(?:is|are|was|were|has|have|had|will|can|would|should|could|may|might|"
+    r"said|says|say|reported|believe|think|expect|want|need|work|who|which|that|when|"
+    r"because|but|and|we|you|they|i|he|she|it|there)\b)", re.I)
+_DETERMINERS = frozenset("a an the this these that those".split())
+_EN_OPEN = re.compile(
+    r"\b(?:ask|talk|speak|think|feel|hear|learn|know|worry|tell|care|write)\s+about$|"
+    r"\b(?:look|looking|looks|aim|aiming|glance|focus|focused|work|working|rely|depend|"
+    r"concentrate|agree|build|based)$", re.I)
+
+
+def before_predicate(piece, following):
+    return bool(following and re.match(
+        r"(?:said|says|reported|believe|think|expect|will|would|are|is|was|were)\b",
+        following, re.I) and not _BREAK.search(piece[-1:]))
+
+
+def early_options(previous, text, zh, minimum, starts):
+    """Candidate prefixes must survive two ASR hypotheses and have right context."""
+    if zh:
+        from ..asr.zh_boundary import word_boundaries
+        points = word_boundaries(text) or set()
+    else:
+        points = {m.end() for m in re.finditer(r"[A-Za-z]+(?:['’][a-z]+)?(?=\s)", text)}
+    options = []
+    for end in sorted(points):
+        if end > len(previous) or text[:end] != previous[:end]:
+            break
+        part, tail = text[:end].rstrip(), text[end:].strip()
+        if not tail or len(part) < minimum or part in options:
+            continue
+        if _BREAK.search(part) or _RISK.search(part) or any(k in starts for k in keys(part)):
+            break
+        if _UNSAFE.search(part) or len(keys(part)) < (5 if zh else 3):
+            continue
+        if zh:
+            # Quoted names are indivisible. Never cut between the delimiters.
+            ordinary = re.sub(r"《[\u3400-\u9fff ]+》|“[\u3400-\u9fff ]+”|「[\u3400-\u9fff ]+」|『[\u3400-\u9fff ]+』", "名", part)
+            if (not re.fullmatch(r"[\u3400-\u9fff ]+", ordinary)
+                    or re.search(r"(?:因为|但是|而且|以及|为了|对于|作为|比较|非常|这个|那个|或者|"
+                                 r"与|对|从|比|向|给|被|都|又|也|更|为|是|有|着|而|以|每|个|来)$", part)
+                    or not _ZH_NEXT.match(tail)):
+                continue
+        else:
+            cue = tail.split(maxsplit=1)[0].casefold()
+            opener = _EN_OPEN.search(part) and (cue in _DETERMINERS or cue in {"your", "our", "at", "on", "to"})
+            if (not english(part) or not (_EN_NEXT.match(tail) or opener)
+                    or (not opener and needs_english_complement(part, tail))
+                    or re.search(r"\b(?:as|by|it|we|they|he|she|its|my|your|our|their|some|than|"
+                                 r"more|most|just|also|has|had|would|could|should|may|might|do|does|"
+                                 r"did|same|next|that|you|i)$|['’](?:ll|s|re|ve|d)$", part, re.I)):
+                continue
+        options.append(part)
+    return tuple(options[-6:])
+
+
 @dataclass
 class Continuation:
     history: list
@@ -465,6 +602,8 @@ class Continuation:
     split_word: bool = False
     negative: bool = False
     retry_negative: bool = False
+    offer: Offer | None = None
+    subject: bool = False
 
 
 @dataclass
@@ -479,6 +618,31 @@ class Spoken:
     completion: str = ""
     # Keep the original spoken input separate from the current ASR alignment.
     heard: str = ""
+    # Right-hand ASR evidence visible when this prefix was spoken, never
+    # translated or displayed on its own.
+    following: tuple[str, ...] = ()
+
+    def repaired_span(self, text):
+        """Resume at the same offset after ASR changes the last one/two Hanzi.
+
+        Require independent evidence on BOTH sides. Never jump to the next
+        punctuation, which can drop the entire object of a verb.
+        """
+        if len(self.following) < 3 or not self.source or self.fragment:
+            return None
+        old = keys(self.source)
+        n = len(old)
+        new = list(_units(text))
+        if n < 7 or len(new) < n + len(self.following):
+            return None
+        words = [w for w, _, _ in new]
+        if old[:-2] != words[:n-2] or tuple(words[n:n+len(self.following)]) != self.following:
+            return None
+        changed = [(a, b) for a, b in zip(old[-2:], words[n-2:n]) if a != b]
+        if not changed or any(not re.fullmatch(r"[\u3400-\u9fff]", w) or _RISK.search(w)
+                              for pair in changed for w in pair):
+            return None
+        return new[n-1][2], new[n][1]
 
     def confirmed(self, text):
         """Commit a withheld sentence stop only after checking the latest ASR boundary."""
@@ -679,9 +843,11 @@ def without_echo(text: str, locked: str, fragment: str, *, preview=False, carry=
             if (out[:len(tail)].casefold() == tail.casefold() and len(out) > len(tail)
                     and out[len(tail)] in " ?!。！？,，."):
                 out = out[len(tail):].lstrip()
-    # Common conjunctions continuing an unfinished clause should not start a new sentence.
+    # Never force proper nouns to lower case on a mid-sentence continuation.
     if locked.rstrip().endswith((",", ";", ":")) and re.match(
-            r"^(?:And|But|Or|So|Because|Which|That|While|With|As|If|When|Where|Including|Since)\b", out):
+            r"^(?:On|In|At|By|For|To|The|A|An|It|They|You|He|She|We|Our|Their|This|These|Every|"
+            r"How|What|Why|Who|There|Then|Now|From|Of|Also|And|But|Or|So|Because|Which|That|While|"
+            r"With|As|If|When|Where|Including|Since)\b", out):
         out = out[0].lower() + out[1:]
     return out
 
@@ -693,7 +859,7 @@ def readable(raw, step):
     out = re.sub(r"[\w'’\-.,%]+$", "", out, flags=re.ASCII).rstrip()
     out = re.sub(r"\s+(?:to|in|the|an?|with|or|and|at|of|for)$", "", out, flags=re.I)
     out = out.rstrip("。.")
-    if len(out) < 4 or _UNSAFE.search(out):
+    if len(out) < 4 or _UNSAFE.search(out) or (english(out) and len(out.split()) == 1):
         return ""
     return out
 
@@ -729,6 +895,56 @@ class Session:
     short_replay: tuple[int, str] = (0, "")
     previews: dict[int, str] = field(default_factory=dict)
     number_views: dict[int, tuple[Spoken, Spoken]] = field(default_factory=dict)
+
+    pause_until: float = 0.0
+    onset: dict[int, float] = field(default_factory=dict)
+    tried: dict[int, tuple[float, str]] = field(default_factory=dict)
+
+    def offer(self, row, previous, text, now, cfg):
+        b = self.boundaries
+        state = self.rows.get(row) or Spoken()
+        if (not cfg.enabled or state.fragment or row not in self.onset
+                or (b.fast_zh and state.source and not _BREAK.search(state.source[-1:]))
+                or (not state.source and self.replay_prefix(row, text))):
+            return None
+        tail = delta(state.source, text)
+        old = delta(state.source, previous)
+        if not tail or not old or len(tail) > 150:
+            return None
+        zh = b.fast_zh and bool(re.search(r"[\u3400-\u9fff]", tail))
+        if not (zh or (b.fast_en and english(tail))):
+            return None
+        sent_at = self.sent.get(row, (self.onset[row], ""))[0]
+        tried_at, last = self.tried.get(row, (-float("inf"), ""))
+        elapsed = now - sent_at
+        paused = now < self.pause_until
+        fast = len(keys(tail)) >= (6 if zh else 4) * max(1., elapsed)
+        closed = (zh and not state.source and re.fullmatch(r"[\u3400-\u9fff]{2,3}[。！？!?]", tail)
+                  and old.rstrip(",，。！？!?") == tail[:-1]
+                  and _BREAK.search(old[-1:]) and not re.search(r"^(?:这个|那个|然后|那么|所以|因为|但是|就是|嗯|啊|呃)", tail))
+        delay = 0.55 if paused or closed else (0.75 if fast else 1.05)
+        if elapsed < max(cfg.interval_s, delay) or now-tried_at < max(cfg.interval_s, 1.25):
+            return None
+        # A short opening sentence can be complete even if it falls below
+        # the default draft minimum. Require right context or two punctuated readings.
+        short = re.match(r"^([^，,。！？!?\.]{2,22}[。！？!?])(?=\s*\S)", tail)
+        opening = tail if closed else (short[1] if short and old.startswith(short[1]) else "")
+        if (not state.source and opening and cfg.min_chars <= 4
+                and not _RISK.search(opening) and not _UNSAFE.search(opening[:-1])
+                and not any(k in b.starts for k in keys(opening))
+                and 2 <= len(keys(opening)) < (4 if zh else 3)):
+            options = (opening,)
+        else:
+            options = early_options(old, tail, zh, cfg.min_chars, b.starts)
+        if not options or options[-1] == last:
+            return None
+        lookahead = tail[len(options[-1]):].strip()
+        # Supply the grammatical cue, not an entire unconfirmed clause.
+        words = list(_TOKEN.finditer(lookahead))
+        limit = 4 if zh else 2
+        if len(words) > limit:
+            lookahead = lookahead[:words[limit-1].end()]
+        return Offer(state.source, options, lookahead[:48], "fast" if fast else "normal", paused)
 
     def number_preview(self, row, text, final, meta):
         # The UI can update on the ASR event itself even while the MT writer
@@ -807,7 +1023,7 @@ class Session:
         if not span and reading_zh and locked != state.source:
             span = covered(locked, shown)
         if not span and reading_zh and not state.fragment:
-            span = revised_clause_span(state.source, shown)
+            span = state.repaired_span(shown) or revised_clause_span(state.source, shown)
         if span:
             # Preserve the speaker's first wording and any confirmed punctuation.
             end, start = span
@@ -874,6 +1090,7 @@ class Session:
         self.latest[row] = vid, text
         if not partial or not cfg.enabled:
             return ""
+        self.onset.setdefault(row, now)
         when, last = self.sent.get(row, (float("-inf"), ""))
         # Avoid skipping a phrase boundary when the recognizer updates at
         # ~400 ms intervals. Keep explicit slower user settings intact.
@@ -883,6 +1100,13 @@ class Session:
         if now - when < interval:
             return ""
         stable = self.boundaries.stable(old, text, cfg.min_chars)
+        if stable and self.boundaries.fast_zh and not english(stable):
+            # Check the new phrase alone. A long locked prefix must not
+            # let a short new name through on its very first ASR guess.
+            fresh = delta(last, stable)
+            if (fresh and ends_with_sentence(fresh) and len(keys(fresh)) <= 4
+                    and delta(stable, old) is None):
+                return ""
         if stable and english(stable):
             # A single word after a complete sentence can be a speculative
             # ASR interjection. Require the next clause before speaking it.

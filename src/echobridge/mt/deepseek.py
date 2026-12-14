@@ -109,9 +109,15 @@ class DeepSeekTranslator(StreamingLlmTranslator):
             lang = self.cfg.target_lang
             prompt = _INSTRUCTIONS + "\n目标语言为" + LANG_NAMES.get(lang, lang) + "。"
             if lang == "en":
-                prompt += "用可续接的短句，时间、话题可以前置。句首大写，句中衔接注意大小写。金融行情回调用 pullback。"
+                prompt += ("用可续接的短句，时间、话题可以前置。句首大写，接着未完的英文句子时首词小写，"
+                           "主语已给出直接续谓语，不重复主语或主语代词。口语转写中如有明显同音误词，"
+                           "结合语境理解，不猜专名或数字。书名、片名不用引号。金融行情回调用 pullback。")
             elif lang == "zh":
                 prompt += "用自然口语短句，后置修饰可用指代另起短句。"
+            prompt += ("结合前文的主语、时态和句法续译，保持术语指代一致。疑问和答复独立表达，"
+                       "插入语结束后回到原话题。不要把残缺的句子强行说完，不要把后文重复当作新的解释。")
+            if step.subject:
+                prompt += "下文有谓语，当前末尾若是主语或话题，只译名词短语，不添加推测动作。"
             if step.negative:
                 prompt += ("text 有否定陈述，逐分句顺译，明确使用 not、no、never、cannot 或 without 等否定词。"
                            "后面即使有相似问句，也要先完整译出前面的否定陈述，不合并、不省略。")
@@ -121,6 +127,19 @@ class DeepSeekTranslator(StreamingLlmTranslator):
                 prompt += "上一行断在句中，text 可能从半个词开始，参考 locked 补足语义，只续写尚未说出的部分。"
             data = dict(history=request["context_sent"], locked=[step.source, step.target],
                         fragment=step.fragment, text=text)
+            if step.offer:
+                offer = step.offer
+                prompt += (
+                    "本次是后台试译。以下格式优先。options 是 text 从开头起可供选择的不同长度原文。"
+                    "结合语速 pace、短停顿 pause 和右侧未确认的 lookahead，选最长的、可以直接说且后续无需改口的意群。只有单个选项也可放弃。"
+                    "不要拆开名称、术语、修饰关系，不预测谓语、立场或结论。短暂停顿不一定表示句末或换人。"
+                    "严格输出一个选项字母、竖线和仅该选项的新增译文，例如 A|译文。"
+                    "选项以外包括 lookahead 的内容一律不得翻译。不能安全接续时仅返回 0。")
+                if lang == "en":
+                    prompt += ("若只确定了身份或话题，可以用 As 或 As for 引出，末尾逗号，"
+                               "方便下一段补主谓语。句中延续上文的时态，不孤立输出分词。")
+                data.update(options=dict(zip("ABCDEF", offer.options)), lookahead=offer.lookahead,
+                            pace=offer.pace, pause=offer.pause)
             if step.retry_terms:
                 prompt += "重新翻译本次正文，确保逐字包含 missing 中的指定译法。"
                 data["missing"] = step.retry_terms
