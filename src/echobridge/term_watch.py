@@ -1,8 +1,10 @@
-"""专业术语 / 专有名词实时旁路识别（独立线程，不占主翻译链路）。
+"""专业术语 / 专有名词实时旁路识别（独立并行线程，不占主翻译链路）。
 
 规则（见技术方案 v2.0 §6）：
 - L1 本地术语表匹配在 `submit_final()` 调用线程里同步完成，立即发 `terms` 事件；
-- L2 AI 抽取放到独立后台线程，有界队列（满 8 丢最旧），连续 3 次失败退避 30s；
+- L2 AI 抽取放到独立后台线程池（4 并发），有界队列（满 8 丢最旧），连续 3 次失败退避 30s；
+- AI 抽取与主翻译并行发起，不等待主译文；DeepSeek 使用 `terms.ai_api_key` 独立密钥，
+  不与翻译链路的 `deepseek.api_key` 共用；
 - 同场（run）会话缓存记住已抽出的词条，后续句子再出现时 0ms 复提；
 - `stop()` 必须立即返回，不阻塞主引擎停机收尾。
 """
@@ -22,6 +24,10 @@ import httpx
 
 from .mt import glossary as _glossary
 from .mt.llm import LANG_NAMES
+
+_AI_WORKERS = 4
+_DEEPSEEK_BASE = "https://api.deepseek.com/v1"
+_DEEPSEEK_MODEL = "deepseek-flash"
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _ACRONYM_RES = (
@@ -64,30 +70,44 @@ def watch_enabled(cfg: Any) -> bool:
     return False
 
 
+def _terms_ai_key(terms: Any) -> str:
+    """术语 AI 的独立密钥：只读 terms.ai_api_key / 专用环境变量，不复用翻译密钥。"""
+    return str(
+        getattr(terms, "ai_api_key", "") or os.environ.get("TERMS_AI_API_KEY", "") or ""
+    ).strip()
+
+
+def _llm_ready(cfg: Any) -> bool:
+    mt = cfg.mt
+    return bool(
+        getattr(mt, "provider", "") == "llm"
+        and str(getattr(mt, "api_key", "") or "").strip()
+        and str(getattr(mt, "base_url", "") or "").strip()
+        and str(getattr(mt, "model", "") or "").strip()
+    )
+
+
+def _deepseek_ready(cfg: Any) -> bool:
+    return bool(_terms_ai_key(cfg.terms))
+
+
 def ai_available(cfg: Any) -> bool:
     """术语 AI 抽取源是否已配置可用（不发起网络请求）。"""
     terms = cfg.terms
     choice = terms.ai_provider
-    ds_key = (cfg.deepseek.api_key or os.environ.get("DEEPSEEK_API_KEY", "")).strip()
-    def _llm_ready() -> bool:
-        mt = cfg.mt
-        return bool(
-            getattr(mt, "provider", "") == "llm"
-            and str(getattr(mt, "api_key", "") or "").strip()
-            and str(getattr(mt, "base_url", "") or "").strip()
-            and str(getattr(mt, "model", "") or "").strip()
-        )
-
     if choice == "auto":
-        if ds_key:
-            return True
-        return _llm_ready()
+        # auto 只自动选择「独立的 DeepSeek 密钥」；不静默复用翻译链路的 key。
+        return _deepseek_ready(cfg)
     if choice == "deepseek":
-        return bool(ds_key)
+        return _deepseek_ready(cfg)
     if choice == "llm":
-        return _llm_ready()
+        return _llm_ready(cfg)
     if choice == "custom":
-        return bool(terms.ai_base_url and terms.ai_api_key and terms.ai_model)
+        return bool(
+            str(terms.ai_base_url or "").strip()
+            and _terms_ai_key(terms)
+            and str(terms.ai_model or "").strip()
+        )
     return False
 
 
@@ -183,6 +203,7 @@ class TermWatcher:
         self._cv = threading.Condition()
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._threads: list[threading.Thread] = []
         self._run = 0
         self._active = False
         self._running = False
@@ -191,6 +212,7 @@ class TermWatcher:
         self._glossary_error = ""
         self._session_cache: dict[str, TermItem] = {}
         self._row_seen: dict[int, dict[str, TermItem]] = {}
+        self._latest_rev: dict[int, int] = {}
         self._translations: dict[int, tuple[str, float]] = {}
         self._trans_cv = threading.Condition()
         self._failures = 0
@@ -223,8 +245,11 @@ class TermWatcher:
             # 运行中热开启/关闭 AI 抽取：没有活动线程就补起，关闭则让旧线程退出。
             if self._running:
                 if self._active:
-                    t = self._thread
-                    if t is None or not t.is_alive():
+                    alive = (
+                        any(t.is_alive() for t in self._threads)
+                        and not self._stop_evt.is_set()
+                    )
+                    if not alive:
                         self._spawn_worker_locked()
                 else:
                     self._stop_evt.set()
@@ -245,6 +270,7 @@ class TermWatcher:
             self._running = True
             self._session_cache.clear()
             self._row_seen.clear()
+            self._latest_rev.clear()
             with self._cv:
                 self._q.clear()
             with self._trans_cv:
@@ -257,34 +283,48 @@ class TermWatcher:
             self._spawn_worker_locked()
 
     def _spawn_worker_locked(self) -> None:
-        """调用方持有 self._lock：起一个新的 worker 线程。"""
+        """调用方持有 self._lock：起一组新的并行 worker 线程。"""
         with self._lock:
             old = self._stop_evt
             if old is not None:
                 old.set()
+            self._threads = [t for t in self._threads if t.is_alive()]
             with self._cv:
                 self._cv.notify_all()
             self._stop_evt = threading.Event()
             evt = self._stop_evt
-            self._thread = threading.Thread(
-                target=self._worker, args=(evt,), name="term-watch", daemon=True
-            )
-            self._thread.start()
+            new_threads: list[threading.Thread] = []
+            for idx in range(max(1, _AI_WORKERS)):
+                t = threading.Thread(
+                    target=self._worker, args=(evt,), name=f"term-watch-{idx + 1}", daemon=True
+                )
+                new_threads.append(t)
+            self._threads.extend(new_threads)
+            self._thread = new_threads[0]
+            for t in new_threads:
+                t.start()
 
     def stop(self) -> None:
         with self._lock:
             self._active = False
-        self._running = False
-        self._stop_evt.set()
+            self._running = False
+            self._stop_evt.set()
+            threads = list(self._threads)
         with self._cv:
             self._q.clear()
             self._cv.notify_all()
         with self._trans_cv:
             self._translations.clear()
             self._trans_cv.notify_all()
-        t = self._thread
-        if t is not None and t.is_alive():
-            t.join(timeout=0.05)
+        deadline = time.monotonic() + 0.05
+        for t in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if t.is_alive():
+                t.join(timeout=remaining)
+        self._threads = [t for t in threads if t.is_alive()]
+        self._thread = self._threads[0] if self._threads else None
 
     @property
     def active(self) -> bool:
@@ -293,8 +333,8 @@ class TermWatcher:
     def invalidate(self) -> None:
         with self._lock:
             self._active = False
-        self._running = False
-        self._stop_evt.set()
+            self._running = False
+            self._stop_evt.set()
         with self._cv:
             self._q.clear()
             self._cv.notify_all()
@@ -354,6 +394,11 @@ class TermWatcher:
         # 会话缓存：本场已经抽过的词在新句命中，立即复提（0ms）
         cache_hits: list[TermItem] = []
         with self._lock:
+            if rev > self._latest_rev.get(row_id, -1):
+                self._latest_rev[row_id] = rev
+            if len(self._latest_rev) > 400:
+                for k in list(self._latest_rev)[:200]:
+                    self._latest_rev.pop(k, None)
             for key, cached in self._session_cache.items():
                 if key in l1_keys:
                     continue
@@ -391,8 +436,11 @@ class TermWatcher:
         if self.cfg.terms.source_mode in ("ai", "hybrid"):
             if not self._should_ai(text):
                 return
-            if self._clock() < self._backoff_until:
-                return
+            with self._lock:
+                if self._clock() < self._backoff_until:
+                    return
+                if rev < self._latest_rev.get(row_id, rev):
+                    return
             job = {
                 "run": self._run,
                 "row_id": row_id,
@@ -403,7 +451,6 @@ class TermWatcher:
                 "known": sorted(l1_keys | {c.key for c in cache_hits}),
                 "l1_keys": sorted(l1_keys),
                 "session_keys": sorted({c.key for c in cache_hits}),
-                "deadline": self._clock() + 2.2 if self.cfg.mode == "interp" else 0.0,
             }
             with self._cv:
                 self._q.append(job)
@@ -443,46 +490,36 @@ class TermWatcher:
     def _provider(self) -> dict[str, Any] | None:
         terms = self.cfg.terms
         choice = terms.ai_provider
-        ds_key = (self.cfg.deepseek.api_key or os.environ.get("DEEPSEEK_API_KEY", "")).strip()
         if choice == "auto":
-            if ds_key:
-                choice = "deepseek"
-            elif (
-                self.cfg.mt.provider == "llm"
-                and str(self.cfg.mt.api_key or "").strip()
-                and str(self.cfg.mt.base_url or "").strip()
-                and str(self.cfg.mt.model or "").strip()
-            ):
-                choice = "llm"
-            else:
-                return None
+            choice = "deepseek"
         if choice == "deepseek":
-            if not ds_key:
+            key = _terms_ai_key(terms)
+            if not key:
                 return None
             return {
-                "base_url": "https://api.deepseek.com/v1",
-                "api_key": ds_key,
-                "model": "deepseek-chat",
+                "base_url": str(terms.ai_base_url or "").strip() or _DEEPSEEK_BASE,
+                "api_key": key,
+                "model": str(terms.ai_model or "").strip() or _DEEPSEEK_MODEL,
+                "thinking_disabled": True,
             }
         if choice == "llm":
-            if not (
-                str(self.cfg.mt.api_key or "").strip()
-                and str(self.cfg.mt.base_url or "").strip()
-                and str(self.cfg.mt.model or "").strip()
-            ):
+            if not _llm_ready(self.cfg):
                 return None
             return {
-                "base_url": self.cfg.mt.base_url,
-                "api_key": self.cfg.mt.api_key,
-                "model": self.cfg.mt.model,
+                "base_url": str(self.cfg.mt.base_url or "").strip(),
+                "api_key": str(self.cfg.mt.api_key or "").strip(),
+                "model": str(self.cfg.mt.model or "").strip(),
             }
         if choice == "custom":
-            if not terms.ai_base_url or not terms.ai_api_key or not terms.ai_model:
+            base = str(terms.ai_base_url or "").strip()
+            key = _terms_ai_key(terms)
+            model = str(terms.ai_model or "").strip()
+            if not base or not key or not model:
                 return None
             return {
-                "base_url": terms.ai_base_url,
-                "api_key": terms.ai_api_key,
-                "model": terms.ai_model,
+                "base_url": base,
+                "api_key": key,
+                "model": model,
             }
         return None
 
@@ -528,6 +565,8 @@ class TermWatcher:
             "max_tokens": 400,
             "stream": False,
         }
+        if provider.get("thinking_disabled"):
+            body["thinking"] = {"type": "disabled"}
         if self._client_factory is not None:
             client = self._client_factory(timeout=timeout, headers=headers)
             close = True
@@ -568,20 +607,11 @@ class TermWatcher:
         except Exception:
             pass
 
-    def _wait_translation(self, job: dict, stop_evt: threading.Event) -> str:
-        row_id = job["row_id"]
-        if self.cfg.mode != "interp":
-            return ""
-        deadline = job.get("deadline") or (self._clock() + 2.2)
+    def _current_translation(self, row_id: int) -> str:
+        """只取已经到达的主译文；不等它，AI 与翻译并行跑。"""
         with self._trans_cv:
-            while not stop_evt.is_set():
-                if row_id in self._translations:
-                    return self._translations[row_id][0]
-                remain = deadline - self._clock()
-                if remain <= 0:
-                    return ""
-                self._trans_cv.wait(timeout=min(remain, 0.2))
-        return ""
+            item = self._translations.get(row_id)
+        return item[0] if item else ""
 
     # ------------------------------------------------------------------ worker
     def _worker(self, stop_evt: threading.Event) -> None:
@@ -607,14 +637,18 @@ class TermWatcher:
         text = job["text"]
         row_id = job["row_id"]
         rev = job["rev"]
-        dst_text = self._wait_translation(job, stop_evt)
-        if job.get("run") != self._run or not self._active:
+        if stop_evt.is_set():
             return
+        with self._lock:
+            if rev < self._latest_rev.get(row_id, rev):
+                return
+        dst_text = self._current_translation(row_id)
         provider = self._provider()
         if provider is None:
             return
-        if self._clock() < self._backoff_until:
-            return
+        with self._lock:
+            if self._clock() < self._backoff_until:
+                return
         known = list(job.get("l1_keys") or job.get("already_matched") or job.get("known") or [])
         session = list(job.get("session_keys") or job.get("session_known") or [])
         with self._lock:
@@ -626,14 +660,19 @@ class TermWatcher:
         try:
             raw = self._call_ai(provider, messages)
         except Exception:
-            self._failures += 1
-            if self._failures >= 3:
-                self._backoff_until = self._clock() + 30.0
-                self._failures = 0
+            with self._lock:
+                self._failures += 1
+                if self._failures >= 3:
+                    self._backoff_until = self._clock() + 30.0
+                    self._failures = 0
             return
-        self._failures = 0
-        if job.get("run") != self._run or not self._active:
+        with self._lock:
+            self._failures = 0
+        if stop_evt.is_set() or job.get("run") != self._run or not self._active:
             return
+        with self._lock:
+            if rev < self._latest_rev.get(row_id, rev):
+                return
         parsed = _parse_json_terms(raw)
         if not parsed:
             return
@@ -642,68 +681,69 @@ class TermWatcher:
         out: list[TermItem] = []
         out_keys: set[str] = set()
         with self._lock:
+            if rev < self._latest_rev.get(row_id, rev):
+                return
             seen_row = self._row_seen.setdefault(row_id, {})
-        for raw_item in parsed:
-            if len(out) >= max_terms:
-                break
-            src = str(raw_item.get("src") or "").strip()
-            dst = str(raw_item.get("dst") or "").strip() or src
-            if not src:
-                continue
-            if not _glossary._contains(text, src):
-                continue
-            category = str(raw_item.get("category") or "term").strip()
-            if category not in ("proper_noun", "term", "acronym"):
-                category = "term"
-            explain = str(raw_item.get("explain") or "").strip()[:24]
-            key = _term_key(src)
-            # L1 优先：同一 key 已由术语表命中时，保留 L1 译法
-            l1_item = seen_row.get(key)
-            if l1_item is not None and l1_item.origin == "glossary":
-                if not l1_item.explain and explain:
-                    l1_item.explain = explain
-                    if l1_item.key not in out_keys:
-                        out.append(l1_item)
-                        out_keys.add(l1_item.key)
-                continue
-            if l1_item is not None:
-                # 已在会话缓存/本行出现过的词，不再重复发射。
-                continue
-            if not terms_cfg.ai_extract_proper_nouns and category == "proper_noun":
-                continue
-            if not terms_cfg.ai_extract_domain_terms and category in ("term", "acronym"):
-                continue
-            dst_surfaces: list[str]
-            if dst_text:
-                if _glossary._contains(dst_text, dst):
-                    dst_surfaces = [dst]
-                elif _glossary._contains(dst_text, src):
-                    dst_surfaces = [src]
+            for raw_item in parsed:
+                if len(out) >= max_terms:
+                    break
+                src = str(raw_item.get("src") or "").strip()
+                dst = str(raw_item.get("dst") or "").strip() or src
+                if not src:
+                    continue
+                if not _glossary._contains(text, src):
+                    continue
+                category = str(raw_item.get("category") or "term").strip()
+                if category not in ("proper_noun", "term", "acronym"):
+                    category = "term"
+                explain = str(raw_item.get("explain") or "").strip()[:24]
+                key = _term_key(src)
+                # L1 优先：同一 key 已由术语表命中时，保留 L1 译法
+                l1_item = seen_row.get(key)
+                if l1_item is not None and l1_item.origin == "glossary":
+                    if not l1_item.explain and explain:
+                        l1_item.explain = explain
+                        if l1_item.key not in out_keys:
+                            out.append(l1_item)
+                            out_keys.add(l1_item.key)
+                    continue
+                if l1_item is not None:
+                    # 已在会话缓存/本行出现过的词，不再重复发射。
+                    continue
+                if not terms_cfg.ai_extract_proper_nouns and category == "proper_noun":
+                    continue
+                if not terms_cfg.ai_extract_domain_terms and category in ("term", "acronym"):
+                    continue
+                dst_surfaces: list[str]
+                if dst_text:
+                    if _glossary._contains(dst_text, dst):
+                        dst_surfaces = [dst]
+                    elif _glossary._contains(dst_text, src):
+                        dst_surfaces = [src]
+                    else:
+                        dst_surfaces = []
                 else:
-                    dst_surfaces = []
-            else:
-                dst_surfaces = [x for x in (dst, src) if x]
-            item = TermItem(
-                key=key,
-                source=src,
-                target=dst,
-                explain=explain,
-                category=category,
-                origin="ai",
-                src_surfaces=[src],
-                dst_surfaces=dst_surfaces,
-                repeated=False,
-            )
-            if key not in out_keys:
-                out.append(item)
-                out_keys.add(key)
-            seen_row[key] = item
-            self._session_cache[key] = item
-        if out:
-            with self._lock:
-                if len(self._row_seen) > 400:
-                    for k in list(self._row_seen)[:200]:
-                        self._row_seen.pop(k, None)
+                    dst_surfaces = [x for x in (dst, src) if x]
+                item = TermItem(
+                    key=key,
+                    source=src,
+                    target=dst,
+                    explain=explain,
+                    category=category,
+                    origin="ai",
+                    src_surfaces=[src],
+                    dst_surfaces=dst_surfaces,
+                    repeated=False,
+                )
+                if key not in out_keys:
+                    out.append(item)
+                    out_keys.add(key)
+                seen_row[key] = item
+                self._session_cache[key] = item
+            if len(self._row_seen) > 400:
+                for k in list(self._row_seen)[:200]:
+                    self._row_seen.pop(k, None)
+        if out and not stop_evt.is_set() and job.get("run") == self._run and self._active:
             self._emit(row_id, rev, True, out)
 
 
@@ -712,7 +752,7 @@ def probe_ai(cfg, text: str = "We discussed the Transformer KV Cache latency.") 
     watcher = TermWatcher(cfg, lambda *_: None)
     provider = watcher._provider()
     if provider is None:
-        raise RuntimeError("AI 术语抽取未配置（缺少密钥/地址/模型）")
+        raise RuntimeError("AI 术语抽取未配置（请填写独立的 AI 密钥/地址/模型）")
     raw = watcher._call_ai(provider, watcher._messages(text, "", []))
     items = _parse_json_terms(raw)
     if isinstance(items, dict):

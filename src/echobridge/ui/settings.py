@@ -1273,10 +1273,10 @@ class SettingsDialog(QDialog):
 
         self.cmb_tr_ai_provider = QComboBox()
         for label, value in (
-            ("自动（优先 DeepSeek）", "auto"),
-            ("DeepSeek", "deepseek"),
-            ("OpenAI 兼容", "llm"),
-            ("自定义", "custom"),
+            ("自动（独立 DeepSeek 密钥）", "auto"),
+            ("DeepSeek（独立密钥，并行抽取）", "deepseek"),
+            ("跟随当前 LLM 翻译", "llm"),
+            ("自定义 OpenAI 兼容接口", "custom"),
         ):
             self.cmb_tr_ai_provider.addItem(label, value)
         form.addRow("AI 服务商", self.cmb_tr_ai_provider)
@@ -1290,7 +1290,7 @@ class SettingsDialog(QDialog):
         _cf.addRow("AI 地址", self.ed_tr_ai_base)
         self.ed_tr_ai_key = QLineEdit()
         self.ed_tr_ai_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ed_tr_ai_key.setPlaceholderText("留空则沿用 DeepSeek 密钥")
+        self.ed_tr_ai_key.setPlaceholderText("独立的 AI 密钥（不复用翻译密钥）")
         _cf.addRow("AI 密钥", self.ed_tr_ai_key)
         self.ed_tr_ai_model = QLineEdit()
         self.ed_tr_ai_model.setPlaceholderText("模型名称")
@@ -1482,7 +1482,20 @@ class SettingsDialog(QDialog):
 
     def _terms_update_ai_rows(self, *_args) -> None:
         provider = self.cmb_tr_ai_provider.currentData() or "auto"
-        self._tr_ai_custom_box.setVisible(provider == "custom")
+        # DeepSeek / 自动 / 自定义都需要独立端点与密钥；仅「跟随当前 LLM 翻译」沿用 mt.llm。
+        self._tr_ai_custom_box.setVisible(provider in ("auto", "deepseek", "custom"))
+        if provider in ("auto", "deepseek"):
+            self.ed_tr_ai_base.setPlaceholderText("https://api.deepseek.com/v1（留空使用默认）")
+            self.ed_tr_ai_key.setPlaceholderText("独立的 DeepSeek API Key（不共用翻译密钥）")
+            self.ed_tr_ai_model.setPlaceholderText("deepseek-flash（留空使用默认）")
+        elif provider == "custom":
+            self.ed_tr_ai_base.setPlaceholderText("https://api.example.com/v1")
+            self.ed_tr_ai_key.setPlaceholderText("独立的 AI 密钥")
+            self.ed_tr_ai_model.setPlaceholderText("模型名称")
+        elif provider == "llm":
+            self.ed_tr_ai_base.setPlaceholderText("跟随设置 → 翻译 → LLM 接口")
+            self.ed_tr_ai_key.setPlaceholderText("跟随设置 → 翻译 → LLM 密钥")
+            self.ed_tr_ai_model.setPlaceholderText("跟随设置 → 翻译 → LLM 模型")
 
     def _terms_validate_glossary(self, *_args) -> None:
         from ..config import resolved_glossary_path

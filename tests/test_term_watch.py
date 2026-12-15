@@ -7,7 +7,7 @@ import threading
 import time
 
 from echobridge.config import AppConfig
-from echobridge.term_watch import TermWatcher
+from echobridge.term_watch import TermWatcher, ai_available
 
 
 class _Resp:
@@ -44,7 +44,9 @@ def _cfg(mode: str = "terms", source_mode: str = "hybrid") -> AppConfig:
     cfg.mode = mode
     cfg.terms.source_mode = source_mode
     cfg.terms.display_mode = "all"
-    cfg.deepseek.api_key = "sk-test"
+    cfg.terms.ai_provider = "deepseek"
+    cfg.terms.ai_api_key = "sk-terms-test"
+    cfg.deepseek.api_key = "sk-translation-test"
     cfg.mt.target_lang = "zh"
     cfg.mt.source_lang = "auto"
     return cfg
@@ -218,9 +220,9 @@ def test_three_failures_backoff_30s():
     try:
         for i in range(3):
             w.submit_final(i, "GPU latency analysis test sentence.", i)
-            deadline = time.time() + 1.0
-            while time.time() < deadline and len(calls) < i + 1:
-                time.sleep(0.005)
+        deadline = time.time() + 2.0
+        while time.time() < deadline and w._backoff_until == 0.0:
+            time.sleep(0.005)
         assert len(calls) == 3
         assert w._backoff_until == now[0] + 30.0
         # 退避期内直接丢弃，不调 AI
@@ -236,6 +238,74 @@ def test_three_failures_backoff_30s():
         assert len(calls) == 4
     finally:
         w.stop()
+
+
+def test_deepseek_ai_uses_independent_key():
+    cfg = _cfg(source_mode="ai")
+    cfg.terms.ai_provider = "deepseek"
+    cfg.terms.ai_api_key = "sk-terms-only"
+    cfg.deepseek.api_key = "sk-translation-only"
+    w = TermWatcher(cfg, lambda *_: None)
+    provider = w._provider()
+    assert provider is not None
+    assert provider["api_key"] == "sk-terms-only"
+    assert provider["base_url"] == "https://api.deepseek.com/v1"
+    assert provider["model"] == "deepseek-flash"
+    assert provider.get("thinking_disabled") is True
+    assert ai_available(cfg) is True
+    # 没有术语专用 key 时不得回退到翻译链路的 DeepSeek key
+    cfg.terms.ai_api_key = ""
+    assert ai_available(cfg) is False
+    assert w._provider() is None
+    w.stop()
+
+
+def test_ai_requests_run_in_parallel():
+    cfg = _cfg(source_mode="ai")
+    cfg.terms.ai_min_words_latin = 1
+    lock = threading.Lock()
+    entered: list[str] = []
+    both = threading.Event()
+    gate = threading.Event()
+    body = '{"terms": []}'
+
+    class _Blocking(_FakeClient):
+        def post(self, url: str, json: dict) -> _Resp:
+            with lock:
+                entered.append(url)
+                if len(entered) >= 2:
+                    both.set()
+            gate.wait(2.0)
+            return _Resp(body)
+
+    w = TermWatcher(cfg, lambda *_: None, client_factory=lambda **_: _Blocking([]))
+    w.start(1)
+    try:
+        w.submit_final(1, "GPU latency analysis test sentence.", 1)
+        w.submit_final(2, "NVLink bandwidth analysis test sentence.", 2)
+        assert both.wait(1.5), f"only {len(entered)} request(s) ran concurrently"
+    finally:
+        gate.set()
+        w.stop()
+
+
+def test_interp_l2_does_not_wait_for_translation():
+    cfg = _cfg(mode="interp", source_mode="ai")
+    cfg.terms.ai_min_words_latin = 1
+    got: list = []
+    ev = threading.Event()
+    body = json.dumps({"terms": [{"src": "GPU", "dst": "GPU", "category": "acronym", "explain": ""}]})
+
+    def factory(**kw):
+        return _FakeClient([body])
+
+    w = TermWatcher(cfg, lambda seg, meta, mode: (got.append(meta), ev.set()), client_factory=factory)
+    w.start(1)
+    t0 = time.time()
+    w.submit_final(1, "GPU latency analysis today.", 1)
+    assert ev.wait(0.5)
+    assert time.time() - t0 < 0.5
+    w.stop()
 
 
 def test_terms_mode_l2_skips_translation_wait():

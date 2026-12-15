@@ -1,5 +1,12 @@
 # DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-15）
 
+## 2026-12-15 · 术语 AI 独立密钥与并行抽取
+
+- 现象：专业术语的 L2 AI 抽取在口译模式下先等待主译文（最多 2.2 秒）再请求，且 DeepSeek 复用翻译链路的 `deepseek.api_key`，单 worker 串行处理多句术语，导致术语出现偏慢。
+- 改法：`terms.ai_api_key` 改为术语 AI 的独立密钥来源（可用 `TERMS_AI_API_KEY` 环境变量，不再回退 `deepseek.api_key`）；DeepSeek 默认独立端点 `https://api.deepseek.com/v1`、默认模型 `deepseek-flash` 并关闭 thinking。L2 改为 4 个并行 worker，与主翻译同时发起，不再等待主译文，只快照已到达译文；通过 `run` / 活跃状态 / `latest_rev` 丢弃过期结果，失败计数与退避加锁，`stop()` 在有界时间内 join 所有 worker。设置页把 AI 服务商分为独立 DeepSeek 密钥、跟随当前 LLM 翻译和自定义 OpenAI 兼容接口，并显示独立地址/密钥/模型配置。
+- 验证：术语相关 `test_term_watch.py test_config_terms.py test_terms_mode.py` 24 passed；全量 `pytest tests -q` 1502 passed, 2 xfailed（87.22s）；真实 DeepSeek key 的 `probe_ai` 返回 3 条术语、耗时 2.66s。临时配置界面快速回归 39 项：通过 37、失败 1、跳过 1；失败项为既有 `t_ui_overlay` 假设配置宽度大于 800（本机 `config.json` 的 `ui.overlay_width=635`，缩到 800 字号应变大），与本次改动无关。
+- 本机 `config.json` 已配置独立术语 AI 密钥并保持 `mode=interp`、`mt.provider=deepseek`；密钥未写入仓库。未打包或发布。
+
 ## 2026-12-15 · 专业术语模式落地（v2.0）
 
 - 按 `term_feature_tech_spec.md` v2.0 实现第三种模式「专业术语」（主模式 `asr / interp / terms`）：该模式不送整句翻译，只输出术语条目。新增 `TermsConfig`（词表、AI 生成、匹配与配色、专业术语悬浮窗、样式/轮转等，含凭证清空保护与脱敏），新增 `terms` 事件，原文优先、AI 兜底，结果按 `run/rev` 回传。
