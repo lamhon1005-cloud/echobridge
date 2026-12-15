@@ -705,8 +705,31 @@ def subtitle_policy(provider: str) -> SubtitlePolicy:
     return cap.subtitle if cap else CLOUD_SENTENCE
 
 
+def uses_direct_turn_interp(cfg: Any) -> bool:
+    """Gemini 同传直通路径：1 个 ASR 回合 = 1 块（原文 + 译文），零二次切分。
+
+    只在同传模式、Gemini 识别器且存在有效翻译器（非 passthrough）时成立。
+    UI 仍维持 1 个 ASR 回合 = 1 块（不做旧式阅读分组/句块送译/双行审计配对）；
+    DeepSeek 顺句解释器（保留已读译文、只译新增尾巴）在该路径上继续启用。
+    """
+    if cfg is None or getattr(cfg, "mode", "") != "interp":
+        return False
+    asr = getattr(cfg, "asr", None)
+    if getattr(asr, "provider", "") != "gemini_transcribe":
+        return False
+    mt = getattr(cfg, "mt", None)
+    provider = (getattr(mt, "provider", "") or "").strip().lower()
+    if not provider or provider == "passthrough":
+        return False
+    # 必须存在有效翻译器与目标语种（未知/无目标语的 provider 不算直通）。
+    cap = MT_CAPS.get(provider)
+    return bool(cap and cap.targets)
+
+
 def uses_live_caption_units(cfg: Any) -> bool:
     """字幕条按可见句块送译，并按句块归属接收流式译文。"""
+    if uses_direct_turn_interp(cfg):
+        return False
     if cfg.mode != "interp" or cfg.mt.provider not in ("tencent_mt", "deepseek"):
         return False
     if cfg.asr.provider == "gemini_transcribe":
@@ -764,6 +787,8 @@ def uses_caption_zh_audit(cfg: Any) -> bool:
 
 def uses_caption_en_audit(cfg: Any) -> bool:
     """句块送译英文英译中审计与绘制优化路径（Gemini / Azure MAI / Qwen 3.1 / Google）。"""
+    if uses_direct_turn_interp(cfg):
+        return False
     if not uses_live_caption_units(cfg):
         return False
     if cfg.asr.provider not in ("gemini_transcribe", "azure_mai_sdk", "qwen_cloud_asr", "google"):
@@ -776,8 +801,12 @@ def uses_caption_en_audit(cfg: Any) -> bool:
 
 
 def uses_spoken_reading_groups(cfg: Any) -> bool:
-    """Gemini Transcribe + DeepSeek 口译模式启用双窗共享阅读分组（环境变量可切回原路径）。"""
-    if cfg is None:
+    """Gemini Transcribe + DeepSeek 口译模式启用双窗共享阅读分组（直通路径的 UI 分块已停用）。
+
+    注意：直通路径仍启用 DeepSeek 顺句解释器做增量翻译；这里只控制界面是否按
+    SpokenCaptions 阅读分组拆块，返回 False 不代表关闭顺句口译。
+    """
+    if cfg is None or uses_direct_turn_interp(cfg):
         return False
     import os
     if os.environ.get("ECHOBRIDGE_SPOKEN_READING_GROUPS", "1").strip().lower() in ("0", "false", "off"):

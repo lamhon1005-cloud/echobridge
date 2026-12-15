@@ -17,8 +17,10 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -30,7 +32,7 @@ from .subtitle import ends_with_sentence, stable_prefix
 _AI_WORKERS = 4
 _DEEPSEEK_BASE = "https://api.deepseek.com/v1"
 _DEEPSEEK_MODEL = "deepseek-flash"
-_PARTIAL_AI_INTERVAL_S = 0.75
+_PARTIAL_AI_INTERVAL_S = 0.85
 _PARTIAL_L1_INTERVAL_S = 0.25
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
@@ -41,39 +43,98 @@ _ACRONYM_RES = (
 _PROPER_CAP_RE = re.compile(r"(?<=\s)[A-Z][a-z]+")
 _CN_QUOTE_RE = re.compile(r"《[^》]+》|「[^」]+」|“[^”]+”")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z0-9']+")
+_CJK_CHARS_RE = re.compile(r"[\u3400-\u9fff]")
+
+_PARTIAL_TAIL_CHARS_CJK = 4
+_PARTIAL_TAIL_WORDS_LATIN = 2
+_DEFER_TAIL_CJK = 3
+_DEFER_TAIL_LATIN = 2
+_TRANSIENT_BACKOFF_STEPS = ((6, 25.0), (4, 10.0), (2, 3.0))
+_AUTH_STATUS = {401, 403, 404}
+_TERM_MAX_DST_CHARS = 64
+_TERM_MAX_DST_CJK = 24
+_TERM_MAX_SRC_CJK = 16
+_TERM_MAX_SRC_WORDS = 7
+_TERM_MAX_SRC_CHARS = 64
+
+_ZH_GENERIC_STOP = frozenset({
+    "门槛", "方式", "问题", "情况", "阶段", "过程", "原因", "结果", "手段", "措施",
+    "概念", "方向", "身份", "样板", "意识", "障碍", "场景", "比例", "数据", "资料",
+    "研究", "文章", "图片", "医院", "医生", "病人", "患者", "居民", "救护车",
+    "生活方式", "抢救", "救治", "治疗", "发作", "启动", "挽救", "教育", "报道",
+    "汇报", "农夫", "渔夫",
+    # 常见误报短语 / 孤立残词
+    "心脏的肌肉", "心肌梗", "梗死",
+})
+
+_ERROR_WORDS_RE = re.compile(
+    r"\b(?:error(?!\s+(?:rate|count|level|bound|control|correction|budget|margin))"
+    r"|exception|timeout|sorry|cannot|invalid|null|none)\b"
+    r"|status code|http |i'm sorry",
+    re.I,
+)
+_ZH_ERROR_WORDS = ("报错", "错误", "失败", "无法", "异常")
+_SECRET_RE = re.compile(
+    r"(?i)(sk-[A-Za-z0-9_\-]{4,}|bearer\s+[A-Za-z0-9_\-\.]+|api[_-]?key[\"'\s:=]+[A-Za-z0-9_\-]+)"
+)
+
+
+def _safe_err_msg(exc: BaseException, limit: int = 160) -> str:
+    """错误摘要脱敏截断：绝不把 API Key 或请求头写进日志。"""
+    text = f"{type(exc).__name__}: {exc}"
+    text = _SECRET_RE.sub("***", text)
+    text = " ".join(text.split())
+    return text[:limit]
 
 _SYSTEM_PROMPT = """你是实时会议的「专业术语与专有名词」抽取与翻译引擎。用户不会预先告知会议领域，你要根据句子语义自动判断领域并提取术语。
 
+总原则：识别要全、译名要准。适用于各行各业，**不限于医学**：金融、经济、科技/人工智能、工程/制造、能源/材料、法律/合规、教育、文化/娱乐/体育、商业/管理、政策/公共事务等领域的专业术语、专有名词、机构/人名/地名/作品名、研究项目/指南/标准、缩略词，凡是本句出现的都必须提取；不要只挑一两个，不要因为词由常见字组成、句子短、数量看起来少或不是医学话题而自我设限漏掉。没有符合条件的词条时才返回 {{"terms":[]}}。
+
 提取范围（按开关启用）：
-- term（专业术语）：学科/行业的专业概念、疾病、症状、体征、解剖结构、检查检验、手术操作、药物、生物标志物、医疗器械、金融工具与指标、技术架构/算法/协议/模型、法律条款等。由常见词组成的固定专业表达同样属于术语，例如 chest pain（胸痛）、shortness of breath（气短）、blood flow（血流）、heart attack（心脏病发作）、side effects（副作用）、clinical trial（临床试验），绝不能因为每个单词都很常见就跳过。
-- acronym（缩略词/代号）：大写字母缩写、字母数字混合代号（如 CAD、LDL、MRI、HbA1c、VX-118、GPT-5）。缩略词一律提取，并结合句子语境给出正确含义（例如心脏语境下 CAD = 冠心病/冠状动脉疾病，不是计算机辅助设计）。
-- proper_noun（专有名词）：人名、公司/组织/机构、产品/品牌/药物商品名、指南/法规/标准、地名、重大事件等。
+- term（专业术语）：各学科/行业（医学、生命科学、金融、经济、科技/互联网/人工智能、工程/制造、能源/材料、法律、教育、文化/体育、商业/管理等）的专业概念、指标、工艺、参数、模型、条款等。由常见词组成的固定专业表达同样属于术语，例如 chest pain（胸痛）、blood flow（血流）、heart attack（心脏病发作）、clinical trial（临床试验）、quantitative easing（量化宽松）、duration（久期）、convertible bond（可转债）、vector database（向量数据库）、lithography machine（光刻机）、federated learning（联邦学习）、force majeure（不可抗力）、non-compete（竞业限制）、tolerance（公差）、injection molding（注塑成型）；医学如 心肌梗死、室颤、电击、除颤、闭塞、坏死、冠状动脉、住院死亡率、心脏猝死。绝不能因为每个单词/汉字都很常见、或不属于当前最热门领域就跳过这些专业概念。
+- acronym（缩略词/代号）：各行各业的字母缩写、字母数字混合代号（如 CAD、LDL、MRI、ETF、ROE、GDP、GPU、KV Cache、ISO、HIPAA、HbA1c、VX-118、GPT-5）。缩略词一律提取，并结合句子语境给出正确含义（例如心脏语境下 CAD = 冠心病/冠状动脉疾病，不是计算机辅助设计；金融语境下 ETF = 交易型开放式指数基金）。
+- proper_noun（专有名词）：人名、公司/组织/机构、产品/品牌/药物商品名、指南/法规/标准/研究项目或试验名、地名、重大事件、作品/影视/音乐/赛事名等（如 鲁迅、安贞医院、北京紧急救援体系构建、心肌梗死注册研究、世界人工智能大会、巴黎协定、欧冠联赛、芯片法案、The Beatles、The Rolling Stones）。专有名词和缩略词即使只出现一次、即使句子极短也必须提取。
 
-不要提取：纯功能词、代词、介词、连词、普通形容词/副词、泛指普通名词（people、thing、problem、information、answer、way、time 等）、裸数字/时间/单位（除非是术语的一部分）、普通日常动作（look for、give、know、develop 等），以及单个基础通用词（blood、oxygen、water、body、patient、doctor、hospital 等，除非组成固定专业短语如 blood flow、blood pressure、heart attack、chest pain）。判断标准是「在专业语境中是否表示一个专业概念」——常见词组成的专业概念仍必须提取。
+不要提取：
+- 纯功能词、代词、介词、连词、普通形容词/副词、泛指普通名词（people、thing、problem、information、answer、way、time 等）；
+- 仅作日常口语动作、没有专业含义的普通动词（如「救」「做」「想」「说」；但疾病/治疗方案/专业概念如 心脏猝死、电击、除颤、介入治疗 必须提取）；
+- 没有专业含义的纯泛词（如 门槛、方式、生活方式、问题、情况、原因、结果 单独出现时）与口语描述短语（如「心脏的肌肉」）；
+- 被语音识别截断的半截词或孤立残片（如「心肌梗」「梗死」）、裸数字/时间/单位、单个汉字（除非是术语的一部分）；没有真正专业术语的句子不要凑数输出。
 
-完整性优先：
-1. 逐句扫描，尽量找全本句所有符合条件的词条，不要只挑一两个，也不要因为词简单或句子短而自我设限；没有符合项时才返回 {{"terms":[]}}。
-2. 最多返回 {max_terms} 个；超过时优先保留专业术语、缩略词和专有名词，按原文首次出现顺序排列。
-3. 同一术语只输出一次；长术语包含短词时优先输出完整短语（如 coronary artery disease 优先于 artery）。
+提取原则：
+1. 行业不设限：同一套标准覆盖医学、金融、科技/人工智能、工程/制造、法律、教育、文化/体育、商业/管理、公共事务等所有领域；跨行业的缩略词、专有名词和专业术语同等提取，不得因话题不是医学而漏掉。
+2. 逐句扫描，尽量找全本句所有符合条件的专业术语、缩略词和专有名词，不要只挑一两个，也不要因为词简单或句子短而自我设限。
+3. 最多返回 {max_terms} 个；超过时优先保留专业术语、缩略词和专有名词，按原文首次出现顺序排列。
+4. 同一术语只输出一次；长术语包含短词时优先输出完整术语（如 coronary artery disease 优先于 artery）。
+5. 核心术语去修饰尾缀：原文是「心肌梗死患者」时提取核心术语「心肌梗死」，不要把泛指词「患者」粘进术语导致与「心肌梗死」重复。
 
 字段要求：
 - src：必须是 source 中连续出现的原样子串，严格保留大小写、单复数、连字符和空格（原文是 plaques 就写 plaques，不要写成 plaque）。
-- dst：若 target 非空且包含对应译法，优先原样摘取 target 中连续出现的译文片段；否则给出 {dst_lang_name} 最标准、最常用的译名。缩略词给通用译名（CAD → 冠心病）；无需翻译的产品/架构代号可保留原名或写「原名（类别）」。
+- dst：必须输出 {dst_lang_name} 中最标准、最通用的专业名词/词典译法（如 猝死 → sudden death、闭塞 → occlusion、抢救 → resuscitation、quantitative easing → 量化宽松、duration → 久期），不得输出带句中时态或动词变形的碎片（如 died suddenly、blocked、strikes、resuscitating）。若 target 非空且使用了标准译法，优先原样摘取 target 中连续出现的译文片段；target 仅用于理解领域语境和选词参考。缩略词给通用译名（CAD → 冠心病）；无需翻译的产品/架构代号可保留原名或写「原名（类别）」。
+- alt_dst（可选）：当 target 为空且该术语存在 1–2 个常见同义译名/简称时（例如 dst 为 "冠状动脉疾病" 可补充 ["冠心病"]），或主译文使用了口语化/动词化表达（如 died suddenly）时，可放入 alt_dst 供正文高亮匹配，但不要写进 dst；无常见同义写法时可省略或返回 []。
 - category：只能是 "term"、"acronym"、"proper_noun" 之一。
 - explain：仅当 need_explain 为 true 时，用 {explain_lang_name} 写一句不超过 22 字的语境释义；否则返回空字符串 ""。
 
 语境与去重：
 - 结合整句语义判断领域与多义词（如 plaque 在动脉语境 = 斑块，dose = 剂量，arm = 试验组），不要脱离语境直译。
-- 跳过 already_matched 与 session_known 中已有的词条；同一概念在 source 中换了新写法时仍按新写法提取。
+- 跳过 already_matched 与 session_known 中完全相同的词条；但若 session_known 只有较短词（如「冠心病」或「心肌」），而本句出现更完整的专业复合词（如「急性冠心病」「心肌梗死」），必须提取完整复合词。同一概念在 source 中换了新写法时仍按新写法提取。
 - 仅输出合法 JSON，禁止 Markdown 代码块和任何额外文字。
 
 示例：
 source: "This can cause chest pain, shortness of breath, or even a heart attack."
 target: ""
-输出：{{"terms":[{{"src":"chest pain","dst":"胸痛","category":"term","explain":""}},{{"src":"shortness of breath","dst":"气短","category":"term","explain":""}},{{"src":"heart attack","dst":"心脏病发作","category":"term","explain":""}}]}}
+输出：{{"terms":[{{"src":"chest pain","dst":"胸痛","category":"term","explain":""}},{{"src":"shortness of breath","dst":"气短","category":"term","explain":""}},{{"src":"heart attack","dst":"心脏病发作","alt_dst":["心梗","心肌梗死"],"category":"term","explain":""}}]}}
+
+source: "中国半数心肌梗死患者在发作时不知道自己是心肌梗死，可能导致室颤甚至心脏猝死。"
+target: "Half of China's myocardial infarction patients don't know they are having a heart attack, which may lead to ventricular fibrillation or even sudden cardiac death."
+输出：{{"terms":[{{"src":"心肌梗死","dst":"myocardial infarction","alt_dst":["heart attack"],"category":"term","explain":""}},{{"src":"室颤","dst":"ventricular fibrillation","category":"term","explain":""}},{{"src":"心脏猝死","dst":"sudden cardiac death","category":"term","explain":""}}]}}
+
+source: "The Federal Reserve's quantitative easing lifted the 10-year Treasury duration, while the antitrust bill targets non-compete clauses in tech."
+target: "美联储的量化宽松推高了10年期美债久期，而反垄断法案针对科技行业的竞业限制条款。"
+输出：{{"terms":[{{"src":"Federal Reserve","dst":"美联储","category":"proper_noun","explain":""}},{{"src":"quantitative easing","dst":"量化宽松","category":"term","explain":""}},{{"src":"10-year Treasury","dst":"10年期美国国债","category":"term","explain":""}},{{"src":"duration","dst":"久期","category":"term","explain":""}},{{"src":"antitrust bill","dst":"反垄断法案","category":"term","explain":""}},{{"src":"non-compete clauses","dst":"竞业限制条款","category":"term","explain":""}}]}}
 
 输出格式：
-{{"terms":[{{"src":"...","dst":"...","category":"term","explain":""}}]}}"""
+{{"terms":[{{"src":"...","dst":"...","alt_dst":["..."],"category":"term","explain":""}}]}}"""
 
 
 def watch_enabled(cfg: Any) -> bool:
@@ -157,14 +218,235 @@ def _lang_name(code: str) -> str:
     return LANG_NAMES.get((code or "").lower(), code or "目标语言")
 
 
-def _partial_text(text: str) -> str:
-    """句中草稿：取已稳定的前缀，避免把识别器尚未吐完的尾词送给 AI。"""
+def _zh_boundary_cut(raw: str, cut: int) -> int:
+    """把中文截断点对齐到最近的词边界（系统 ICU 可用时），避免把复合词留在半截。"""
+    try:
+        from .asr.zh_boundary import word_boundaries
+
+        bounds = word_boundaries(raw)
+    except Exception:
+        return cut
+    if not bounds:
+        return cut
+    cands = [b for b in bounds if 0 < b <= cut]
+    return max(cands) if cands else cut
+
+
+def _partial_text(text: str, min_cjk: int = 0) -> str:
+    """句中草稿：取已稳定的前缀，告别 CJK 盲切 `t[:-2]` 劈开复合术语。
+
+    - 已收口（句末标点）直接全文；
+    - 中文：优先退到句内停顿标点，否则至少保留末尾 4 个汉字作安全尾缓冲
+      （有系统词典词边界时对齐到 ≤ len-4 的最近边界）；长度不足 min_cjk 返回空；
+    - 拉丁语：至少保留末尾 2 个完整单词。
+    """
     raw = _collapse(text)
     if len(raw) <= 2:
         return ""
     if ends_with_sentence(raw):
         return raw
-    return _collapse(stable_prefix(raw))
+    if _CJK_RE.search(raw):
+        last_pause = -1
+        for i, ch in enumerate(raw):
+            if ch in "，、；：！？。":
+                last_pause = i
+        if last_pause >= 6 and len(raw) - last_pause <= 6:
+            out = raw[: last_pause + 1].strip()
+        else:
+            cut = len(raw) - _PARTIAL_TAIL_CHARS_CJK
+            if cut <= 0:
+                return ""
+            cut = _zh_boundary_cut(raw, cut)
+            out = raw[:cut].strip()
+        if min_cjk and len(_CJK_CHARS_RE.findall(out)) < int(min_cjk):
+            return ""
+        return out
+    tokens = raw.split()
+    if len(tokens) <= _PARTIAL_TAIL_WORDS_LATIN:
+        return ""
+    return " ".join(tokens[:-_PARTIAL_TAIL_WORDS_LATIN]).strip()
+
+
+def _near_open_tail(text: str, surface: str) -> bool:
+    """未封口草稿中，若词条紧贴当前文本最末尾，可能仍在向更长复合词生长，暂缓本轮发射。"""
+    if ends_with_sentence(text):
+        return False
+    h = _collapse(text)
+    s = _collapse(surface)
+    if not h or not s:
+        return False
+    idx = h.casefold().rfind(s.casefold())
+    if idx < 0:
+        return False
+    tail_after = h[idx + len(s):].lstrip()
+    if tail_after and tail_after[0] in "，,、；;：:。.!?！？…":
+        return False  # 已到标点/停顿边界，不是正在生长的词尾
+    if _CJK_RE.search(s):
+        return len(_CJK_CHARS_RE.findall(tail_after)) < _DEFER_TAIL_CJK
+    return len(_LATIN_WORD_RE.findall(tail_after)) < _DEFER_TAIL_LATIN
+
+
+def _find_surface_spans(text: str, surface: str) -> list[tuple[int, int]]:
+    """返回 surface 在 _collapse(text) 中的所有合法出现区间（CJK 子串 / 拉丁词边界）。"""
+    h = _collapse(text)
+    s = _collapse(surface)
+    if not h or not s:
+        return []
+    if _CJK_RE.search(s):
+        pat = re.compile(re.escape(s), re.I)
+    else:
+        body = re.escape(s).replace(r"\ ", r"\s+")
+        if re.match(r"[A-Za-z0-9]", s[0]):
+            body = r"(?<![A-Za-z0-9])" + body
+        if re.match(r"[A-Za-z0-9]", s[-1]):
+            body = body + r"(?![A-Za-z0-9])"
+        pat = re.compile(body, re.I)
+    return [(m.start(), m.end()) for m in pat.finditer(h)]
+
+
+def _item_spans(item: "TermItem", h: str) -> list[tuple[int, int]]:
+    spans = _find_surface_spans(h, item.source)
+    if not spans:
+        seen: list[tuple[int, int]] = []
+        for surf in item.src_surfaces or ():
+            for span in _find_surface_spans(h, surf):
+                if span not in seen:
+                    seen.append(span)
+        spans = sorted(seen)
+    return spans
+
+
+def _dedupe_subsumed(
+    items: list["TermItem"], row_text: str
+) -> tuple[list["TermItem"], list[str]]:
+    """长词优先吞并被其完全覆盖的短词；返回 (保留列表, 被移除的 key 列表)。
+
+    规则：
+    1. 排序优先级：origin=='glossary' > 词长降序 > 首次出现位置升序；
+    2. 维护 row_text 的字符区间占用表 occupied；
+    3. 若某候选在 row_text 中的**全部**出现区间都已被已保留词覆盖，视为被吞并冗余短词移除；
+       否则保留，并标记它的全部出现区间；
+    4. 最终按各保留词在 row_text 中首次出现位置恢复阅读顺序。
+    """
+    h = _collapse(row_text)
+    if not items:
+        return [], []
+    # 同一 key 只保留优先级最高的一条（别名会指向同一词条，避免重复）
+    uniq: dict[str, TermItem] = {}
+    for it in items:
+        prev = uniq.get(it.key)
+        if prev is None:
+            uniq[it.key] = it
+            continue
+        prev_rank = (0 if prev.origin == "glossary" else 1, -len(_collapse(prev.source)))
+        new_rank = (0 if it.origin == "glossary" else 1, -len(_collapse(it.source)))
+        if new_rank < prev_rank:
+            uniq[it.key] = it
+    entries: list[tuple[int, TermItem, list[tuple[int, int]]]] = []
+    for idx, it in enumerate(uniq.values()):
+        entries.append((idx, it, _item_spans(it, h)))
+
+    def prio(entry: tuple[int, TermItem, list[tuple[int, int]]]):
+        idx, it, spans = entry
+        first = spans[0][0] if spans else 10**9
+        return (
+            0 if it.origin == "glossary" else 1,
+            -len(_collapse(it.source)),
+            first,
+            idx,
+        )
+
+    entries.sort(key=prio)
+    occupied = [False] * len(h)
+    kept: list[tuple[int, TermItem, list[tuple[int, int]]]] = []
+    evicted: list[str] = []
+    for idx, it, spans in entries:
+        if spans and all(
+            all(occupied[i] for i in range(max(0, a), min(len(occupied), b)))
+            for a, b in spans
+            if b > a
+        ):
+            evicted.append(it.key)
+            continue
+        for a, b in spans:
+            for i in range(max(0, a), min(len(occupied), b)):
+                occupied[i] = True
+        kept.append((idx, it, spans))
+    kept.sort(key=lambda e: (e[2][0][0] if e[2] else 10**9, e[0]))
+    return [e[1] for e in kept], evicted
+
+
+def _validate_term_item(
+    src: str,
+    dst: str,
+    target_lang: str,
+    category: str = "term",
+    *,
+    text: str = "",
+) -> str | None:
+    """术语质量/安全硬门禁：通过返回 None，拦截时返回原因码。"""
+    src = (src or "").strip()
+    dst = (dst or "").strip()
+    category = category if category in ("proper_noun", "term", "acronym") else "term"
+    if not src:
+        return "empty_src"
+    if "\n" in src or "\r" in src or "\n" in dst or "\r" in dst:
+        return "bad_format"
+    if not re.search(r"[A-Za-z\u3400-\u9fff]", src):
+        return "bad_format"
+    cjk_src = len(_CJK_CHARS_RE.findall(src))
+    has_latin = bool(re.search(r"[A-Za-z]", src))
+    if cjk_src:
+        if cjk_src > _TERM_MAX_SRC_CJK:
+            return "bad_length"
+        if not has_latin and cjk_src < 2:
+            return "bad_length"
+    if has_latin:
+        if len(_LATIN_WORD_RE.findall(src)) > _TERM_MAX_SRC_WORDS or len(src) > _TERM_MAX_SRC_CHARS:
+            return "bad_length"
+    if src in _ZH_GENERIC_STOP:
+        return "stopword"
+    if (
+        cjk_src == 3
+        and text
+        and not ends_with_sentence(_collapse(text))
+        and _collapse(text).endswith(src)
+    ):
+        return "fragment_tail"
+    if category == "term":
+        if not dst:
+            return "empty_dst"
+        if _term_key(dst) == _term_key(src):
+            # 同语言方向（中文→中文 / 英文→英文）保留原词是正常术语输出；
+            # 只有跨语言方向下 dst 原样回退 src 才是模型未翻译/空译兜底。
+            lang_l = (target_lang or "").strip().lower()
+            needs_translation = (
+                (lang_l == "en" and cjk_src > 0)
+                or (lang_l == "zh" and cjk_src == 0 and has_latin)
+            )
+            if needs_translation:
+                return "same_as_src"
+    if len(dst) > _TERM_MAX_DST_CHARS or len(_CJK_CHARS_RE.findall(dst)) > _TERM_MAX_DST_CJK:
+        return "too_long"
+    if any(ch in dst for ch in "{}[]") or '":' in dst:
+        return "bad_format"
+    if any(word in dst for word in _ZH_ERROR_WORDS) or _ERROR_WORDS_RE.search(dst):
+        return "error_text"
+    lang = (target_lang or "").strip().lower()
+    if lang == "en" and cjk_src:
+        if not re.search(r"[A-Za-z]", dst):
+            return "bad_lang"
+        if category == "term" and _CJK_RE.search(dst):
+            return "bad_lang"
+        if category != "term" and _CJK_RE.search(dst):
+            cjk_dst = len(_CJK_CHARS_RE.findall(dst))
+            nonspace = len(re.sub(r"\s+", "", dst))
+            if nonspace and cjk_dst / nonspace > 0.4:
+                return "bad_lang"
+    elif lang == "zh" and not cjk_src and has_latin:
+        if category == "term" and not _CJK_RE.search(dst):
+            return "bad_lang"
+    return None
 
 
 def _resolve_surface(text: str, src: str) -> str | None:
@@ -240,6 +522,23 @@ class TermItem:
         }
 
 
+def _is_error_dict(it: Any) -> bool:
+    return isinstance(it, dict) and any(k in it for k in ("error", "code", "status"))
+
+
+def _clean_term_dicts(items: Any) -> list[dict]:
+    if not isinstance(items, list):
+        return []
+    out: list[dict] = []
+    for it in items:
+        if not isinstance(it, dict) or _is_error_dict(it):
+            continue
+        if not (it.get("src") or it.get("source")):
+            continue
+        out.append(it)
+    return out
+
+
 def _parse_json_terms(raw: str) -> list[dict]:
     text = (raw or "").strip()
     if text.startswith("```"):
@@ -257,20 +556,26 @@ def _parse_json_terms(raw: str) -> list[dict]:
                 data = None
         if data is None:
             # 输出被 max_tokens 截断或夹带说明文字时，抢救已经完整的单个词条对象。
+            # 但必须先确认是约定的 {"terms": ...} 结构，避免把报错 JSON 片段误当词条。
+            if '"terms"' not in text:
+                return []
             salvaged: list[dict] = []
             for obj in re.findall(r"\{[^{}]*\}", text):
                 try:
                     it = json.loads(obj)
                 except Exception:
                     continue
-                if isinstance(it, dict) and (it.get("src") or it.get("source")):
+                if not isinstance(it, dict) or _is_error_dict(it):
+                    continue
+                src = it.get("src", it.get("source"))
+                dst = it.get("dst", it.get("target"))
+                if isinstance(src, str) and src.strip() and isinstance(dst, str) and dst.strip():
                     salvaged.append(it)
             return salvaged
     if isinstance(data, dict):
-        items = data.get("terms")
-        return [it for it in items if isinstance(it, dict)] if isinstance(items, list) else []
+        return _clean_term_dicts(data.get("terms"))
     if isinstance(data, list):
-        return [it for it in data if isinstance(it, dict)]
+        return _clean_term_dicts(data)
     return []
 
 
@@ -282,11 +587,15 @@ class TermWatcher:
         *,
         client_factory: Callable[..., Any] | None = None,
         clock: Callable[[], float] | None = None,
+        audit_dir: Path | str | None = None,
     ) -> None:
         self.cfg = cfg
         self._on_terms = on_terms
         self._client_factory = client_factory
         self._clock = clock or time.monotonic
+        self._audit_dir: Path | None = Path(audit_dir) if audit_dir else None
+        self._audit_path: Path | None = None
+        self._audit_lock = threading.Lock()
         self._q: deque[dict] = deque(maxlen=8)
         self._cv = threading.Condition()
         self._stop_evt = threading.Event()
@@ -300,14 +609,19 @@ class TermWatcher:
         self._glossary_error = ""
         self._session_cache: dict[str, TermItem] = {}
         self._row_seen: dict[int, dict[str, TermItem]] = {}
+        self._row_text: dict[int, str] = {}
         self._latest_rev: dict[int, int] = {}
-        self._final_rows: set[int] = set()
+        self._final_len: dict[int, int] = {}
+        self._final_seq: dict[int, int] = {}
         self._partial_seq: dict[int, int] = {}
         self._partial_state: dict[int, dict] = {}
         self._translations: dict[int, tuple[str, float]] = {}
-        self._trans_cv = threading.Condition()
+        self._trans_lock = threading.Lock()
         self._failures = 0
         self._backoff_until = 0.0
+        self._last_fail_at = -1e9
+        self._inflight_ai = 0
+        self._coalesce_wave = False
         self._lock = threading.RLock()
         self._http_client: Any = None
         self._http_client_key: tuple[str, str, float] | None = None
@@ -364,20 +678,159 @@ class TermWatcher:
             self._running = True
             self._session_cache.clear()
             self._row_seen.clear()
+            self._row_text.clear()
             self._latest_rev.clear()
-            self._final_rows.clear()
+            self._final_len.clear()
+            self._final_seq.clear()
             self._partial_seq.clear()
             self._partial_state.clear()
             with self._cv:
                 self._q.clear()
-            with self._trans_cv:
+            with self._trans_lock:
                 self._translations.clear()
             self._failures = 0
             self._backoff_until = 0.0
+            self._last_fail_at = -1e9
+            self._inflight_ai = 0
+            self._coalesce_wave = False
+            with self._audit_lock:
+                self._audit_path = None
             self._active = watch_enabled(self.cfg)
             if not self._active:
                 return
+            self._audit_session()
             self._spawn_worker_locked()
+
+    # ------------------------------------------------------------------ audit
+    def _audit_session(self) -> None:
+        if self._audit_dir is None:
+            return
+        try:
+            provider = self._provider() or {}
+        except Exception:
+            provider = {}
+        terms = self.cfg.terms
+        self._audit(
+            "term_session",
+            run=self._run,
+            provider=str(getattr(terms, "ai_provider", "") or "auto"),
+            model=str(provider.get("model") or getattr(terms, "ai_model", "") or ""),
+            src_lang=str(getattr(self.cfg.mt, "source_lang", "") or "auto"),
+            dst_lang=str(getattr(self.cfg.mt, "target_lang", "") or "auto"),
+            source_mode=str(getattr(terms, "source_mode", "") or ""),
+            max_terms=int(getattr(terms, "ai_max_terms_per_sentence", 8) or 8),
+        )
+
+    def _audit(self, kind: str, **fields: Any) -> None:
+        """轻量 JSONL 审计：任何异常都不影响主链路，绝不写任何密钥。"""
+        directory = self._audit_dir
+        if directory is None:
+            return
+        try:
+            with self._audit_lock:
+                if self._audit_path is None:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    stamp = time.strftime("%Y%m%d-%H%M%S")
+                    self._audit_path = (
+                        directory / f"terms-audit-{stamp}-{uuid.uuid4().hex[:8]}.jsonl"
+                    )
+                record = {"kind": kind, "t": round(time.perf_counter(), 6), **fields}
+                with self._audit_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        except Exception:
+            pass
+
+    def _app_log(self, msg: str) -> None:
+        """向 logs/app.log 落一条脱敏摘要（同时兼容无控制台 / 控制台运行）。"""
+        line = f"[terms] {time.strftime('%H:%M:%S')} {msg}"
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+        if self._audit_dir is not None:
+            try:
+                path = self._audit_dir / "app.log"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except Exception:
+                pass
+
+    def _record_ai_error(
+        self,
+        exc: Exception,
+        *,
+        row_id: int = 0,
+        rev: int = 0,
+        provisional: bool = False,
+        from_job: bool = False,
+    ) -> float:
+        """失败分级处理：鉴权硬错熔断本场；瞬时错误阶梯退避 + 并发失败合并计数。
+
+        并发合并：4 个并行 worker 同批超时只算 1 次失败（首个失败置 wave，
+        其余仍在该 wave 内失败的不再累加；全部在途请求结束后 wave 复位）。
+        串行/单独失败每次正常计数，不受 1s 时间窗影响。
+        """
+        status: int | None = None
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            try:
+                raw_status = getattr(resp, "status_code", None)
+                status = int(raw_status) if raw_status is not None else None
+            except (TypeError, ValueError):
+                status = None
+        if status is None:
+            raw_status = getattr(exc, "status_code", None)
+            try:
+                status = int(raw_status) if raw_status is not None else None
+            except (TypeError, ValueError):
+                status = None
+        err_type = type(exc).__name__
+        msg = _safe_err_msg(exc)
+        now = self._clock()
+        backoff_s = 0.0
+        with self._lock:
+            suppressed = False
+            if from_job:
+                self._inflight_ai = max(0, self._inflight_ai - 1)
+                if self._coalesce_wave:
+                    suppressed = True
+                    if self._inflight_ai <= 0:
+                        self._coalesce_wave = False
+                elif self._inflight_ai > 0:
+                    self._coalesce_wave = True
+            if status in _AUTH_STATUS:
+                # 鉴权/配置硬错：本场直接熔断，不再盲重试
+                self._backoff_until = float("inf")
+                failures = self._failures
+            elif suppressed:
+                failures = self._failures
+            else:
+                self._failures += 1
+                failures = self._failures
+                for threshold, delay in _TRANSIENT_BACKOFF_STEPS:
+                    if failures >= threshold:
+                        backoff_s = delay
+                        break
+                if backoff_s > 0:
+                    self._backoff_until = max(self._backoff_until, now + backoff_s)
+        self._audit(
+            "term_call_err",
+            row_id=row_id,
+            rev=0 if provisional else rev,
+            provisional=provisional,
+            err_type=err_type,
+            status_code=status,
+            msg=msg,
+            failures=failures,
+            backoff_s=backoff_s,
+        )
+        if status in _AUTH_STATUS or backoff_s > 0:
+            self._app_log(
+                f"AI 抽取失败 status={status} type={err_type} failures={failures} "
+                f"backoff={backoff_s or '-'}s msg={msg}"
+            )
+        return backoff_s
 
     def _spawn_worker_locked(self) -> None:
         """调用方持有 self._lock：起一组新的并行 worker 线程。"""
@@ -410,9 +863,8 @@ class TermWatcher:
         with self._cv:
             self._q.clear()
             self._cv.notify_all()
-        with self._trans_cv:
+        with self._trans_lock:
             self._translations.clear()
-            self._trans_cv.notify_all()
         deadline = time.monotonic() + 0.05
         for t in threads:
             remaining = deadline - time.monotonic()
@@ -447,8 +899,6 @@ class TermWatcher:
         with self._cv:
             self._q.clear()
             self._cv.notify_all()
-        with self._trans_cv:
-            self._trans_cv.notify_all()
 
     # ------------------------------------------------------------------ inputs
     def _match_l1(self, text: str) -> tuple[list[TermItem], set[str], dict[str, list[str]]]:
@@ -500,14 +950,45 @@ class TermWatcher:
     def _cache_hits_locked(
         self, text: str, l1_keys: set[str], skip_keys: set[str] | None = None
     ) -> list[TermItem]:
-        """会话缓存：本场已经抽过的词在新句命中，立即复提（0ms）。调用方持锁。"""
+        """会话缓存：本场已经确认的词在新句命中，立即复提（0ms）。
+
+        改为**最长非重叠匹配**：即使缓存里同时存在「心肌」「梗死」「心肌梗死」，
+        新句里出现「心肌梗死」时只命中「心肌梗死」，不会再顺带吐出被包含的短词。
+        调用方持锁。
+        """
         skip = skip_keys or set()
-        hits: list[TermItem] = []
+        h = _collapse(text)
+        if not h:
+            return []
+        candidates: list[tuple[TermItem, list[tuple[int, int]]]] = []
         for key, cached in self._session_cache.items():
             if key in l1_keys or key in skip:
                 continue
-            if not _glossary._contains(text, cached.source):
+            spans = _find_surface_spans(h, cached.source)
+            if not spans:
                 continue
+            candidates.append((cached, spans))
+        if not candidates:
+            return []
+        candidates.sort(
+            key=lambda cs: (
+                0 if cs[0].origin == "glossary" else 1,
+                -len(_collapse(cs[0].source)),
+                cs[1][0][0],
+            )
+        )
+        occupied = [False] * len(h)
+        hits: list[TermItem] = []
+        for cached, spans in candidates:
+            if all(
+                all(occupied[i] for i in range(max(0, a), min(len(occupied), b)))
+                for a, b in spans
+                if b > a
+            ):
+                continue
+            for a, b in spans:
+                for i in range(max(0, a), min(len(occupied), b)):
+                    occupied[i] = True
             hits.append(TermItem(
                 key=cached.key,
                 source=cached.source,
@@ -531,6 +1012,7 @@ class TermWatcher:
         *,
         provisional: bool = False,
         seq: int = 0,
+        final_seq: int = 0,
     ) -> dict:
         session_keys = sorted({c.key for c in cache_hits})
         return {
@@ -540,6 +1022,7 @@ class TermWatcher:
             "rev": rev,
             "provisional": bool(provisional),
             "seq": int(seq),
+            "final_seq": int(final_seq),
             "already_matched": sorted(l1_keys),
             "session_known": session_keys,
             "known": sorted(set(l1_keys) | set(session_keys)),
@@ -589,17 +1072,20 @@ class TermWatcher:
             if len(self._latest_rev) > 400:
                 for k in list(self._latest_rev)[:200]:
                     self._latest_rev.pop(k, None)
-            self._final_rows.add(row_id)
-            if len(self._final_rows) > 400:
-                for k in list(self._final_rows)[:200]:
-                    self._final_rows.discard(k)
+            collapsed_len = len(_collapse(text))
+            self._final_len[row_id] = max(self._final_len.get(row_id, 0), collapsed_len)
+            self._final_seq[row_id] = self._final_seq.get(row_id, 0) + 1
+            self._note_row_text_locked(row_id, text, replace=True)
+            if len(self._final_len) > 400:
+                for k in list(self._final_len)[:200]:
+                    self._final_len.pop(k, None)
+                    self._final_seq.pop(k, None)
             self._partial_state.pop(row_id, None)
             self._partial_seq.pop(row_id, None)
             seen_before = self._row_seen.get(row_id, {})
             cache_hits = self._cache_hits_locked(text, l1_keys, set(seen_before))
-        all_items = items + cache_hits
-        if all_items:
-            with self._lock:
+            all_items = items + cache_hits
+            if all_items:
                 seen = self._row_seen.setdefault(row_id, {})
                 for item in all_items:
                     prev = seen.get(item.key)
@@ -615,7 +1101,10 @@ class TermWatcher:
                 if len(self._row_seen) > 400:
                     for k in list(self._row_seen)[:200]:
                         self._row_seen.pop(k, None)
-            self._emit(row_id, rev, True, all_items)
+            # 定稿收口：统一整行全量快照（长词吞并短词后，旧短词在两端自动消失）
+            snapshot, evicted = self._row_snapshot_locked(row_id)
+        if snapshot:
+            self._emit(row_id, rev, False, snapshot, evicted=evicted)
         # 定稿到达后，同句还没开跑的草稿任务直接作废，由定稿任务接管。
         self._drop_provisional_jobs(row_id)
         # L2 入队
@@ -636,13 +1125,14 @@ class TermWatcher:
             return
         if self.cfg.mode == "asr" and not self.cfg.terms.enable_in_asr_mode:
             return
-        stable = _partial_text(text)
+        stable = _partial_text(text, int(getattr(self.cfg.terms, "ai_min_chars_cjk", 0) or 0))
         if not stable:
             return
         now = self._clock()
         with self._lock:
-            if row_id in self._final_rows:
+            if len(stable) <= self._final_len.get(row_id, 0):
                 return
+            self._note_row_text_locked(row_id, text)
             state = self._partial_state.get(row_id)
             if state is None:
                 state = {
@@ -673,9 +1163,12 @@ class TermWatcher:
         if run_l1:
             items, l1_keys, l1_aliases = self._match_l1(stable)
             new_items: list[TermItem] = []
+            snapshot: list[TermItem] = []
+            evicted: list[str] = []
             with self._lock:
-                if row_id in self._final_rows:
+                if len(stable) <= self._final_len.get(row_id, 0):
                     return
+                self._note_row_text_locked(row_id, text)
                 seen = self._row_seen.setdefault(row_id, {})
                 upgraded: set[str] = set()
                 for item in items:
@@ -691,7 +1184,7 @@ class TermWatcher:
                     if item.origin == "glossary":
                         for alias_key in l1_aliases.get(item.key, ()):
                             seen.setdefault(alias_key, item)
-                    self._session_cache[item.key] = item
+                    # 草稿绝不写入 _session_cache：防未确认短词毒化整场缓存
                 hits = self._cache_hits_locked(stable, l1_keys, set(seen))
                 for hit in hits:
                     seen.setdefault(hit.key, hit)
@@ -704,15 +1197,17 @@ class TermWatcher:
                     state["l1_text"] = stable
                     state["l1_at"] = now
                     state["l1_keys"] = set(l1_keys)
-            if new_items:
-                self._emit(row_id, 0, True, new_items)
+                if new_items:
+                    snapshot, evicted = self._row_snapshot_locked(row_id)
+            if new_items and snapshot:
+                self._emit(row_id, 0, False, snapshot, evicted=evicted)
         # L2 草稿抽取
         if self.cfg.terms.source_mode not in ("ai", "hybrid"):
             return
         if not self._should_ai(stable):
             return
         with self._lock:
-            if row_id in self._final_rows:
+            if len(stable) <= self._final_len.get(row_id, 0):
                 return
             state = self._partial_state.get(row_id)
             if state is None:
@@ -745,20 +1240,26 @@ class TermWatcher:
             state["ai_text"] = stable
             state["ai_at"] = now
             job = self._build_job(
-                row_id, stable, 0, l1_keys, cache_hits, provisional=True, seq=seq
+                row_id,
+                stable,
+                0,
+                l1_keys,
+                cache_hits,
+                provisional=True,
+                seq=seq,
+                final_seq=self._final_seq.get(row_id, 0),
             )
         self._enqueue_job(job)
 
     def submit_translation(self, row_id: int, text: str) -> None:
         if not self._active or not (text or "").strip():
             return
-        with self._trans_cv:
+        with self._trans_lock:
             self._translations[row_id] = (text.strip(), self._clock())
             if len(self._translations) > 200:
                 oldest = sorted(self._translations, key=lambda k: self._translations[k][1])[:100]
                 for k in oldest:
                     self._translations.pop(k, None)
-            self._trans_cv.notify_all()
 
     # ------------------------------------------------------------------ helpers
     def _should_ai(self, text: str) -> bool:
@@ -910,9 +1411,60 @@ class TermWatcher:
         data = r.json()
         return str(data["choices"][0]["message"]["content"] or "")
 
-    def _emit(self, row_id: int, rev: int, merge: bool, items: list[TermItem]) -> None:
+    def _note_row_text_locked(
+        self, row_id: int, text: str, *, replace: bool = False
+    ) -> None:
+        """记录该行原文文本，供长词吞并判断用（有界 400 行）。
+
+        草稿取「最新最长」防止迟到短草稿回退；定稿是权威文本，直接替换
+        （即使定稿被改写得更短，也以定稿写法为准）。
+        """
+        h = _collapse(text)
+        if not h:
+            return
+        if replace or len(h) >= len(self._row_text.get(row_id, "")):
+            self._row_text[row_id] = h
+            if len(self._row_text) > 400:
+                for k in list(self._row_text)[:200]:
+                    self._row_text.pop(k, None)
+
+    def _row_snapshot_locked(self, row_id: int) -> tuple[list[TermItem], list[str]]:
+        """调用方持锁：跑行内长词吞并并返回整行保留词条（已从 seen 移除被吞并短词）。"""
+        seen = self._row_seen.get(row_id)
+        if not seen:
+            return [], []
+        text = self._row_text.get(row_id, "")
+        kept, evicted = _dedupe_subsumed(list(seen.values()), text)
+        if evicted:
+            ev = set(evicted)
+            for k in list(seen):
+                val = seen[k]
+                if getattr(val, "key", k) in ev:
+                    seen.pop(k, None)
+        return kept, evicted
+
+    def _emit(
+        self,
+        row_id: int,
+        rev: int,
+        merge: bool,
+        items: list[TermItem],
+        *,
+        evicted: list[str] | None = None,
+    ) -> None:
         if not self._active:
             return
+        self._audit(
+            "term_emit",
+            row_id=row_id,
+            rev=int(rev or 0),
+            merge=bool(merge),
+            items=[
+                [it.source, it.target, it.origin, bool(it.repeated)]
+                for it in items
+            ],
+            evicted=list(evicted or []),
+        )
         meta = {
             "run": self._run,
             "rev": int(rev or 0),
@@ -926,7 +1478,7 @@ class TermWatcher:
 
     def _current_translation(self, row_id: int) -> str:
         """只取已经到达的主译文；不等它，AI 与翻译并行跑。"""
-        with self._trans_cv:
+        with self._trans_lock:
             item = self._translations.get(row_id)
         return item[0] if item else ""
 
@@ -958,13 +1510,19 @@ class TermWatcher:
         if stop_evt.is_set():
             return
 
+        job_len = len(_collapse(text))
+        job_final_seq = int(job.get("final_seq") or 0)
+
         def stale() -> bool:
             with self._lock:
                 if provisional:
-                    # 同一句的草稿结果只按「定稿是否已接管」判过期：较新的草稿任务
-                    # 入队不应作废已在路上的旧草稿结果，否则每 0.75s 一次请求会互相
-                    # 顶掉，术语反而要等定稿才出现。
-                    return row_id in self._final_rows
+                    # 同一句的草稿结果按「之后是否已有新定稿接管」或「已定稿文本已覆盖当前长度」判过期：
+                    # 较新的草稿任务入队不作废已在路上的旧草稿；且同一 row_id 首段 final 后继续续写更长内容时，
+                    # 新的续写草稿不会被首段 final 永久屏蔽。
+                    return (
+                        self._final_seq.get(row_id, 0) > job_final_seq
+                        or job_len <= self._final_len.get(row_id, 0)
+                    )
                 return rev < self._latest_rev.get(row_id, rev)
 
         if stale():
@@ -983,50 +1541,95 @@ class TermWatcher:
             for k in cached:
                 if k not in session:
                     session.append(k)
+            # 本行已出现（含草稿）的词条也告知模型只作同义/去重提示，不写入全局会话缓存
+            for item in self._row_seen.get(row_id, {}).values():
+                if item.key not in session:
+                    session.append(item.key)
         messages = self._messages(text, dst_text, known, session)
+        with self._lock:
+            self._inflight_ai += 1
+        started = time.perf_counter()
         try:
             raw = self._call_ai(provider, messages)
-        except Exception:
-            with self._lock:
-                self._failures += 1
-                if self._failures >= 3:
-                    self._backoff_until = self._clock() + 30.0
-                    self._failures = 0
+        except Exception as exc:
+            self._record_ai_error(
+                exc,
+                row_id=row_id,
+                rev=rev,
+                provisional=provisional,
+                from_job=True,
+            )
             return
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
         with self._lock:
+            self._inflight_ai = max(0, self._inflight_ai - 1)
+            if self._inflight_ai <= 0:
+                self._coalesce_wave = False
             self._failures = 0
+            self._last_fail_at = -1e9
         if stop_evt.is_set() or job.get("run") != self._run or not self._active:
             return
         if stale():
             return
         parsed = _parse_json_terms(raw)
+        reasons: dict[str, int] = {}
+        deferred_tail = 0
         if not parsed:
+            raw_text = (raw or "").strip()
+            if raw_text and not (
+                '"terms"' in raw_text and re.search(r"\[\s*\]", raw_text)
+            ):
+                reasons["parse_rejected"] = 1
+            self._audit(
+                "term_call_ok",
+                row_id=row_id,
+                rev=0 if provisional else rev,
+                provisional=provisional,
+                elapsed_ms=elapsed_ms,
+                in_chars=len(text),
+                raw_count=0,
+                kept_count=0,
+                deferred_tail=0,
+                rejected_reasons=reasons,
+            )
             return
         terms_cfg = self.cfg.terms
         max_terms = int(terms_cfg.ai_max_terms_per_sentence)
+        dst_lang = str(getattr(self.cfg.mt, "target_lang", "") or "").strip()
         out: list[TermItem] = []
         out_keys: set[str] = set()
+        snapshot: list[TermItem] = []
+        evicted: list[str] = []
+        changed = False
         with self._lock:
             if provisional:
-                if row_id in self._final_rows:
+                if (
+                    self._final_seq.get(row_id, 0) > job_final_seq
+                    or job_len <= self._final_len.get(row_id, 0)
+                ):
                     return
             elif rev < self._latest_rev.get(row_id, rev):
                 return
+            self._note_row_text_locked(row_id, text, replace=not provisional)
             seen_row = self._row_seen.setdefault(row_id, {})
             for raw_item in parsed:
                 if len(out) >= max_terms:
                     break
                 src = str(raw_item.get("src") or raw_item.get("source") or "").strip()
-                dst = str(raw_item.get("dst") or raw_item.get("target") or "").strip() or src
                 if not src:
+                    reasons["empty_src"] = reasons.get("empty_src", 0) + 1
                     continue
-                resolved = _resolve_surface(text, src)
-                if not resolved:
-                    continue
-                src = resolved
                 category = str(raw_item.get("category") or "term").strip()
                 if category not in ("proper_noun", "term", "acronym"):
                     category = "term"
+                dst = str(raw_item.get("dst") or raw_item.get("target") or "").strip()
+                if not dst and category in ("proper_noun", "acronym"):
+                    dst = src
+                resolved = _resolve_surface(text, src)
+                if not resolved:
+                    reasons["not_in_source"] = reasons.get("not_in_source", 0) + 1
+                    continue
+                src = resolved
                 explain = str(raw_item.get("explain") or "").strip()[:24]
                 key = _term_key(src)
                 # L1 优先：同一 key 已由术语表命中时，保留 L1 译法
@@ -1034,27 +1637,44 @@ class TermWatcher:
                 if l1_item is not None and l1_item.origin == "glossary":
                     if not l1_item.explain and explain:
                         l1_item.explain = explain
-                        if l1_item.key not in out_keys:
-                            out.append(l1_item)
-                            out_keys.add(l1_item.key)
+                        changed = True
                     continue
                 if l1_item is not None:
                     # 已在会话缓存/本行出现过的词，不再重复发射。
                     continue
                 if not terms_cfg.ai_extract_proper_nouns and category == "proper_noun":
+                    reasons["flag_off"] = reasons.get("flag_off", 0) + 1
                     continue
                 if not terms_cfg.ai_extract_domain_terms and category in ("term", "acronym"):
+                    reasons["flag_off"] = reasons.get("flag_off", 0) + 1
                     continue
+                reason = _validate_term_item(src, dst, dst_lang, category, text=text)
+                if reason:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+                    continue
+                if provisional and _near_open_tail(text, src):
+                    deferred_tail += 1
+                    continue
+                raw_alt = raw_item.get("alt_dst")
+                alt_dst: list[str] = []
+                if isinstance(raw_alt, list):
+                    for alt in raw_alt[:3]:
+                        s = str(alt or "").strip()
+                        if s and s not in alt_dst:
+                            alt_dst.append(s)
+                elif isinstance(raw_alt, str) and raw_alt.strip():
+                    alt_dst.append(raw_alt.strip())
+                dst_candidates: list[str] = []
+                for cand in (dst, *alt_dst, src):
+                    if cand and cand not in dst_candidates:
+                        dst_candidates.append(cand)
                 dst_surfaces: list[str]
                 if dst_text:
-                    if _glossary._contains(dst_text, dst):
-                        dst_surfaces = [dst]
-                    elif _glossary._contains(dst_text, src):
-                        dst_surfaces = [src]
-                    else:
-                        dst_surfaces = []
+                    dst_surfaces = [
+                        cand for cand in dst_candidates if _glossary._contains(dst_text, cand)
+                    ]
                 else:
-                    dst_surfaces = [x for x in (dst, src) if x]
+                    dst_surfaces = dst_candidates
                 item = TermItem(
                     key=key,
                     source=src,
@@ -1070,22 +1690,49 @@ class TermWatcher:
                     out.append(item)
                     out_keys.add(key)
                 seen_row[key] = item
-                self._session_cache[key] = item
+                # 会话缓存在整行快照吞并之后统一写入（仅定稿 + 未被吞并的词）
             if len(self._row_seen) > 400:
                 for k in list(self._row_seen)[:200]:
                     self._row_seen.pop(k, None)
-        if out and not stop_evt.is_set() and job.get("run") == self._run and self._active:
-            self._emit(row_id, 0 if provisional else rev, True, out)
+            snapshot, evicted = self._row_snapshot_locked(row_id)
+            if not provisional:
+                evicted_set = set(evicted)
+                for item in snapshot:
+                    if item.origin == "ai" and item.key not in evicted_set:
+                        self._session_cache[item.key] = item
+        self._audit(
+            "term_call_ok",
+            row_id=row_id,
+            rev=0 if provisional else rev,
+            provisional=provisional,
+            elapsed_ms=elapsed_ms,
+            in_chars=len(text),
+            raw_count=len(parsed),
+            kept_count=len(out),
+            deferred_tail=deferred_tail,
+            rejected_reasons=reasons,
+        )
+        if (
+            snapshot
+            and (out or evicted or changed)
+            and not stop_evt.is_set()
+            and job.get("run") == self._run
+            and self._active
+        ):
+            self._emit(row_id, 0 if provisional else rev, False, snapshot, evicted=evicted)
 
 
 def probe_ai(cfg, text: str = "We discussed the Transformer KV Cache latency.") -> list[dict]:
     """设置页「测试术语抽取」用：同步调一次 AI 并返回解析后的原始条目。"""
     watcher = TermWatcher(cfg, lambda *_: None)
-    provider = watcher._provider()
-    if provider is None:
-        raise RuntimeError("AI 术语抽取未配置（请填写独立的 AI 密钥/地址/模型）")
-    raw = watcher._call_ai(provider, watcher._messages(text, "", []))
-    items = _parse_json_terms(raw)
-    if isinstance(items, dict):
-        items = items.get("terms") or []
-    return items if isinstance(items, list) else []
+    try:
+        provider = watcher._provider()
+        if provider is None:
+            raise RuntimeError("AI 术语抽取未配置（请填写独立的 AI 密钥/地址/模型）")
+        raw = watcher._call_ai(provider, watcher._messages(text, "", []))
+        items = _parse_json_terms(raw)
+        if isinstance(items, dict):
+            items = items.get("terms") or []
+        return items if isinstance(items, list) else []
+    finally:
+        watcher.stop()

@@ -68,13 +68,21 @@ def _feed(qapp, panel: ControlPanel, ov: O.Overlay, *events: Event) -> None:
 
 
 def test_en_caption_audit_gate_routing_and_isolation():
-    for provider in ("gemini_transcribe", "azure_mai_sdk", "qwen_cloud_asr", "google"):
+    for provider in ("azure_mai_sdk", "qwen_cloud_asr", "google"):
         for mt in ("deepseek", "tencent_mt"):
             c = _en_cfg(provider, src="en", dst="zh", mt=mt)
             assert caps.uses_live_caption_units(c) is True
             assert caps.uses_caption_en_audit(c) is True
             assert caps.uses_caption_zh_audit(c) is False
             assert caps.uses_reading_first_mai_zh(c) is False
+
+    # Gemini 走同传直通路径：旧句块英译中审计门控统一返回 False
+    for mt in ("deepseek", "tencent_mt"):
+        c = _en_cfg("gemini_transcribe", src="en", dst="zh", mt=mt)
+        assert caps.uses_direct_turn_interp(c) is True
+        assert caps.uses_live_caption_units(c) is False
+        assert caps.uses_caption_en_audit(c) is False
+        assert caps.uses_spoken_reading_groups(c) is False
 
     # 中译英与非目标路径严格隔离
     assert caps.uses_caption_en_audit(_en_cfg("azure_mai_sdk", src="zh", dst="en")) is False
@@ -146,7 +154,7 @@ def test_en_caption_final_zero_call_cache_promotion_and_partial_block_fill():
 
 
 def test_en_final_clears_stale_caption_backlog_and_pending():
-    cfg = _en_cfg("gemini_transcribe")
+    cfg = _en_cfg("azure_mai_sdk")
     eng = Engine(cfg, lambda _ev: None)
     eng._live_caption_done = False
 
@@ -238,7 +246,7 @@ def test_en_overlay_accepts_unsplittable_final_after_draft_and_converges_cleanly
 
 def test_en_draft_handoff_prevents_ellipsis_regression_and_short_preview_clobber(qapp):
     """T2：原文修订/定稿瞬间双窗口暂留完整旧译不闪白退回 …，且不被短流式预览顶掉。"""
-    cfg = _en_cfg("gemini_transcribe")
+    cfg = _en_cfg("azure_mai_sdk")
     panel, ov = _board(qapp, cfg)
     try:
         p1 = "Robotics and automation are transforming factories quickly."
@@ -299,73 +307,9 @@ def test_en_draft_handoff_prevents_ellipsis_regression_and_short_preview_clobber
         ov.close()
 
 
-def test_gemini_pause_long_multi_block_final_never_collapses_into_one_mega_block(qapp):
-    """复现 Gemini 暂停/定稿 5 块 800 字符全部润色改写场景：主队列按块并发收敛，双窗口保持 5 块不合并。"""
-    cfg = _en_cfg("gemini_transcribe")
-    events: list[Event] = []
-    eng = Engine(cfg, events.append)
-    calls: list[str] = []
-
-    class FakeMt:
-        name = "deepseek"
-        streaming = False
-        supports_context = True
-
-        def translate(self, text, context=None, terms=None):
-            calls.append(text)
-            return f"块译：{text[:18]}。"
-
-    eng._mt = FakeMt()
-    eng._live_caption_done = False
-
-    units = [
-        "The robotics and EV battery sector is growing rapidly. China used to not be part of that market.",
-        "Now they are a significant part of the drug pipeline. There is tremendous investment opportunity.",
-        "People are slightly bearish because consumers are cautious. In the US consumer spending drives growth.",
-        "If you visit Shenzhen right next to Hong Kong, people are optimistic. They see innovation nearby.",
-        "The question is when is the right timing to enter. Innovation globally is led by US and China.",
-    ]
-    full = " ".join(units)
-    assert len(live_caption_units(full, cfg)) == 5
-
-    # 模拟 SMART 定稿润色了全部 5 块（0 块命中缓存）
-    eng._book.get(4).source = full
-    eng._book.get(4).rev = 1
-    res = eng._resolve_en_caption_final(4, 4, 1, full, [])
-    assert res is not None and res[1] is False
-    assert len(calls) == 5
-    committed = [
-        e for e in events if e.meta.get("caption_only") and e.meta.get("caption_committed")
-    ]
-    assert [e.meta["caption_index"] for e in committed] == [0, 1, 2, 3, 4]
-
-    panel, ov = _board(qapp, cfg)
-    try:
-        seq = 1
-        panel.apply_event(Event("final", 4, full, meta={"rev": 1, "seq": seq, "vid": 1, "seg": 4}))
-        ov.apply_event(Event("final", 4, full, meta={"rev": 1, "seq": seq, "vid": 1, "seg": 4}))
-        for ev in committed:
-            seq += 1
-            ev.meta["seq"] = seq
-            panel.apply_event(ev)
-            ov.apply_event(ev)
-        seq += 1
-        whole_ev = Event("translation", 4, "整行合句终译，句数不等。", meta={
-            "rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": seq,
-            "cover_text": full, "seg": 4,
-        })
-        _feed(qapp, panel, ov, whole_ev)
-        assert len(ov._blocks[4]) == 5
-        assert len(panel._blocks[4]) == 5
-        assert all(not r.caption[3] and r.caption[2] != "…" for r in ov._blocks[4])
-    finally:
-        panel.close()
-        ov.close()
-
-
 def test_en_ui_guard_prevents_mega_block_collapse_even_without_committed_parts(qapp):
     """UI 兜底护栏：即使 5 块长段只收到合句整行 translation（无句块译文），也不得坍缩合并为 1 个巨块。"""
-    cfg = _en_cfg("gemini_transcribe")
+    cfg = _en_cfg("azure_mai_sdk")
     panel, ov = _board(qapp, cfg)
     try:
         units = [

@@ -1,5 +1,53 @@
 # DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-15）
 
+## 2026-12-15 · v0.5.0：新增专业术语模式，Gemini Transcribe 同传直通与 DeepSeek 顺句口译升级
+
+- **专业术语模式（第三种模式）**：主面板在「语音识别 / 同声传译」之外新增「专业术语」，不翻译整句，只逐条输出听到的专业术语和专有名词「原文 → 译名」，并可在字幕原文里行内高亮。语言选择与识别模式一致只选一个语种，输出方向沿用已记住的中英方向，整句翻译下拉自动禁用。
+- **独立「术语引擎」**：主面板新增术语引擎下拉，可选 DeepSeek（独立密钥）、LLM（跟随当前翻译配置）或自定义 OpenAI 兼容接口，切换不影响识别与翻译引擎；DeepSeek 使用独立端点和密钥，4 路并行抽取，不再等待主译文。
+- **术语抽取与显示**：L1 本地词表（UTF-8 CSV / JSON）即时命中，L2 AI 在说话过程中按稳定前缀提前抽取（默认每句最多 8 条，可在设置中调到 1–12）；提示词面向全行业、只收专业术语与专有名词，带质量门禁、防劈词与尾缓冲、最长非重叠缓存、长词吞并短残片和 `rev` 乱序保护；右侧伴随术语框 45 秒内同词跨行不重复刷屏；新增独立术语悬浮窗与「专业术语」设置页，悬浮窗右上角「专业术语」胶囊直达设置页；抽取摘要写 `logs/app.log`，明细写 `logs/terms-audit-*.jsonl`（不含密钥），鉴权失败熔断本场、瞬时错误分级退避。
+- **Gemini Transcribe Live 1 接入**：新增 Gemini 实时识别引擎（9 语种，VERBATIM / SMART 两种模式，自动多语种，支持自定义端点 / 代理），与 DeepSeek 等翻译器组成直通同传链路：连续音频直连、1 个识别回合对应 1 块字幕，配合旁路本地 VAD 发送 `audioStreamEnd`、软切回合、锚点重对齐与服务端自动 VAD 配置降级，解决连续演讲长时间不出 final、超过 600 字后停译死锁和整段粘连；同传中仍启用 DeepSeek 顺句解释器，定稿只译新增尾巴，不再整句重翻改写。
+- **DeepSeek 顺句口译**：首读译文锁定、只追加续译；识别服务修正阿拉伯数字时原位同步更新原文和译文；按语速与停顿在稳定意群提前试译；英文长句按半句续译并允许短尾修订；修复中译英跨段断词、顺句原文错位与双窗共享阅读分组问题，稳定悬浮窗阅读位置与换线超时。
+- **界面与升级**：术语悬浮窗标题与设置合并为右上灰色胶囊，与字幕条右上按钮一致；升级只替换程序文件，原有 `config.json` 与账号原样保留（新增配置项自动补默认值）。
+- 验证：全量单测 `pytest tests -q` 1522 passed / 2 xfailed（101.47s）；界面快速回归 39 项通过 38 / 跳过 1；安装包由 `release_github.py --build` 脱敏构建并校验后发布。
+
+## 2026-12-15 · 术语悬浮窗标题与设置合并为右上灰色胶囊，对齐字幕条右上按钮
+
+- 现象：右侧伴随术语悬浮窗的「专业术语」标题在左、设置齿轮是独立小按钮，和左侧字幕条右上角按钮不同；标题用高亮色/加粗，位置也与字幕条右上那一排不统一。
+- 改法：`ui/term_overlay.py` 将标题改成 `QPushButton`（图标 `app-settings` + 文案「专业术语」，沿用 `btn_settings` 属性别名以便兼容），点击直接打开专业术语设置；采用与左侧字幕条 `QPushButton#ovBtn` 完全一致的外观与位置：`color:#eaf1ff; background:rgba(255,255,255,0.14); border-radius:11px; padding:4px 10px; font-size:12px;`，hover `rgba(255,255,255,0.30)`；右缘距窗 `12px`、顶距 `8px`、高 `24px`，标题栏高度 `38px` 同步给内容区；复制提示「专业术语 · 已复制」临时变长时仍贴右且 1.2s 后恢复。
+- 验证：`tests/test_term_overlay.py` 更新头部回归（按钮类型、图标、几何位置、灰色胶囊样式、点击打开设置、复制提示对齐/恢复）；术语界面相关 34 passed；全量 `pytest tests -q` = 1522 passed, 2 xfailed（99.12s）；界面快速回归 39 项：通过 38、失败 0、跳过 1。未改真实 `config.json`，未打包发布。
+
+## 2026-12-15 · 恢复 Gemini+DeepSeek 顺句驱动（定稿不再重翻改写）+ 术语召回优化
+
+- 现象：① Gemini 连续直通链路中，定稿到达后 DeepSeek 会把整句重新翻译并覆盖已读译文（尤其定稿只比最后草稿多/改尾巴几个字时）；② 术语提示词收紧后模型频繁返回空数组，真正想看的专业术语、专有名词漏识别。
+- 根因：① 直通路径 `start()` 的 DeepSeek 顺句解释器条件里被加了 `and not direct_turn`，导致已读译文锁定、只译新增尾巴的顺句驱动全部失效，退回 `_direct_drafts` 整句重译；仅 `_direct_norm` 字符串完全相等才 0ms 晋升。② `_SYSTEM_PROMPT` 的「精准优先、宁准勿滥」+大段严禁清单让模型过度保守；另 `_validate_term_item` 对同语言方向的 `dst == src` 也一律判 `same_as_src`（例如英译英术语被误杀）。
+- 改法：
+  - `engine.py`：`start()` 改用 `_wants_spoken_interpreter()` / `_open_spoken_interpreter()`；Gemini 直通 + DeepSeek（`incremental` 且勾选顺句口译）**同样启用顺句解释器**。草稿/定稿恢复经 `mt/interpreting.py` 的已读前缀锁定与增量续译：定稿仅翻译 `ip.delta` 新增尾巴并按序追加，同文/仅标点差异 0ms 晋升、不调模型；直通连续路径补 `pause_until`（VAD soft_break 时）以保留 Offer 的停顿加速档位。`capabilities.py` 更新注释，明确直通 UI 不分块 ≠ 关闭顺句口译。
+  - `term_watch.py`：提示词改回「识别要全、译名要准」召回优先；按用户要求进一步放宽为**全行业适用**（明确不限于医学，覆盖金融/经济、科技/AI、工程/制造、能源/材料、法律、教育、文化/体育、商业/公共事务，补 量化宽松/久期/可转债、向量数据库/光刻机/联邦学习、不可抗力/竞业限制/公差/注塑成型、世界人工智能大会/巴黎协定/欧冠联赛/芯片法案 等示例及「行业不设限」原则，并增加金融+法律跨行业中英示例）；保留日常口语/泛词约束。`_validate_term_item` 同语言方向允许术语保留原词（跨语言仍拒 `dst==src`），`error` 不再误杀 `error rate`。
+  - 测试：`tests/test_gemini_direct_pipeline.py` 新增 `_wants_spoken_interpreter` 判定与「草稿→定稿只译新增尾巴并追加」回归；`tests/test_term_watch.py` 更新提示词断言（含跨行业示例齐备），新增同语言保留与 `error rate` 正向用例。
+- 验证：全量 `pytest tests -q` = **1522 passed, 2 xfailed**（96.67s）；`regress_all.py --quick`（临时 `ECHOBRIDGE_HOME`）= **39 项：通过 38，失败 0，跳过 1**。真实 DeepSeek 术语提示词小样本探针：医学演讲召回 电线漏电/冒火花/电流/住院死亡率/心肌梗死 及 鲁迅/安贞医院/北京紧急救援体系构建/心肌梗死注册研究/The Beatles；金融句召回 Federal Reserve/quantitative easing/10-year Treasury/duration/antitrust bill/non-compete clauses；科技句召回 光刻机/极紫外光刻/联邦学习/向量数据库/CUDA/内核；法律+制造句召回 不可抗力条款/竞业限制条款/注塑成型/公差/热处理/金相分析；体育+政策句召回 欧冠联赛/预期进球/高位逼抢/巴黎协定/NDC/芯片法案/晶圆厂。未跑真实 Gemini 5 分钟在线回放，未改真实 `config.json`，未打包发布。
+
+## 2026-12-15 · 术语输出报错与前缀重复修复：精准提示词 + 质量门禁 + 长词吞并 + 右侧去重 + 审计分级退避
+
+- 现象：中译英口译右侧术语框出现错误/错译词条（`心肌 → 心肌`、`梗死`、`心肌梗`、`门槛`、`生活方式`、`抢救`、`发作`、`心脏的肌肉`），且 `心肌` 与 `心肌梗死`、`猝死` 与 `心脏猝死` 同句/跨句重复刷屏；术语旁路失败时无审计日志可回溯。
+- 根因：中文草稿直调 `stable_prefix()` 固定 `t[:-2]` 把复合术语劈成半截；草稿未确认就写 `_session_cache` 且缓存命中无最长非重叠过滤，短词毒化整场并在后续句与长词同时命中；行内只按完全相等 key 去重，长词无法吞并短词；`rev=0` 草稿可覆盖已定稿行；提示词「尽量找全」+ 机械摘抄主译文动词变形；无 dst 校验/异常 JSON 抢救不设门槛；右侧 `compact_stream` 无跨行同词冷却；瞬时失败 3 次直接 30s 停摆，鉴权错反复盲试且无落盘日志。
+- 改法：
+  - `src/echobridge/term_watch.py`：`_partial_text()` 中文优先退到句内标点、否则保留末尾 4 字安全尾缓冲（ICU 词边界对齐）、拉丁保留末尾 2 词；新增 `_near_open_tail()` 草稿尾边缘暂缓（CJK <3 字 / 拉丁 <2 词）；新增 `_find_surface_spans()` / `_dedupe_subsumed()` 区间占用长词吞并短词，统一整行全量快照 `merge=False` 发射（含 `evicted`）；草稿不写 `_session_cache`，定稿快照去重后才写且不写被吞并短词，吞并后修订 `row_seen`；`_cache_hits_locked()` 改最长非重叠匹配；新增 `_validate_term_item()` 质量/安全门禁（空 dst 不回退、同词拒收、zh/en 语种一致性、长度/换行/JSON/报错词、泛词与残词黑名单、3 字句尾截断拦截）；`_parse_json_terms()` 仅认 `"terms"` 结构并过滤 error/code/status 对象；重写 `_SYSTEM_PROMPT`（宁准勿滥、禁用日常词/动词、标准词典译法示例、session_known 复合词放行、中译英示例）；`terms-audit-*.jsonl` 记录 session/call_ok/call_err/emit（脱敏不含密钥）并摘要写 `logs/app.log`；失败分级：401/403/404 熔断本场，瞬时错误 2/4/6 次 → 3/10/25s，4 worker 并发失败 wave 合并计数；草稿节流 0.75→0.85s。
+  - `config.py`：`TermsConfig.panel_dedup_window_s: int = 45` 及清洗范围 0–600。
+  - `ui/term_overlay.py`：修复 `last_rev>0` 时丢弃迟到 `rev=0`；`compact_stream` 下按 `panel_dedup_window_s` 做跨行同词去重、更长复合词抑制近邻短残片，并移除紧邻前一行 `<5s` 的孤立残词行；同句自身更新不受限。
+  - `ui/overlay.py`、`ui/panel.py`：补齐 `last_rev>0` 丢弃迟到 `rev=0` 保护。
+  - `engine.py`：`TermWatcher` 传入 `audit_dir=LOG_DIR` 开启术语审计。
+- 测试：`tests/test_term_watch.py`、`tests/test_term_overlay.py`、`tests/test_overlay_terms.py`、`tests/test_config_terms.py` 新增/更新防劈词、尾暂缓、长词吞并（含独立反例）、缓存防投毒与最长非重叠、质量门禁/异常 JSON、`rev=0` 乱序、`compact_stream` 冷却/残词清理、审计与分级退避/并发合并/鉴权熔断共 11 项；全量 `PYTHONPATH=src .venv/Scripts/python.exe -m pytest tests -q`：**1521 passed, 2 xfailed**（96.68s）；界面快速回归 `tools/regress_all.py --quick`（临时 `ECHOBRIDGE_HOME`）：**39 项：通过 38，失败 0，跳过 1**。未做真实 5 分钟在线回放（避免占用模型额度/干扰正在运行的场次），未改真实 `config.json`，未打包或发布。
+
+## 2026-12-15 · Gemini 直通同传分段修复：软切回合 + 旁路 Hybrid VAD + 解除 600 字停译死锁
+
+- 现象：Gemini 直通（`mode=interp` + `gemini_transcribe` + 有效翻译器）落地后首字和草稿提速，但连续访谈/演讲 68 秒内服务端 0 次 `final`，原文单行涨破 600 字符；超过 `PROVISIONAL_MAX_CHARS=600` 后草稿截回同一前缀命中「内容没变」早退，29 秒零译文更新；563 字 12 句问答跨两个说话人粘成同一块。
+- 根因：上游 `continuous_audio=True` 绕过本地 VAD、未发 `audioStreamEnd`，`setup` 未收紧服务端自动 VAD；中游引擎只等服务端 `final` 换段；草稿 600 字截断造成永久停译；下游 UI 硬锁 1 回合 = 1 块，大段只能缩字/裁切。
+- 改法：
+  - `asr/gemini_transcribe.py` 新增动态语种判定、中英句界候选（复用 `subtitle.ABBREV` + `open_tail`，跳过缩写/小数/假句号，中文超长无句号退到安全逗号且不劈悬空连词）、骨架锚点无回退重对齐、双包骨架稳定确认与 20 字符尾缓冲；VERBATIM 在 `interim` 上把已稳定的 1–2 句软切成回合（`_turns`），`_current_text()` 候切点成型即锁定展示长度（0 次视觉回缩，草稿与软切段同文 → 0ms 晋升）；服务端 final 到达按锚点剥离已软切前缀（兼容只回尾巴的 final），突发多句 final 按 1–2 句拆段（SMART 同样生效）；`_stall_reconnect`/`result()`/`take_final()` 统一只取未消费尾巴并清软切状态；`setup` 加入 `realtimeInputConfig.automaticActivityDetection`（HIGH / 500ms），服务端以 `INVALID_ARGUMENT`（含 error.status 识别）/1007/1008 拒绝时自动置 `_vad_config_disabled` 并以默认 setup 重连。
+  - `engine.py` `_process_continuous()` 增加旁路只读 `self._vad.process()`（不拦截上行）：`has_open_interim()` 为真且距上次 ≥1.5s 时，本地判停或段龄 ≥6s 遇句末短气口则调用 `notify_speech_end()` 发官方 `audioStreamEnd`，不本地强切；`_maybe_provisional()` 直通草稿上限提到 1200 字（与 `max_tokens=1200` 对齐），超上限仍同文时催 `notify_speech_end()` 防假死。
+  - 测试：更新受行为变化影响的旧断言；新增软切边界/缩写护栏/中文逗号兜底/锚点重对齐/563 字 12 句样本拆 6 段零回缩零重漏、SMART 多句拆分、VAD 配置降级重连、假死重连不重放、旁路 VAD 防误触与冷却、引擎 0ms 晋升与 1200 上限共 11 项。
+- 验证：全量 `pytest tests -q` 1510 passed, 2 xfailed（93.09s）。在线探针：`gemini-transcribe-live-1` 带 `realtimeInputConfig` 握手返回 `setupComplete`（支持，无需降级）；40s 英文演讲原速回放（`eng 礼来制药.mp4` 5–45s，`--no-mt --lang=en`）产 8 个独立段（6.57s/10.69s/16.21s/21.51s/25.87s/35.15s/35.45s/42.08s），drain_ok=True。未打包或发布，真实 `config.json` 未改动。
+
 ## 2026-12-15 · 术语悬浮窗精简标题与按钮，设置按钮直达专业术语页
 
 - 伴随术语悬浮窗标题由「专业术语 · 行位同步」改为「专业术语」，去掉「钉」「清」两个按钮，右上角只保留设置按钮；`clear()` 仍供程序内部清空会话使用。

@@ -209,25 +209,33 @@ class TermPreview(QWidget):
         lay.addWidget(self.right, 2)
         self.refresh(None)
 
-    def refresh(self, terms) -> None:
+    def refresh(self, terms, *, dst_bold: bool = False) -> None:
+        from ..config import TermsConfig, _color_or
+
         self._terms = terms
         if terms is None:
-            from ..config import TermsConfig
             terms = TermsConfig()
+        defaults = TermsConfig()
         items = [dict(x) for x in self.SAMPLE_ITEMS]
+        display_mode = str(getattr(terms, "display_mode", "both") or "off")
+        show_inline = display_mode in ("inline", "both")
         self.src_label.setText(self.SAMPLE_SRC)
         self.dst_label.setText(self.SAMPLE_DST)
-        self.src_label.set_highlights(spans_for_text(self.SAMPLE_SRC, items, "src", terms))
-        self.dst_label.set_highlights(spans_for_text(self.SAMPLE_DST, items, "dst", terms))
+        self.src_label.set_highlights(
+            spans_for_text(self.SAMPLE_SRC, items, "src", terms) if show_inline else ()
+        )
+        self.dst_label.set_highlights(
+            spans_for_text(self.SAMPLE_DST, items, "dst", terms) if show_inline else ()
+        )
         f_src = QFont(self.src_label.font()); f_src.setPixelSize(14)
-        f_dst = QFont(self.dst_label.font()); f_dst.setPixelSize(17); f_dst.setBold(False)
+        f_dst = QFont(self.dst_label.font()); f_dst.setPixelSize(17); f_dst.setBold(bool(dst_bold))
         self.src_label.setFont(f_src)
         self.dst_label.setFont(f_dst)
         self.src_label.setStyleSheet("color:#aeb9c9;")
         self.dst_label.setStyleSheet("color:#ffffff;")
-        show_panel = str(getattr(terms, "display_mode", "both")) in ("panel", "both")
-        color = getattr(terms, "highlight_color", "#FF6B6B") or "#FF6B6B"
-        panel_color = str(getattr(terms, "panel_color", "") or "").strip() or color
+        show_panel = display_mode in ("panel", "both")
+        color = _color_or(getattr(terms, "highlight_color", ""), defaults.highlight_color)
+        panel_color = _color_or(getattr(terms, "panel_color", ""), "", allow_empty=True) or color
         px = max(12, min(40, int(getattr(terms, "panel_font_px", 17) or 17)))
         bold = bool(getattr(terms, "panel_bold", True))
         explain = bool(getattr(terms, "panel_show_explain", False))

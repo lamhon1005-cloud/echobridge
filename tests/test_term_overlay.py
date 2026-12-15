@@ -205,12 +205,100 @@ def test_header_is_plain_and_pin_clear_buttons_removed(qapp):
         assert not hasattr(to, "btn_clear")
         to.resize(300, 200)
         to._layout_frame()
-        # 只保留右上角设置按钮，且点击会请求打开设置
-        assert to.btn_settings.geometry().right() <= to.width()
+        # 标题与设置合并为右上角灰色胶囊按钮：与左侧字幕框右上按钮同款字体/位置
+        from PySide6.QtWidgets import QPushButton
+        assert isinstance(to.header, QPushButton)
+        assert to.btn_settings is to.header
+        assert not to.header.icon().isNull()
+        assert to.header.y() == 8 and to.header.height() == 24
+        assert to.header.x() + to.header.width() == to.width() - 12
+        css = to.frame.styleSheet()
+        assert "#termHeader{color:#eaf1ff;background:rgba(255,255,255,0.14);" in css
+        assert "border-radius:11px;padding:4px 10px;font-size:12px;" in css
+        assert "#termHeader:hover{background:rgba(255,255,255,0.30);}" in css
         fired: list[bool] = []
         to.settingsRequested.connect(lambda: fired.append(True))
         to.btn_settings.click()
         qapp.processEvents()
         assert fired == [True]
+        # 复制提示临时改文案后仍贴右对齐，超时恢复标题
+        to.apply_event(_terms(1, [_item("CAD", "冠心病")]))
+        to._copy_seg(1)
+        assert "已复制" in to.header.text()
+        assert to.header.x() + to.header.width() == to.width() - 12
+        to._reset_header_text()
+        assert to.header.text() == "专业术语"
+        assert to.header.x() + to.header.width() == to.width() - 12
+    finally:
+        to.close()
+
+
+def test_term_overlay_rejects_late_zero_rev_draft_after_final(qapp):
+    to = _make(qapp)
+    try:
+        to.apply_event(_terms(10, [_item("Alpha", "甲")], merge=False, rev=1))
+        qapp.processEvents()
+        assert set(to._items[10]) == {"alpha"}
+        # 已定稿行迟到的 rev=0 草稿必须被丢弃
+        to.apply_event(_terms(10, [_item("Beta", "乙")], merge=False, rev=0))
+        qapp.processEvents()
+        assert set(to._items[10]) == {"alpha"}
+        # 同 rev / 更高 rev 仍可更新（AI 后到的最终快照）
+        to.apply_event(_terms(10, [_item("Alpha", "甲"), _item("Beta", "乙")], merge=False, rev=1))
+        assert set(to._items[10]) == {"alpha", "beta"}
+        to.apply_event(_terms(10, [_item("Gamma", "丙")], merge=False, rev=2))
+        assert set(to._items[10]) == {"gamma"}
+    finally:
+        to.close()
+
+
+def test_compact_stream_cross_row_dedup_and_fragment_cleanup(qapp):
+    from echobridge.config import AppConfig
+
+    cfg = AppConfig()
+    cfg.mode = "interp"
+    cfg.terms.display_mode = "panel"
+    cfg.terms.panel_visibility = "always"
+    cfg.terms.panel_scroll_policy = "compact_stream"
+    cfg.terms.panel_dedup_window_s = 45
+    cfg.terms.panel_width = 300
+    cfg.terms.panel_font_px = 16
+    cfg.ui.motion = "off"
+    to = TermOverlay(cfg)
+    to.resize(300, 360)
+    to.show()
+    qapp.processEvents()
+    try:
+        # 45 秒内连续 5 句同一术语：右侧框体只展示 1 次
+        for seg in range(1, 6):
+            to.apply_event(_terms(seg, [_item("心肌梗死", "myocardial infarction")], rev=1))
+        qapp.processEvents()
+        assert list(to._items) == [1]
+        assert set(to._rows) == {1}
+        # 同一行自己的更新/改写不受冷却窗限制
+        to.apply_event(_terms(1, [_item("心肌梗死", "myocardial infarct")], rev=2))
+        assert to._items[1]["心肌梗死"]["target"] == "myocardial infarct"
+        # 已展示更长复合词后，紧邻行的孤立残片短词在右侧框体被抑制
+        to.apply_event(_terms(6, [_item("心肌", "myocardium")], rev=1))
+        qapp.processEvents()
+        assert 6 not in to._items and 6 not in to._rows
+
+        # 紧邻前一行只剩 1 条被新长词包含的短词（<5s）→ 温和移除该残词行
+        to.clear()
+        to.resize(300, 360)
+        to.show()
+        to.apply_event(_terms(10, [_item("心肌", "myocardium")], rev=1))
+        qapp.processEvents()
+        assert 10 in to._items
+        to.apply_event(_terms(11, [_item("心肌梗死", "myocardial infarction")], rev=1))
+        qapp.processEvents()
+        assert 10 not in to._items and 10 not in to._rows
+        assert 11 in to._items
+        # 冷却窗关闭（0）时不做跨行去重
+        cfg.terms.panel_dedup_window_s = 0
+        to.clear()
+        to.apply_event(_terms(20, [_item("Alpha", "甲")], rev=1))
+        to.apply_event(_terms(21, [_item("Alpha", "甲")], rev=1))
+        assert set(to._items) == {20, 21}
     finally:
         to.close()

@@ -117,6 +117,7 @@ class Application:
         self.overlay.langSwapRequested.connect(self._swap_language)
         self.overlay.settingsRequested.connect(self.open_settings)
         self.overlay.termDisplayRequested.connect(self._open_terms_settings)
+        self.overlay.termsDisplayModeChanged.connect(self._on_terms_display_mode_changed)
         self.term_overlay.settingsRequested.connect(self._open_terms_settings)
         self.panel.sourceChanged.connect(self._on_mode)
         self.panel.deviceChanged.connect(self._on_mode)
@@ -321,8 +322,12 @@ class Application:
 
             if not terms_ready(self.cfg):
                 self.panel._refresh_hint()
+                hint = (
+                    self.panel.lab_engine.text().strip()
+                    or "请先在设置 → 专业术语中配置术语表或 AI 密钥。"
+                )
                 self.panel.empty.setStyleSheet("color:#a22c38;")
-                self.panel.empty.setText("⚠ " + self.panel.lab_hint.text())
+                self.panel.empty.setText("⚠ " + hint)
                 self.panel.empty.show()
                 return
         continuing = self.paused
@@ -389,6 +394,11 @@ class Application:
             return
         self.term_overlay.apply_settings()
         self.term_overlay.sync_visibility()
+
+    def _on_terms_display_mode_changed(self, _mode: str = "") -> None:
+        self._sync_term_overlay()
+        if self._engine is not None:
+            self._engine.reload_terms_config()
 
     def _swap_language(self) -> None:
         """字幕条上的「中 → 英」：互换语向，面板下拉跟着变。"""
@@ -632,6 +642,7 @@ class Application:
 
     def _on_settings_saved(self) -> None:
         self.panel.refresh_engine_hint()
+        self.panel.apply_terms_style()
         # `apply_ui_settings()` 内部会把按钮文案（同传/识别、中→英）一起对齐
         self.overlay.apply_ui_settings()
         self.overlay.apply_terms_settings()

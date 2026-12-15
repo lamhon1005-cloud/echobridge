@@ -577,6 +577,18 @@ def t_ui_overlay_matches_stream(ctx):
     pd = [norm(b.dst.text()) for b in p._flat]
     od = [norm(r.dst.text()) for r in ov._flat]
 
+    from echobridge.capabilities import uses_direct_turn_interp
+    if uses_direct_turn_interp(p.cfg):
+        # Gemini 同传直通：1 个 ASR 回合 = 1 块（原文 + 译文），双窗必须同样整块。
+        eq(len(ps), 1, f"直通路径主面板应 1 块，实际 {len(ps)}：{ps}")
+        eq(len(os_), 1, f"直通路径字幕条应 1 块，实际 {len(os_)}：{os_}")
+        eq(ps, os_, f"两边原文块不一致\n面板 {ps}\n字幕 {os_}")
+        eq(pd, od, f"两边译文块不一致\n面板 {pd}\n字幕 {od}")
+        eq(ps[0], norm(whole), "整块应保持 1 个回合的原文全文")
+        p.clear_stream()
+        p.cfg.azure.language = prev_azure_lang
+        ov.deleteLater()
+        return "直通路径两边各 1 块，整回合一致"
     # 英文本两句一块：3 句 → 2 块（首块两句）。块数不是重点，
     # **两个视图必须一样**才是这条用例的意义。
     expect = -(-3 // p._block_sentences())
@@ -987,6 +999,7 @@ def t_ui_overlay(ctx):
     # 屏幕高度就不够了。这条用例测的是"字号/高度"逻辑，不是用户布局，先归位
     cfg.ui.overlay_bottom_margin = 120
     cfg.mode = "interp"
+    cfg.ui.overlay_width = 1536
     ov.apply_ui_settings()
     # offscreen 平台的 screen_h 只有 800，max_h 会被算成 336；真实机器 1080 时是 453。
     # 这条用例测的是"字号/高度"逻辑，不该被虚拟屏幕尺寸带偏——按真实屏幕重算上限。

@@ -674,7 +674,7 @@ def test_overlay_draft_color_matches_final_and_curtain_defaults():
 
     assert theme.OVERLAY_DRAFT == theme.OVERLAY_DST == "#ffffff"
     assert AppConfig().ui.motion == "soft"
-    assert AppConfig().ui.motion_ms == 720
+    assert AppConfig().ui.motion_ms == 450
 
     qapp = QApplication.instance() or QApplication([])
     cfg = AppConfig()
@@ -715,7 +715,7 @@ def test_overlay_draft_color_matches_final_and_curtain_defaults():
         overlay._flush_layout()
         qapp.processEvents()
         assert overlay._wipe_busy
-        assert overlay._wipe_anim.duration() == 720
+        assert overlay._wipe_anim.duration() == 450
         assert not hasattr(overlay, "_curtain_fade")
         animation = overlay._wipe_anim
         outgoing = [row.dst.text() for row in overlay._wipe_clones]

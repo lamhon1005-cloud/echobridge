@@ -124,3 +124,4 @@ def test_terms_defaults():
     assert t.panel_color == ""
     assert t.panel_show_explain is False
     assert t.panel_max_rows == 200
+    assert t.panel_dedup_window_s == 45

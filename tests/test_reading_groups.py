@@ -61,11 +61,12 @@ def _flush(panel, overlay, qapp):
 
 # ------------------------------------------------------------------ 1. 开关与组合隔离
 def test_scope_gate_and_fallback_env(monkeypatch):
+    # Gemini 同传已走 1 对 1 直通路径：旧阅读分组门控一律关闭
     cfg = _cfg("zh", "en")
-    assert uses_spoken_reading_groups(cfg)
+    assert not uses_spoken_reading_groups(cfg)
 
     cfg_en = _cfg("en", "zh")
-    assert uses_spoken_reading_groups(cfg_en)
+    assert not uses_spoken_reading_groups(cfg_en)
 
     # 非目标模式/组合沿用原路径
     cfg_asr = _cfg("zh", "en")
@@ -116,114 +117,6 @@ def test_bidirectional_natural_continuation_rules(prev, add, expected_new):
 
 
 # ------------------------------------------------------------------ 3. 翻译切点滞后不迁移原文（双向双窗）
-def test_late_mt_breaks_never_move_displayed_source_zh_en(qapp):
-    panel, overlay = _both(qapp, "zh", "en", motion="off")
-    try:
-        s1 = "十多年前我也是普通医生，奔波在临床第一线，"
-        s2 = s1 + "抢救了很多病人。"
-        s3 = s2 + "我们现在讨论新方案。"
-        t1 = "Over ten years ago I worked on the clinical front line,"
-        t2 = t1 + " saving many patients."
-        t3 = t2 + " Now let's discuss the new plan."
-
-        for v in (panel, overlay):
-            v.apply_event(Event("partial", 1, s1, meta={"vid": 1, "spoken_source": s1}))
-            v.apply_event(Event("partial", 1, s2, meta={"vid": 2, "spoken_source": s2}))
-        _flush(panel, overlay, qapp)
-
-        # s2 已经在第 0 组完整显示
-        assert len(panel._blocks[1]) == 1 and len(overlay._blocks[1]) == 1
-        gid0_p = panel._blocks[1][0].group_key
-        gid0_o = overlay._blocks[1][0].group_key
-        assert gid0_p == gid0_o is not None
-        assert "抢救了很多病人。" in panel._blocks[1][0].src.text().replace("\n", "")
-        assert "抢救了很多病人。" in overlay._blocks[1][0].caption[0]
-
-        # 此时迟来的译文带回落入第 0 组内部的切点 (len(s1), len(t1))，绝不能把后半句抽走！
-        for v in (panel, overlay):
-            v.apply_event(Event("draft_translation", 1, t2, meta={
-                "seq": 1, "cover_text": s2, "spoken_breaks": ((len(s1), len(t1)),),
-            }))
-        _flush(panel, overlay, qapp)
-
-        assert len(panel._blocks[1]) == 1 and len(overlay._blocks[1]) == 1
-        assert panel._blocks[1][0].group_key == gid0_p
-        assert overlay._blocks[1][0].group_key == gid0_o
-        assert panel._blocks[1][0].src.text().replace("\n", "") == s2
-        assert overlay._blocks[1][0].caption[0] == s2
-        assert panel._blocks[1][0].dst.text().replace("\n", " ").strip() == t2
-        assert overlay._blocks[1][0].caption[2] == t2
-
-        # 随后收到 C（在完整句末后新增），从新增处另起第 1 组，第 0 组纹丝不动
-        for v in (panel, overlay):
-            v.apply_event(Event("final", 1, s3, meta={"vid": 3, "rev": 1, "spoken_source": s3}))
-            v.apply_event(Event("translation", 1, t3, meta={
-                "seq": 2, "rev": 1, "cover_text": s3,
-                "spoken_breaks": ((len(s1), len(t1)), (len(s2), len(t2))),
-            }))
-        _flush(panel, overlay, qapp)
-
-        assert len(panel._blocks[1]) == 2 and len(overlay._blocks[1]) == 2
-        assert panel._blocks[1][0].src.text().replace("\n", "") == s2
-        assert panel._blocks[1][1].src.text().replace("\n", "") == "我们现在讨论新方案。"
-        assert overlay._blocks[1][0].caption[0] == s2
-        assert overlay._blocks[1][1].caption[0] == "我们现在讨论新方案。"
-        assert overlay._blocks[1][0].caption[2] == t2
-        assert overlay._blocks[1][1].caption[2] == "Now let's discuss the new plan."
-    finally:
-        panel.close()
-        overlay.close()
-
-
-def test_late_mt_breaks_never_move_displayed_source_en_zh(qapp):
-    panel, overlay = _both(qapp, "en", "zh", motion="off")
-    try:
-        # 场景 1：首包内含完整句号，到达时即清晰分成 2 组，且 "Are we just not" + "patient enough?" 顺接在第 2 组内
-        a = "Markets seemed unimpressed."
-        b = "Are we just not"
-        b_full = "Are we just not patient enough?"
-        s1 = a + " " + b
-        s2 = a + " " + b_full
-        for v in (panel, overlay):
-            v.apply_event(Event("partial", 1, s1, meta={"vid": 1, "spoken_source": s1}))
-            v.apply_event(Event("partial", 1, s2, meta={"vid": 2, "spoken_source": s2}))
-        _flush(panel, overlay, qapp)
-
-        assert len(panel._blocks[1]) == 2 and len(overlay._blocks[1]) == 2
-        t_full = "市场似乎无动于衷。难道我们只是不够耐心吗？"
-        cut_src = len(a)
-        cut_dst = len("市场似乎无动于衷。")
-        for v in (panel, overlay):
-            v.apply_event(Event("draft_translation", 1, t_full, meta={
-                "seq": 1, "cover_text": s2, "spoken_breaks": ((cut_src, cut_dst),),
-            }))
-        _flush(panel, overlay, qapp)
-
-        assert len(panel._blocks[1]) == 2 and len(overlay._blocks[1]) == 2
-        assert overlay._blocks[1][0].caption[0] == a
-        assert overlay._blocks[1][0].caption[2] == "市场似乎无动于衷。"
-        assert overlay._blocks[1][1].caption[0] == b_full
-        assert overlay._blocks[1][1].caption[2] == "难道我们只是不够耐心吗？"
-
-        # 场景 2：同一组内部（逗号衔接）收到迟到切点，不拆分、不迁移，两个译文片段合并到同一组内
-        c1 = "Markets seemed unimpressed, and are we just not"
-        c2 = c1 + " patient enough?"
-        for v in (panel, overlay):
-            v.apply_event(Event("partial", 2, c1, meta={"vid": 1, "spoken_source": c1}))
-            v.apply_event(Event("partial", 2, c2, meta={"vid": 2, "spoken_source": c2}))
-            v.apply_event(Event("draft_translation", 2, t_full, meta={
-                "seq": 1, "cover_text": c2, "spoken_breaks": ((len("Markets seemed unimpressed,"), cut_dst),),
-            }))
-        _flush(panel, overlay, qapp)
-        assert len(panel._blocks[2]) == 1 and len(overlay._blocks[2]) == 1
-        assert overlay._blocks[2][0].caption[0] == c2
-        assert overlay._blocks[2][0].caption[2] == t_full
-    finally:
-        panel.close()
-        overlay.close()
-
-
-# ------------------------------------------------------------------ 4. 跨组译文完整性、不确定对齐、重放与重复
 def test_cross_group_translation_and_uncertain_alignment():
     store = ReadingGroupStore()
     store.note_source(1, "First complete sentence here.")
@@ -318,67 +211,6 @@ def test_retraction_and_recovery_reuses_group_and_logs_reason():
     assert store.display(1)[0].source == "今天我们重点讨论北京的会议安排"
 
 
-def test_negation_and_number_revision_and_stale_event_guard(qapp):
-    panel, overlay = _both(qapp, "zh", "en", motion="off")
-    try:
-        for v in (panel, overlay):
-            v.apply_event(Event("partial", 1, "预算并不是50万。", meta={"vid": 1, "spoken_source": "预算并不是50万。"}))
-            v.apply_event(Event("draft_translation", 1, "The budget is not 500,000.", meta={
-                "seq": 1, "cover_text": "预算并不是50万。", "spoken_breaks": (),
-            }))
-        _flush(panel, overlay, qapp)
-
-        # 数字定点修订 + 新句追加
-        for v in (panel, overlay):
-            v.apply_event(Event("partial", 1, "预算并不是15万。我们再核实。", meta={
-                "vid": 2,
-                "spoken_source": "预算并不是15万。我们再核实。",
-                "spoken_numbers": ("The budget is not 500,000.", "The budget is not 150,000.", ()),
-            }))
-            # 迟到旧包不能覆盖新包
-            v.apply_event(Event("draft_translation", 1, "The budget is not 500,000.", meta={
-                "seq": 0, "cover_text": "预算并不是50万。", "spoken_breaks": (),
-            }))
-        _flush(panel, overlay, qapp)
-
-        assert len(panel._blocks[1]) == 2 and len(overlay._blocks[1]) == 2
-        assert panel._blocks[1][0].src.text().replace("\n", "") == "预算并不是15万。"
-        assert overlay._blocks[1][0].caption[2] == "The budget is not 150,000."
-    finally:
-        panel.close()
-        overlay.close()
-
-
-def test_late_final_across_segments_and_reconnect_isolation(qapp):
-    panel, overlay = _both(qapp, "zh", "en", motion="off")
-    try:
-        for v in (panel, overlay):
-            v.apply_event(Event("final", 1, "第一段已经说完。", meta={"vid": 1, "rev": 1, "spoken_source": "第一段已经说完。"}))
-            v.apply_event(Event("partial", 2, "第二段紧接着开始。", meta={"vid": 1, "spoken_source": "第二段紧接着开始。"}))
-            # 第一段迟到终译独立到达，不影响第二段
-            v.apply_event(Event("translation", 1, "The first segment has finished.", meta={
-                "seq": 1, "rev": 1, "cover_text": "第一段已经说完。", "spoken_breaks": (),
-            }))
-        _flush(panel, overlay, qapp)
-
-        assert overlay._blocks[1][0].caption[2] == "The first segment has finished."
-        assert overlay._blocks[2][0].caption[0] == "第二段紧接着开始。"
-
-        old_gid = overlay._blocks[1][0].group_key
-        # 停止/重连清屏：隔离旧会话，新会话组标识不同
-        panel.clear_stream()
-        overlay.clear()
-        for v in (panel, overlay):
-            v.apply_event(Event("final", 1, "新会话第一段。", meta={"vid": 1, "rev": 1, "spoken_source": "新会话第一段。"}))
-        _flush(panel, overlay, qapp)
-        assert overlay._blocks[1][0].group_key[0] > old_gid[0]
-        assert overlay._blocks[1][0].caption[0] == "新会话第一段。"
-    finally:
-        panel.close()
-        overlay.close()
-
-
-# ------------------------------------------------------------------ 6. 界面反例：阅读位置、窄窗/高缩放、仅译文、溢出裁剪、回看、关闭动画
 def test_overlay_reading_position_stability_and_no_wipe_on_translation(qapp):
     panel, overlay = _both(qapp, "zh", "en", motion="soft")
     try:
@@ -410,46 +242,6 @@ def test_overlay_reading_position_stability_and_no_wipe_on_translation(qapp):
         qapp.processEvents()
         y2 = overlay._blocks[1][0].mapTo(overlay, QPoint(0, 0)).y()
         assert abs(y2 - y0) <= 2
-    finally:
-        panel.close()
-        overlay.close()
-
-
-def test_narrow_window_resize_and_target_only_preserve_group_ownership(qapp):
-    panel, overlay = _both(qapp, "en", "zh", motion="off")
-    try:
-        s1 = "This is the first complete sentence about clinical research."
-        s2 = s1 + " Here comes the second sentence on supply chains."
-        for v in (panel, overlay):
-            v.apply_event(Event("partial", 1, s1, meta={"vid": 1, "spoken_source": s1}))
-            v.apply_event(Event("final", 1, s2, meta={"vid": 2, "rev": 1, "spoken_source": s2}))
-            v.apply_event(Event("translation", 1, "第一句关于临床研究。第二句关于供应链。", meta={
-                "seq": 1, "rev": 1, "cover_text": s2,
-                "spoken_breaks": ((len(s1), len("第一句关于临床研究。")),),
-            }))
-        _flush(panel, overlay, qapp)
-
-        ids_before_p = [b.group_key for b in panel._blocks[1]]
-        ids_before_o = [b.group_key for b in overlay._blocks[1]]
-        assert len(ids_before_p) == 2 and ids_before_p == ids_before_o
-
-        # 窄窗缩放：只重新折行，不改变分组归属
-        panel.resize(420, 620)
-        overlay.resize(360, 280)
-        panel._reflow_all()
-        overlay._sync_metrics()
-        overlay._reflow_all()
-        overlay._flush_layout()
-        qapp.processEvents()
-        assert [b.group_key for b in panel._blocks[1]] == ids_before_p
-        assert [b.group_key for b in overlay._blocks[1]] == ids_before_o
-
-        # 仅译文模式：隐藏原文但不丢分组与译文
-        overlay.cfg.ui.show_source = False
-        overlay.apply_ui_settings()
-        qapp.processEvents()
-        assert all(r.src.isHidden() for r in overlay._blocks[1])
-        assert overlay._blocks[1][1].caption[2] == "第二句关于供应链。"
     finally:
         panel.close()
         overlay.close()

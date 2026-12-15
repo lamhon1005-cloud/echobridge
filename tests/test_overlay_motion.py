@@ -93,25 +93,26 @@ def test_motion_off_keeps_hard_switch(qapp):
 
 
 # ---------------------------------------------------------------- 幕帘本体
-def test_gemini_spoken_update_accelerates_only_remaining_wipe(qapp):
+def test_gemini_direct_update_does_not_restart_or_accelerate_wipe(qapp):
     ov = _board(qapp, motion="soft")
     ov.cfg.asr.provider = "gemini_transcribe"
     ov.cfg.mt.provider = "deepseek"
     ov.cfg.mt.source_lang, ov.cfg.mt.target_lang = "zh", "en"
-    ov.cfg.ui.motion_ms = 720
+    ov.cfg.ui.motion_ms = 450
     try:
         _say_now(ov, qapp, 1, SHORT_A)
         ov._blocks[1][0].final_painted_at = O.monotonic() - 2.0
         _say_now(ov, qapp, 2, SHORT_B)
+        # 旧行尚无译文时仅做 ≤400ms 极短保护，随后正常进入幕帘
+        assert _wait(qapp, lambda: ov._wipe_busy)
         anim = ov._wipe_anim
-        assert anim.duration() == 720
-        anim.setCurrentTime(200)
-        pos = [row.y() for row, *_ in ov._wipe_rows]
+        assert anim is not None and anim.duration() == 450
+        anim.setCurrentTime(100)
         text = "最新的语音结果"
-        ov.apply_event(Event("partial", 3, text, meta={"vid": 1, "spoken_source": text}))
-        assert [row.y() for row, *_ in ov._wipe_rows] == pos
-        assert anim.duration() == 180
-        assert ov.cfg.ui.motion_ms == 720
+        ov.apply_event(Event("partial", 3, text, meta={"vid": 1}))
+        # 直通路径不再调用 _catch_up_wipe 打断动画
+        assert ov._wipe_anim is anim
+        assert anim.duration() == 450
         assert _wait(qapp, lambda: ov._wipe_anim is not anim)
         assert ov._blocks[3][0].caption[0] == text
     finally:

@@ -66,7 +66,7 @@ def test_l1_glossary_sync_alias_and_boundary(tmp_path):
     w = TermWatcher(cfg, lambda seg, meta, mode: got.append((seg, meta, mode)))
     # 同步命中：submit_final 返回前 events 已在列表里
     w.submit_final(1, "Series B closed; the B轮 is here.", 3)
-    assert got and got[0][1]["merge"] is True
+    assert got and got[0][1]["merge"] is False
     items = got[0][1]["items"]
     keys = [it["key"] for it in items]
     assert "series b" in keys
@@ -210,32 +210,144 @@ def test_queue_bounded_drops_oldest():
     assert w._q[-1]["row_id"] == 11
 
 
-def test_three_failures_backoff_30s():
+def test_three_failures_backoff_30s(tmp_path):
+    """分级退避：2 次→3s、4 次→10s、6 次→25s（单独失败每次正常计数）。"""
     now = [100.0]
     cfg = _cfg(source_mode="ai")
     cfg.terms.ai_min_words_latin = 1
-    calls: list = []
-    w = TermWatcher(cfg, lambda *_: None, client_factory=lambda **_: _FakeClient([], fail=True, calls=calls), clock=lambda: now[0])
+    w = TermWatcher(
+        cfg, lambda *_: None, clock=lambda: now[0], audit_dir=tmp_path
+    )
+    try:
+        exc = RuntimeError("ReadTimeout: request timed out")
+        w._record_ai_error(exc, row_id=1, rev=0, provisional=True)
+        assert w._failures == 1 and w._backoff_until == 0.0
+        now[0] += 2.0
+        w._record_ai_error(exc, row_id=2, rev=1)
+        assert w._failures == 2
+        assert w._backoff_until == now[0] + 3.0
+        now[0] += 4.0
+        w._record_ai_error(exc, row_id=3, rev=1)
+        assert w._failures == 3
+        assert w._backoff_until == now[0] + 3.0
+        now[0] += 4.0
+        w._record_ai_error(exc, row_id=4, rev=1)
+        assert w._failures == 4
+        assert w._backoff_until == now[0] + 10.0
+        now[0] += 11.0
+        w._record_ai_error(exc, row_id=5, rev=1)
+        assert w._failures == 5
+        assert w._backoff_until == now[0] + 10.0
+        now[0] += 11.0
+        w._record_ai_error(exc, row_id=6, rev=1)
+        assert w._failures == 6
+        assert w._backoff_until == now[0] + 25.0
+        # 日志完整且不含敏感词
+        files = list(tmp_path.glob("terms-audit-*.jsonl"))
+        assert files
+        rows = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+        errs = [r for r in rows if r["kind"] == "term_call_err"]
+        assert len(errs) == 6
+        assert all(r["err_type"] for r in errs)
+        assert all("backoff_s" in r and "failures" in r for r in errs)
+        assert [r["backoff_s"] for r in errs] == [0.0, 3.0, 3.0, 10.0, 10.0, 25.0]
+        assert (tmp_path / "app.log").exists()
+    finally:
+        w.stop()
+
+
+def test_concurrent_worker_failures_coalesce_into_one_wave():
+    cfg = _cfg(source_mode="ai")
+    cfg.terms.ai_min_words_latin = 1
+    lock = threading.Lock()
+    entered = 0
+    barrier = threading.Barrier(4)
+
+    class _BurstClient:
+        def post(self, url: str, json: dict) -> _Resp:
+            nonlocal entered
+            with lock:
+                entered += 1
+            try:
+                barrier.wait(timeout=2.0)
+            except Exception:
+                pass
+            raise RuntimeError("ReadTimeout: all workers timed out")
+
+        def close(self) -> None:
+            return None
+
+    shared = _BurstClient()
+    w = TermWatcher(cfg, lambda *_: None, client_factory=lambda **_: shared)
     w.start(1)
     try:
-        for i in range(3):
-            w.submit_final(i, "GPU latency analysis test sentence.", i)
+        for i in range(4):
+            w.submit_final(i + 1, "GPU latency analysis today.", i + 1)
         deadline = time.time() + 2.0
-        while time.time() < deadline and w._backoff_until == 0.0:
-            time.sleep(0.005)
-        assert len(calls) == 3
-        assert w._backoff_until == now[0] + 30.0
-        # 退避期内直接丢弃，不调 AI
-        w.submit_final(9, "GPU latency analysis test sentence.", 9)
-        time.sleep(0.1)
-        assert len(calls) == 3
-        # 30 秒后恢复
-        now[0] += 31.0
-        w.submit_final(10, "GPU latency analysis test sentence.", 10)
-        deadline = time.time() + 1.0
-        while time.time() < deadline and len(calls) < 4:
-            time.sleep(0.005)
-        assert len(calls) == 4
+        while time.time() < deadline and (
+            entered < 4 or w._inflight_ai > 0 or entered == 0
+        ):
+            time.sleep(0.01)
+        time.sleep(0.15)
+        # 同批 4 个并发超时合并为 1 次失败，不触发退避停摆
+        assert w._failures == 1
+        assert w._backoff_until == 0.0
+    finally:
+        w.stop()
+
+
+def test_hard_auth_error_fuses_and_records_audit_without_secret(tmp_path):
+    cfg = _cfg(source_mode="ai")
+    cfg.terms.ai_min_words_latin = 1
+    calls: list = []
+    got: list = []
+
+    class _AuthError(Exception):
+        def __init__(self) -> None:
+            super().__init__(
+                "Client error '401 Unauthorized' for url https://api.deepseek.com/v1/chat/completions "
+                "Authorization: Bearer sk-terms-secret-key"
+            )
+            self.response = type("Resp", (), {"status_code": 401})()
+
+    class _AuthClient(_FakeClient):
+        def post(self, url: str, json: dict) -> _Resp:
+            calls.append(url)
+            raise _AuthError()
+
+    w = TermWatcher(
+        cfg,
+        lambda seg, meta, mode: got.append((seg, meta, mode)),
+        client_factory=lambda **_: _AuthClient([]),
+        audit_dir=tmp_path,
+    )
+    w.start(1)
+    try:
+        w.submit_final(1, "GPU latency analysis today.", 1)
+        deadline = time.time() + 2.0
+        while time.time() < deadline and w._backoff_until != float("inf"):
+            time.sleep(0.01)
+        assert w._backoff_until == float("inf")
+        # 鉴权硬错直接熔断本场：后续句子不再发请求，也不向 UI 发任何报错文本
+        w.submit_final(2, "GPU latency analysis today again.", 2)
+        time.sleep(0.15)
+        assert len(calls) == 1
+        assert got == []
+        files = list(tmp_path.glob("terms-audit-*.jsonl"))
+        assert files
+        rows = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+        assert rows[0]["kind"] == "term_session"
+        assert rows[0]["run"] == 1 and rows[0]["max_terms"] == 8
+        errs = [r for r in rows if r["kind"] == "term_call_err"]
+        assert errs and errs[0]["status_code"] == 401
+        assert errs[0]["failures"] == 0
+        assert "sk-terms-secret-key" not in json.dumps(rows, ensure_ascii=False)
+        log_text = (tmp_path / "app.log").read_text(encoding="utf-8")
+        assert "sk-terms-secret-key" not in log_text
+        assert "401" in log_text
+        # 新一场重置熔断
+        w.start(2)
+        assert w._backoff_until == 0.0
     finally:
         w.stop()
 
@@ -345,15 +457,33 @@ def test_stop_returns_quickly_even_when_ai_hangs():
     gate.set()
 
 
-def test_prompt_prioritizes_completeness_and_common_word_terms():
+def test_prompt_precise_first_standard_terms_and_bilingual_examples():
     cfg = _cfg(source_mode="ai")
     w = TermWatcher(cfg, lambda *_: None)
     msgs = w._messages("This can cause chest pain and shortness of breath.", "", [])
     system = msgs[0]["content"]
-    assert "宁缺毋滥" not in system
+    assert "识别要全" in system
     assert "尽量找全" in system
+    assert "宁准勿滥" not in system
     assert "chest pain" in system and "shortness of breath" in system
     assert "常见词" in system
+    # 召回优先：专业概念 + 专有名词示例，不再用大段严禁清单压住模型
+    assert "心肌梗死" in system and "室颤" in system and "住院死亡率" in system
+    assert "鲁迅" in system and "安贞医院" in system and "The Beatles" in system
+    # 全行业适用：不限于医学，金融/科技/工程/法律/体育等示例齐备
+    assert "各行各业" in system and "不限于医学" in system and "行业不设限" in system
+    assert "quantitative easing" in system and "可转债" in system and "久期" in system
+    assert "vector database" in system and "光刻机" in system and "federated learning" in system
+    assert "force majeure" in system and "竞业限制" in system and "注塑成型" in system
+    assert "世界人工智能大会" in system and "欧冠联赛" in system and "Paris" not in system
+    # 标准词典译法 + 禁止时态/动词变形碎片
+    assert "sudden death" in system and "occlusion" in system and "resuscitation" in system
+    assert "died suddenly" in system and "strikes" in system
+    # session_known 只有短词时仍须提取更完整复合词
+    assert "session_known" in system and "复合词" in system
+    # 中译英示例（双语锚定）
+    assert "myocardial infarction" in system and "心肌梗死" in system
+    assert "sudden cardiac death" in system
     payload = json.loads(msgs[1]["content"])
     assert payload["max_terms"] == cfg.terms.ai_max_terms_per_sentence
     assert cfg.terms.ai_max_terms_per_sentence == 8
@@ -385,7 +515,7 @@ def test_partial_extracts_before_final_and_final_merges():
         got.append((seg, meta))
         if meta.get("rev") == 0:
             partial_ev.set()
-        elif meta.get("rev") == 3:
+        elif meta.get("rev") == 3 and any(it["source"] == "heart attack" for it in meta["items"]):
             final_ev.set()
 
     w = TermWatcher(cfg, on_terms, client_factory=factory)
@@ -394,13 +524,14 @@ def test_partial_extracts_before_final_and_final_merges():
         w.submit_partial(1, "Coronary artery disease is a condition that affects your heart.")
         assert partial_ev.wait(2.0)
         first = got[-1][1]
-        assert first["rev"] == 0 and first["merge"] is True
+        assert first["rev"] == 0 and first["merge"] is False
         assert [it["source"] for it in first["items"]] == ["Coronary artery disease"]
-        # 定稿到达：只补新词条，已由草稿抽出的词不重复请求/重复发射
+        # 定稿到达：统一整行全量快照（merge=False），含草稿已出词 + 定稿新词
         w.submit_final(1, "Coronary artery disease can cause a heart attack.", 3)
         assert final_ev.wait(2.0)
         final_items = got[-1][1]["items"]
-        assert [it["source"] for it in final_items] == ["heart attack"]
+        assert got[-1][1]["merge"] is False
+        assert {it["source"] for it in final_items} == {"Coronary artery disease", "heart attack"}
         payload = json.loads(calls[1][1]["messages"][-1]["content"])
         assert "coronary artery disease" in payload["session_known"]
         assert len(calls) == 2
@@ -540,3 +671,276 @@ def test_ai_client_is_reused_and_closed_on_stop(monkeypatch):
     assert created[0].kw["limits"].max_keepalive_connections >= 4
     w.stop()
     assert created[0].closed
+
+
+# ======================================================================
+# 术语输出报错与前缀重复修复（2026-12-15）回归
+# ======================================================================
+class _FnClient:
+    """按请求正文动态返回的假 AI 客户端，便于覆盖多轮草稿/定稿交互。"""
+
+    def __init__(self, fn) -> None:
+        self.fn = fn
+        self.calls: list[dict] = []
+
+    def post(self, url: str, json: dict) -> _Resp:
+        self.calls.append(json)
+        payload = __import__("json").loads(json["messages"][-1]["content"])
+        body = self.fn(payload["source"], payload)
+        return _Resp(body if isinstance(body, str) else _json_terms(body))
+
+    def close(self) -> None:
+        return None
+
+
+def _json_terms(items: list[dict]) -> str:
+    return json.dumps({"terms": items}, ensure_ascii=False)
+
+
+def _term(src: str, dst: str, category: str = "term") -> dict:
+    return {"src": src, "dst": dst, "category": category, "explain": ""}
+
+
+def test_partial_text_never_splits_compound_and_defers_near_open_tail():
+    from echobridge.term_watch import _near_open_tail, _partial_text
+
+    out = _partial_text("一个是中国的一个心肌梗死")
+    assert "心肌" not in out and "梗死" not in out
+    assert len(out) <= len("一个是中国的一个心肌梗死") - 4
+    assert _partial_text("一个是中国的一个心肌梗死。") == "一个是中国的一个心肌梗死。"
+    # 保留末尾 2 个完整英文单词
+    assert _partial_text("myocardial infarction is a") == "myocardial infarction"
+    assert _near_open_tail("一个是中国的一个心肌", "心肌") is True
+    assert _near_open_tail("一个是中国的一个心肌梗死可能会", "心肌梗死") is False
+    assert _near_open_tail("心肌梗死，", "心肌梗死") is False
+
+    cfg = _cfg(source_mode="ai")
+    cfg.mt.target_lang = "en"
+    cfg.mt.source_lang = "zh"
+    cfg.terms.ai_min_chars_cjk = 1
+    got: list[tuple[int, dict]] = []
+    final_ev = threading.Event()
+
+    def on_terms(seg: int, meta: dict, _mode: str) -> None:
+        got.append((seg, meta))
+        if meta.get("rev") == 2 and any(
+            it["source"] == "心肌梗死" for it in meta["items"]
+        ):
+            final_ev.set()
+
+    def respond(source: str, _payload: dict):
+        if "。" in source:
+            return [
+                _term("心肌", "myocardium"),
+                _term("心肌梗死", "myocardial infarction"),
+                _term("注册研究", "registry study"),
+            ]
+        return [_term("心肌", "myocardium")]
+
+    client = _FnClient(respond)
+    w = TermWatcher(cfg, on_terms, client_factory=lambda **_: client)
+    w.start(1)
+    try:
+        # 草稿早段命中紧贴句尾的短词「心肌」：暂缓发射，0 输出
+        w.submit_partial(1, "一个是中国的一个心肌梗死啊啊")
+        time.sleep(0.25)
+        assert got == []
+        # 定稿后只保留完整长词，短词被吞并
+        w.submit_final(1, "一个是中国的一个心肌梗死注册研究。", 2)
+        assert final_ev.wait(2.0)
+        last = got[-1][1]
+        assert last["merge"] is False
+        assert [it["source"] for it in last["items"]] == ["心肌梗死", "注册研究"]
+        # 草稿结果绝不写会话缓存
+        assert "心肌" not in w._session_cache
+        assert "心肌梗死" in w._session_cache
+    finally:
+        w.stop()
+
+
+def test_dedupe_subsumed_long_term_swallows_short_and_keeps_independent_terms():
+    from echobridge.term_watch import TermItem, _dedupe_subsumed
+
+    def ti(src: str, origin: str = "ai") -> TermItem:
+        return TermItem(key=src.casefold(), source=src, target="x", origin=origin)
+
+    kept, evicted = _dedupe_subsumed(
+        [ti("心肌"), ti("心肌梗死"), ti("梗死"), ti("注册研究")],
+        "一个是中国的一个心肌梗死注册研究",
+    )
+    assert [it.source for it in kept] == ["心肌梗死", "注册研究"]
+    assert set(evicted) == {"心肌", "梗死"}
+
+    kept, evicted = _dedupe_subsumed(
+        [ti("心肌"), ti("心肌梗死"), ti("坏死")],
+        "心肌是心脏的肌肉，心肌梗死会导致心肌坏死",
+    )
+    assert [it.source for it in kept] == ["心肌", "心肌梗死", "坏死"]
+    assert evicted == []
+
+    kept, evicted = _dedupe_subsumed(
+        [ti("猝死"), ti("心脏猝死")], "为什么人会心脏猝死"
+    )
+    assert [it.source for it in kept] == ["心脏猝死"]
+    assert evicted == ["猝死"]
+
+    kept, evicted = _dedupe_subsumed(
+        [ti("心肌梗死患者"), ti("心肌梗死")],
+        "中国半数心肌梗死患者在发作时",
+    )
+    assert [it.source for it in kept] == ["心肌梗死患者"]
+    assert evicted == ["心肌梗死"]
+
+
+def test_row_snapshot_evicts_short_term_and_emits_full_snapshot():
+    cfg = _cfg(source_mode="ai")
+    cfg.mt.target_lang, cfg.mt.source_lang = "en", "zh"
+    cfg.terms.ai_min_chars_cjk = 1
+    got: list[dict] = []
+    done = threading.Event()
+
+    def on_terms(_seg: int, meta: dict, _mode: str) -> None:
+        got.append(meta)
+        if any(it["source"] == "心肌梗死" for it in meta["items"]):
+            done.set()
+
+    def respond(source: str, _payload: dict):
+        if "梗死" in source:
+            return [_term("心肌", "myocardium"), _term("心肌梗死", "myocardial infarction")]
+        return [_term("心肌", "myocardium")]
+
+    w = TermWatcher(cfg, on_terms, client_factory=lambda **_: _FnClient(respond))
+    w.start(1)
+    try:
+        # 草稿中「心肌」后面还有多个汉字（非句尾），正常提前抽取并上屏
+        w.submit_partial(1, "我们讨论心肌的问题，然后继续说别的内容")
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not got:
+            time.sleep(0.01)
+        assert got and [it["source"] for it in got[-1]["items"]] == ["心肌"]
+        assert got[-1]["merge"] is False
+        assert "心肌" not in w._session_cache  # 草稿不写缓存
+        # 定稿出现完整词「心肌梗死」：整行快照只剩长词（短词被吞并）
+        w.submit_final(1, "我们讨论心肌梗死的问题。", 2)
+        assert done.wait(2.0)
+        deadline = time.time() + 2.0
+        while time.time() < deadline and [
+            it["source"] for it in got[-1]["items"]
+        ] != ["心肌梗死"]:
+            time.sleep(0.01)
+        last = got[-1]
+        assert last["merge"] is False
+        assert [it["source"] for it in last["items"]] == ["心肌梗死"]
+        assert "心肌梗死" in w._session_cache
+    finally:
+        w.stop()
+
+
+def test_cache_hits_longest_non_overlapping(tmp_path):
+    from echobridge.term_watch import TermItem
+
+    cfg = _cfg(source_mode="ai")
+    w = TermWatcher(cfg, lambda *_: None)
+
+    def cached(src: str, dst: str) -> TermItem:
+        return TermItem(
+            key=src.casefold(), source=src, target=dst,
+            src_surfaces=[src], dst_surfaces=[dst],
+        )
+
+    try:
+        w._session_cache["心肌"] = cached("心肌", "myocardium")
+        w._session_cache["梗死"] = cached("梗死", "infarction")
+        w._session_cache["心肌梗死"] = cached("心肌梗死", "myocardial infarction")
+        hits = w._cache_hits_locked("中国心肌梗死的住院死亡率", set(), set())
+        assert [h.source for h in hits] == ["心肌梗死"]
+        assert all(h.repeated is True for h in hits)
+        # 独立出现的「心肌」仍可命中
+        hits = w._cache_hits_locked("他的心肌里面有问题", set(), set())
+        assert [h.source for h in hits] == ["心肌"]
+        # 独立出现两者时都保留
+        hits = w._cache_hits_locked("缺血会导致心肌梗死并损伤心肌", set(), set())
+        assert {h.source for h in hits} == {"心肌梗死", "心肌"}
+    finally:
+        w.stop()
+
+
+def test_validate_term_item_quality_and_parse_gates():
+    from echobridge.term_watch import _parse_json_terms, _validate_term_item
+
+    assert _validate_term_item("心肌梗死", "myocardial infarction", "en") is None
+    assert _validate_term_item("KV Cache", "键值缓存", "zh") is None
+    assert _validate_term_item("GPU", "GPU", "zh", "acronym") is None
+    # 空 dst 不得静默回退原词
+    assert _validate_term_item("心肌", "心肌", "en") == "same_as_src"
+    assert _validate_term_item("心肌梗死", "", "en") == "empty_dst"
+    # 目标语种校验
+    assert _validate_term_item("心肌梗死", "心肌梗死", "en") == "same_as_src"
+    assert _validate_term_item("心肌梗死", "heart attack 心梗", "en") == "bad_lang"
+    assert _validate_term_item("Hypertension", "high blood pressure", "zh") == "bad_lang"
+    # 同语言方向保留原词合法（英文术语在英译英 / 中文术语在中文目标）
+    assert _validate_term_item("acute myocardial infarction", "acute myocardial infarction", "en") is None
+    assert _validate_term_item("心肌梗死", "心肌梗死", "zh") is None
+    # 长度/格式/异常报错文本
+    assert _validate_term_item("心", "heart", "en") == "bad_length"
+    assert _validate_term_item("这是一个非常非常长的句子超过十六个汉字限制", "x", "zh") == "bad_length"
+    assert _validate_term_item(" hypertension " * 10, "高血压", "zh") == "bad_length"
+    assert _validate_term_item("心肌梗死", "myocardial\ninfarction", "en") == "bad_format"
+    assert _validate_term_item("心肌梗死", '{"error": "timeout"}', "en") in ("error_text", "bad_format")
+    assert _validate_term_item("心肌梗死", "timeout", "en") == "error_text"
+    assert _validate_term_item("心肌梗死", "error rate", "en") is None
+    assert _validate_term_item("心肌梗死", "无法翻译", "en") in ("error_text", "bad_lang")
+    # 泛词与残词
+    assert _validate_term_item("门槛", "threshold", "en") == "stopword"
+    assert _validate_term_item("发作", "strikes", "en") == "stopword"
+    assert _validate_term_item("生活方式", "lifestyle", "en") == "stopword"
+    assert _validate_term_item("心肌梗", "myocardial infarction", "en", text="不知道自己是心肌梗") == "stopword"
+    # 异常 JSON 不被误捞
+    assert _parse_json_terms('{"error":{"message":"rate limit","src":"x"}}') == []
+    assert _parse_json_terms('Sorry, {"error":{"message":"timeout","dst":"y"}}') == []
+    assert _parse_json_terms("this is not json at all") == []
+
+
+def test_audit_ok_emit_and_rejected_reasons(tmp_path):
+    cfg = _cfg(source_mode="ai")
+    cfg.mt.target_lang, cfg.mt.source_lang = "en", "zh"
+    cfg.terms.ai_min_chars_cjk = 1
+    got: list[dict] = []
+    ev = threading.Event()
+
+    def respond(_source: str, _payload: dict):
+        return [
+            _term("心肌梗死", "myocardial infarction"),
+            _term("发作", "strikes"),            # stopword（原文含「发作」）
+            _term("室颤", "室颤"),               # not_in_source
+            _term("心", "heart"),                # bad_length
+        ]
+
+    def on_terms(_seg: int, meta: dict, _mode: str) -> None:
+        got.append(meta)
+        ev.set()
+
+    client = _FnClient(respond)
+    w = TermWatcher(cfg, on_terms, client_factory=lambda **_: client, audit_dir=tmp_path)
+    w.start(1)
+    try:
+        w.submit_final(1, "中国半数心肌梗死患者在发作时不知道自己是心肌梗死。", 1)
+        assert ev.wait(2.0)
+        assert [it["source"] for it in got[-1]["items"]] == ["心肌梗死"]
+        files = list(tmp_path.glob("terms-audit-*.jsonl"))
+        assert files
+        rows = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+        kinds = [r["kind"] for r in rows]
+        assert "term_session" in kinds and "term_call_ok" in kinds and "term_emit" in kinds
+        ok = [r for r in rows if r["kind"] == "term_call_ok"][0]
+        assert ok["row_id"] == 1 and ok["provisional"] is False
+        assert ok["in_chars"] == len("中国半数心肌梗死患者在发作时不知道自己是心肌梗死。")
+        assert ok["raw_count"] == 4 and ok["kept_count"] == 1
+        assert ok["rejected_reasons"].get("stopword") == 1
+        assert ok["rejected_reasons"].get("not_in_source") == 1
+        assert ok["rejected_reasons"].get("bad_length") == 1
+        emit = [r for r in rows if r["kind"] == "term_emit"][-1]
+        assert emit["merge"] is False and emit["items"] == [["心肌梗死", "myocardial infarction", "ai", False]]
+        assert "sk-terms-test" not in json.dumps(rows, ensure_ascii=False)
+    finally:
+        w.stop()

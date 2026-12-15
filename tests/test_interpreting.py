@@ -210,7 +210,7 @@ def test_stable_boundaries_protect_terms_and_numbers():
 
 
 def test_start_drain_and_new_session():
-    eng, events = engine("This quarter,", "sales grew.")
+    eng, events = engine("This quarter,", "sales grew.", provider="volc")
     eng._asr = SimpleNamespace(close=lambda: None)
     eng._provisional_on = True
     done = threading.Event()
@@ -233,36 +233,6 @@ def test_start_drain_and_new_session():
     finally:
         eng.stop()
     assert visible(events)[-1] == "This quarter, sales grew."
-
-
-def test_two_windows_keep_words_and_group_boundaries():
-    from PySide6.QtWidgets import QApplication
-    from echobridge.ui.panel import ControlPanel
-    from echobridge.ui.overlay import Overlay
-    app = QApplication.instance() or QApplication([])
-    eng, _ = engine()
-    views = ControlPanel(eng.cfg), Overlay(eng.cfg)
-    first = "Sales rose by 50%."
-    try:
-        for v in views:
-            v.apply_event(Event("partial", 1, "销售增长50%。", meta={"vid": 1}))
-            v.apply_event(Event("draft_translation", 1, first, meta={"seq": 1, "spoken_breaks": ()}))
-            v._flush_dirty()
-            v.apply_event(Event("final", 1, "销售增长15%。出口增长。", meta={"vid": 2, "rev": 1}))
-            v._flush_dirty()
-            assert v._dst_raw[1][0] == first
-            full = first + " Exports rose."
-            v.apply_event(Event("translation", 1, full, meta={"seq": 3, "rev": 1,
-                          "spoken_breaks": ((8, len(first)),)}))
-            v.apply_event(Event("translation", 1, "rewrite", meta={"seq": 4, "rev": 1, "spoken_breaks": ()}))
-            v._flush_dirty()
-            app.processEvents()
-            assert v._dst_raw[1][0] == full
-            assert len(v._blocks[1]) == 2
-            assert v._blocks[1][0].dst.text().strip() == first
-    finally:
-        for v in views:
-            v.close()
 
 
 def test_spacing_filler_and_punctuation_do_not_trigger_new_calls():

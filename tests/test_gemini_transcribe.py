@@ -31,7 +31,7 @@ from echobridge.asr.gemini_transcribe import (
     _parse_close_payload,
     _parse_duration_s,
     _sanitize_error,
-    _SpeechProgress,
+    _StallWatchdog,
     _smart_delta,
 )
 from echobridge.audio.vad import VadResult
@@ -219,7 +219,13 @@ def test_setup_frame_language_mapping_and_options(lang: str, expected: str):
     assert setup["model"] == "models/gemini-transcribe-live-1"
     assert setup["generationConfig"] == {"responseModalities": ["TEXT"]}
     assert setup["sessionResumption"] == {}
-    assert "realtimeInputConfig" not in setup
+    assert setup["realtimeInputConfig"] == {
+        "automaticActivityDetection": {
+            "disabled": False,
+            "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+            "silenceDurationMs": 500,
+        }
+    }
     tx = setup["inputAudioTranscription"]
     assert tx["languageCodes"] == [expected]
     assert tx["mode"] == "VERBATIM"
@@ -295,9 +301,17 @@ def test_zh_han_gaps_removed_before_preview_and_final_only(mode):
     raw = "请大家了解一 件事, 对方很在 意的结  辩环 节。David C. Lee 在 2017 年发 表了 My Cure。"
     clean = "请大家了解一件事, 对方很在意的结辩环节。David C. Lee 在 2017 年发表了 My Cure。"
     asr._handle({"serverContent": {"interimInputTranscription": {"text": raw}}})
-    assert asr._current_text() == clean
+    if mode == "VERBATIM":
+        # 句末展示锁：候切点成型后先锁定在句界，下一句开头留在尾缓冲里。
+        assert asr._current_text() == "请大家了解一件事, 对方很在意的结辩环节。"
+    else:
+        assert asr._current_text() == clean
     asr._handle({"serverContent": {"inputTranscription": {"text": raw}}})
-    assert asr.take_final(1) == (clean, "")
+    first = asr.take_final(1)
+    second_piece = asr.take_final(1)
+    assert first is not None and second_piece is not None
+    assert first[0] + second_piece[0] == clean
+    assert first[0] == "请大家了解一件事, 对方很在意的结辩环节。"
     second = "我 们 的数 据是 3.5 mg，B 轮融资。"
     asr._handle({"serverContent": {"inputTranscription": {
         "text": (clean if mode == "SMART" else "") + second,
@@ -305,7 +319,10 @@ def test_zh_han_gaps_removed_before_preview_and_final_only(mode):
     assert asr.take_final(2) == ("我们的数据是 3.5 mg，B 轮融资。", "")
     en = build_asr(_cfg("en"))
     en._handle({"serverContent": {"inputTranscription": {"text": raw}}})
-    assert en.take_final(1) == (raw, "")
+    parts = []
+    while en.take_sentence_flag():
+        parts.append(en.take_final(1)[0])
+    assert "".join(parts) == raw
 
 
 def test_smart_mode_delta_and_reconnect_reset():
@@ -629,16 +646,18 @@ def test_server_final_during_speech_keeps_audio_stream_open(monkeypatch):
     asr = build_asr(cfg)
     asr._ws = SimpleNamespace(send=lambda raw: sent.append(json.loads(raw)))
     asr._alive = True
+    asr._opened = True
     monkeypatch.setattr(eng_mod, "build_asr", lambda *_a, **_k: asr)
-    eng = Engine(cfg, lambda _ev: None)
+    events = []
+    eng = Engine(cfg, events.append)
     eng.prepare()
-    eng._vad = SimpleNamespace(in_speech=True, reset=lambda: None,
-                               process=lambda _pcm, _t: VadResult(speech=True, db=-20))
     eng._begin(0.0, 0.0)
     asr._handle({"serverContent": {"inputTranscription": {"text": "First sentence."}}})
     eng._process(Frame(1, 0.1, np.full(1600, 0.2, dtype=np.float32)), 0.1, 0.0)
-    assert eng._seg.id == 2
-    assert [list(frame["realtimeInput"]) for frame in sent] == [["audio"]]
+    # 连续直通：服务端 final 收口当前回合，正常说话期间不发送 audioStreamEnd
+    assert eng._seg is None
+    assert any(e.kind == "final" and e.text == "First sentence." for e in events)
+    assert all("audioStreamEnd" not in list(frame.get("realtimeInput", {})) for frame in sent)
     asr.notify_speech_end()
     assert sent[-1] == asr.stream_end_frame()
 
@@ -1190,12 +1209,26 @@ def test_old_socket_cannot_poison_resumption(monkeypatch):
 
 
 def test_live_caption_routing_and_zh_monotonic_split():
+    # Gemini 同传走直通路径：1 回合 = 1 块，旧句块/阅读分组门控全部让路
     for lang in ("en", "zh", "ja"):
-        for mt in ("deepseek", "tencent_mt"):
+        for mt in ("deepseek", "tencent_mt", "llamacpp", "baidu"):
             c = _cfg(lang)
             c.mode = "interp"
             c.mt.provider = mt
-            assert caps.uses_live_caption_units(c) is True
+            assert caps.uses_direct_turn_interp(c) is True
+            assert caps.uses_live_caption_units(c) is False
+            assert caps.uses_spoken_reading_groups(c) is False
+            assert caps.uses_caption_en_audit(c) is False
+
+    c_pass = _cfg("en")
+    c_pass.mode = "interp"
+    c_pass.mt.provider = "passthrough"
+    assert caps.uses_direct_turn_interp(c_pass) is False
+
+    c_asr = _cfg("en")
+    c_asr.mode = "asr"
+    c_asr.mt.provider = "deepseek"
+    assert caps.uses_direct_turn_interp(c_asr) is False
 
     for mt in ("baidu", "llamacpp", "passthrough"):
         c = _cfg("en")
@@ -1233,148 +1266,6 @@ def test_live_caption_routing_and_zh_monotonic_split():
     assert u2[0] == u1[0]
 
 
-def test_engine_backfills_gemini_multi_unit_caption_backlog(monkeypatch):
-    import echobridge.engine as eng_mod
-
-    monkeypatch.setattr(eng_mod, "build_asr", lambda *_a, **_k: SimpleNamespace(name="gemini_transcribe"))
-    cfg = _cfg("en")
-    cfg.mode = "interp"
-    cfg.mt.provider = "deepseek"
-    eng = Engine(cfg, lambda _ev: None)
-    eng._live_caption_done = False
-
-    u0 = "I'm Dr. Steven Kapetzky. A cardiologist at Mayo Clinic."
-    u1 = "In this video, we'll cover the basics. What is it?"
-    eng._offer_live_caption(Event("partial", 1, u0 + " In this video, we'll", meta={"vid": 1}))
-    assert [(j.row, j.index, j.source, j.final) for j in eng._live_caption_backlog] == [
-        (1, 0, u0, True),
-    ]
-    assert eng._live_caption_job is not None and eng._live_caption_job.index == 1
-
-    # 英译中审计路径定稿由主翻译队列收敛（0ms 缓存晋升/缺块补齐/整行终译），
-    # 新行开场后的迟到旧行 final 不再塞回 backlog 与主队列打架。
-    u0_fixed = "I'm Dr. Stephen Kopecky, a cardiologist at Mayo Clinic. We help."
-    eng._offer_live_caption(Event("partial", 2, "The symptoms, diagnosis, and treatment.", meta={"vid": 1}))
-    eng._offer_live_caption(
-        Event("final", 1, u0_fixed + " " + u1, meta={"vid": 2, "rev": 1})
-    )
-    assert (1, 0, u0_fixed, True) not in [
-        (j.row, j.index, j.source, j.final) for j in eng._live_caption_backlog
-    ]
-
-
-def test_panel_and_overlay_align_merged_sentences_without_drift_or_ellipsis(qapp):
-    """复现 eng 医学.mp4 场景：逐块有精准译文，整行终译合句后两边不拉链错位、无 …、无重复兜底块。"""
-    from echobridge.ui import overlay as ov_mod
-    from echobridge.ui.panel import ControlPanel
-
-    cfg = _cfg("en")
-    cfg.mode = "interp"
-    cfg.mt.provider = "deepseek"
-    cfg.ui.motion = "off"
-    cfg.ui.overlay_width = 1200
-    cfg.ui.overlay_height = 360
-
-    panel = ControlPanel(cfg)
-    ov = ov_mod.Overlay(cfg)
-    ov.history = 4
-    ov.show()
-    qapp.processEvents()
-
-    u0 = "I'm Dr. Stephen Kopecky, a cardiologist at Mayo Clinic. In this video, we'll cover CAD."
-    u1 = "What is it? Who gets it?"
-    src = f"{u0} {u1}"
-    t0 = "我是Mayo Clinic的心脏科医生Stephen Kopecky医生。在本视频中，我们将介绍CAD。"
-    t1 = "它是什么？谁会得这种病？"
-    # 整行终译将前 3 句合译为 2 句（总共 3 句 != 原文 4 句），若走比例硬切会拉链错位
-    whole_merged = (
-        "我是Mayo Clinic心脏科医生Stephen Kopecky，本视频介绍CAD。它是什么？谁会得这种病？"
-    )
-
-    events = [
-        Event("final", 1, src, meta={"rev": 1, "seq": 1, "vid": 1, "seg": 1}),
-        Event(
-            "draft_translation",
-            1,
-            "我是Mayo Clinic的心脏科医生",
-            meta={
-                "rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 2,
-                "cover_text": src, "stream_preview": 10, "caption_index": 0, "caption_source": u0, "seg": 1,
-            },
-        ),
-        Event(
-            "draft_translation",
-            1,
-            t0,
-            meta={
-                "rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 3,
-                "cover_text": src, "caption_index": 0, "caption_source": u0,
-                "caption_only": True, "caption_committed": True, "seg": 1,
-            },
-        ),
-        Event(
-            "draft_translation",
-            1,
-            t1,
-            meta={
-                "rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 4,
-                "cover_text": src, "caption_index": 1, "caption_source": u1,
-                "caption_only": True, "caption_committed": True, "seg": 1,
-            },
-        ),
-        Event(
-            "translation",
-            1,
-            whole_merged,
-            meta={
-                "rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 5,
-                "cover_text": src, "seg": 1,
-            },
-        ),
-    ]
-    for ev in events:
-        panel.apply_event(ev)
-        ov.apply_event(ev)
-    panel._flush_dirty()
-    ov._flush_dirty()
-    ov._flush_layout()
-    qapp.processEvents()
-
-    ov_rows = [(r.caption[0], r.caption[2]) for r in ov._visible_rows()]
-    pn_rows = [(" ".join(it.src.text().split()), " ".join(it.dst.text().split())) for it in panel._flat]
-    assert ov_rows == [(u0, t0), (u1, t1)]
-    assert pn_rows == [(u0, t0), (u1, t1)]
-
-    # 若第 2 块尚无句块译文、整行终译又合句拆不动 → 两边同步收敛为 1 对 1 整行双语块，无 … 且无空原文兜底块
-    cfg2 = _cfg("en")
-    cfg2.mode = "interp"
-    cfg2.mt.provider = "deepseek"
-    cfg2.ui.motion = "off"
-    panel2 = ControlPanel(cfg2)
-    ov2 = ov_mod.Overlay(cfg2)
-    ov2.history = 4
-    ov2.show()
-    for ev in events[:3] + [events[4]]:
-        panel2.apply_event(ev)
-        ov2.apply_event(ev)
-    panel2._flush_dirty()
-    ov2._flush_dirty()
-    ov2._flush_layout()
-    qapp.processEvents()
-
-    ov2_rows = [(r.caption[0], r.caption[2]) for r in ov2._visible_rows()]
-    pn2_rows = [(" ".join(it.src.text().split()), it.dst.text().replace("\n", "")) for it in panel2._flat]
-    assert ov2_rows == [(src, whole_merged)]
-    assert pn2_rows == [(src, whole_merged)]
-
-    panel.close()
-    ov.close()
-    panel2.close()
-    ov2.close()
-
-
-
-# ------------------------------------------------------------------ 话轮归属与中译英对齐回归
 def test_interleaved_turn_ownership_without_duplicate_or_draft_loss():
     # 新话轮草稿先到（间隔 > 0.35s），上一话轮定稿后到：
     # 1) 不应把上一话轮归属清掉导致串行；
@@ -1436,241 +1327,6 @@ def test_gemini_zh_audit_dedupes_single_unit_final_and_drops_stale_draft(tmp_pat
     assert eng._live_caption_job is None
 
 
-def test_gemini_zh_overlay_and_panel_preserve_translation_on_revision_and_audit_paints(qapp, tmp_path):
-    from echobridge.metrics import MtAudit
-    from echobridge.ui import overlay as ov_mod
-    from echobridge.ui.mt_paint_audit import MtPaintAudit
-    from echobridge.ui.panel import ControlPanel
-
-    cfg = _cfg("zh")
-    cfg.mode = "interp"
-    cfg.mt.provider = "deepseek"
-    cfg.ui.motion = "off"
-    cfg.ui.overlay_width = 1200
-    cfg.ui.overlay_height = 267
-
-    panel = ControlPanel(cfg)
-    ov = ov_mod.Overlay(cfg)
-    panel.resize(780, 820)
-    ov.resize(1200, 267)
-    panel.show()
-    ov.show()
-    qapp.processEvents()
-
-    ledger = MtAudit(tmp_path, "deepseek", 1, prefix="gemini-mt", asr="gemini_transcribe")
-    paint_audit = MtPaintAudit(qapp, ledger, panel, ov)
-
-    # 先让 Row 1 出现可读译文
-    e1 = Event("partial", 1, "如果没有谎言，恐怕就会", meta={"vid": 1, "seg": 1, "rev": 0})
-    e2 = Event(
-        "draft_translation",
-        1,
-        "If there were no lies, probably",
-        meta={
-            "rev": 0, "src_rev": 0, "cover_rev": 0, "attach_rev": 0, "seq": 1, "seg": 1,
-            "caption_index": 0, "caption_source": "如果没有谎言，恐怕", "caption_only": True,
-            "cover_text": "如果没有谎言，恐怕就会",
-        },
-    )
-    for ev in (e1, e2):
-        paint_audit.observe(ev)
-        panel.apply_event(ev)
-        ov.apply_event(ev)
-    panel._flush_dirty()
-    ov._flush_dirty()
-    ov._flush_layout()
-    qapp.processEvents()
-    assert ov._blocks[1][0].caption[2] == "If there were no lies, probably"
-
-    # 定稿微改字（"如果没有" -> "倘若没有"）：DraftHandoff 保留已有可读译文，不闪回 `…`
-    e3 = Event("final", 1, "倘若没有谎言，恐怕就会没有犯罪。", meta={"vid": 2, "seg": 1, "rev": 1, "seq": 2})
-    paint_audit.observe(e3)
-    panel.apply_event(e3)
-    ov.apply_event(e3)
-    panel._flush_dirty()
-    ov._flush_dirty()
-    ov._flush_layout()
-    qapp.processEvents()
-    assert ov._blocks[1][0].caption[2] == "If there were no lies, probably"
-    assert ov._blocks[1][0].caption[2] != "…"
-    assert "If there were no lies" in panel._blocks[1][0].dst.text()
-
-    # 迟到的 rev=0 未提交草稿不得覆盖，终译到达后整包替换为终稿并触发双窗口绘制审计
-    e_final = Event(
-        "translation",
-        1,
-        "If there were no lies, there would probably be no crime.",
-        meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 3, "seg": 1,
-              "cover_text": "倘若没有谎言，恐怕就会没有犯罪。"},
-    )
-    paint_audit.observe(e_final)
-    panel.apply_event(e_final)
-    ov.apply_event(e_final)
-    panel._flush_dirty()
-    ov._flush_dirty()
-    ov._flush_layout()
-    qapp.processEvents()
-    assert ov._blocks[1][0].caption[2] == "If there were no lies, there would probably be no crime."
-    assert ov._blocks[1][0].caption[3] is False
-    assert "no crime." in panel._blocks[1][0].dst.text()
-
-    paint_audit.close()
-    panel.close()
-    ov.close()
-
-
-
-def test_gemini_zh_final_aligns_comma_split_sentences_and_holds_punctuation_resplit(qapp):
-    """流式阶段中文长句按逗号单调拆块，定稿后终译沿用原文块，零 … 零重复块。"""
-    from echobridge.ui import overlay as ov_mod
-    from echobridge.ui.panel import ControlPanel
-
-    cfg = _cfg("zh")
-    cfg.mode = "interp"
-    cfg.mt.provider = "deepseek"
-    cfg.ui.motion = "off"
-    cfg.ui.overlay_width = 1200
-    cfg.ui.overlay_height = 360
-
-    panel = ControlPanel(cfg)
-    ov = ov_mod.Overlay(cfg)
-    ov.history = 4
-    panel.show()
-    ov.show()
-    qapp.processEvents()
-
-    # 1) 标点定型把 2 块重切为 7 块时，DraftHandoff 保留已有可读译文，不回退成 `…`
-    p_before = "还是会有差距, 会不会有匮乏?匮乏不是没有谎言就可以消失的, 会不会有嫉妒? 人会不会愤怒? 会不会有仇恨? 这些都是消除不了的。"
-    p_after = "还是会有差距。会不会有匮乏？匮乏不是没有谎言就可以消失的。会不会有嫉妒？人会不会愤怒？会不会有仇恨？这些都是消除不了的。"
-    for ev in (
-        Event("partial", 6, p_before, meta={"vid": 1, "seg": 6, "rev": 0}),
-        Event(
-            "draft_translation",
-            6,
-            "There would still be gaps. Would there be scarcity?",
-            meta={
-                "rev": 0, "src_rev": 0, "cover_rev": 0, "attach_rev": 0, "seq": 1, "seg": 6,
-                "caption_index": 0, "caption_source": "还是会有差距, 会不会有匮乏?",
-                "caption_only": True, "caption_committed": True, "cover_text": p_before,
-            },
-        ),
-    ):
-        panel.apply_event(ev)
-        ov.apply_event(ev)
-    panel._flush_dirty()
-    ov._flush_dirty()
-    ov._flush_layout()
-    qapp.processEvents()
-    assert ov._blocks[6][0].caption[2] == "There would still be gaps. Would there be scarcity?"
-
-    # 标点改写 partial + 同文 final 到达 -> 不闪回 `…`
-    for ev in (
-        Event("partial", 6, p_after, meta={"vid": 2, "seg": 6, "rev": 0}),
-        Event("final", 6, p_after, meta={"vid": 2, "seg": 6, "rev": 1, "seq": 2}),
-    ):
-        panel.apply_event(ev)
-        ov.apply_event(ev)
-    panel._flush_dirty()
-    ov._flush_dirty()
-    ov._flush_layout()
-    qapp.processEvents()
-    assert ov._blocks[6][0].caption[2] == "There would still be gaps. Would there be scarcity?"
-
-    # 2) 中文逗号单调拆成 3 块，整行终译为 2 句，双窗口均沿用原文 3 块，无 `…` 无兜底块
-    src9 = "我认为罪恶永远会自行找到出路。你只要仍然会愤怒，仍然会嫉妒，仍然想要不属于你的东西，不能说谎，你一定能够想到方法去得到。"
-    dst9 = (
-        "I think evil will always find its own way out. "
-        "As long as you still get angry, still get jealous, still want things that don't belong to you, "
-        "even if you can't lie, you'll definitely find a way to get them."
-    )
-    assert len(live_caption_units(src9, cfg)) == 3
-    for ev in (
-        Event("final", 9, src9, meta={"vid": 1, "seg": 9, "rev": 1, "seq": 1}),
-        Event("translation", 9, dst9, meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 2, "seg": 9, "cover_text": src9}),
-    ):
-        panel.apply_event(ev)
-        ov.apply_event(ev)
-    panel._flush_dirty()
-    ov._flush_dirty()
-    ov._flush_layout()
-    qapp.processEvents()
-
-    ov9 = [(r.caption[0], r.caption[2], r.caption[3]) for r in ov._blocks[9]]
-    pn9 = [(" ".join(it.src.text().split()), " ".join(it.dst.text().split())) for it in panel._blocks[9]]
-    assert [s for s, _, _ in ov9] == live_caption_units(src9, cfg)
-    assert [s for s, _ in pn9] == live_caption_units(src9, cfg)
-    assert " ".join(d for _, d, _ in ov9) == dst9
-    assert " ".join(d for _, d in pn9) == dst9
-    assert all(not draft and dst and dst != "…" for _s, dst, draft in ov9)
-    assert all(s and d for s, d in pn9)
-
-    panel.close()
-    ov.close()
-
-
-
-@pytest.mark.parametrize("mode", ["VERBATIM", "SMART"])
-@pytest.mark.parametrize("src,dst", [
-    (
-        "感谢主持人的介绍，特别荣幸能够参加今天的会议。这个题目是在我们反复核对了三遍之后确定的。",
-        "Thank you for the introduction. It is an honor to attend today's meeting. "
-        "We settled on the topic after checking it three times.",
-    ),
-    (
-        "我们首先看看今天的安排。接下来我们讨论老师们提出的几个具体问题。最后大家一起回顾讨论的成果。",
-        "Let's start with today's agenda. Next we will discuss the questions raised by the teachers, "
-        "and finally review the results of the discussion together.",
-    ),
-    (
-        "第一项是支持国际交流。第二项是为更多年轻的研究人员提供资金。第三项是做好年度报告。",
-        "Our priorities are to support international exchanges and provide funding for more young "
-        "researchers and produce a comprehensive annual report for the entire organization.",
-    ),
-    (
-        "首先让我们听一听同学们对于这一次国际交流活动的想法，然后请各位带队老师谈一谈今年的计划，最后再一起讨论。",
-        "First let us hear what the students think of the international exchange, "
-        "then we will ask the teachers to present their plans for this year, and finally we can discuss.",
-    ),
-], ids=["split", "merged", "continuous", "long-clause"])
-def test_gemini_zh_unequal_sentences_keep_final_bilingual_in_both_views(qapp, mode, src, dst):
-    import re
-    from echobridge.ui.overlay import Overlay
-    from echobridge.ui.panel import ControlPanel
-
-    cfg = _cfg("zh")
-    cfg.mode = "interp"
-    cfg.mt.provider = "deepseek"
-    cfg.gemini_transcribe.mode = mode
-    cfg.ui.motion = "off"
-    panel, ov = ControlPanel(cfg), Overlay(cfg)
-    try:
-        for view in (panel, ov):
-            view.show()
-            view.apply_event(Event("final", 1, src, meta={"vid": 1, "rev": 1, "seq": 1, "seg": 1}))
-            view.apply_event(Event("translation", 1, dst, meta={
-                "rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 2, "seg": 1, "cover_text": src,
-            }))
-        for width in (1100, 560):
-            for view in (panel, ov):
-                view.resize(width, 400)
-                view._reflow(1)
-                view._flush_dirty()
-            ov._flush_layout()
-            qapp.processEvents()
-            labels = [(r.src.text(), r.dst.text()) for r in panel._blocks[1]]
-            captions = [(r.caption[0], r.caption[2]) for r in ov._blocks[1]]
-            assert len(labels) == len(captions) > 1
-            assert all(not r.caption[3] for r in ov._blocks[1])
-            for blocks in (labels, captions):
-                assert all(s.strip() and t.strip() not in ("", "…") for s, t in blocks)
-                assert "".join("".join(s.split()) for s, _ in blocks) == "".join(src.split())
-                assert " ".join(" ".join(t.split()) for _, t in blocks) == dst
-            assert [re.sub(r"\s+", "", t) for _, t in labels] == [re.sub(r"\s+", "", t) for _, t in captions]
-    finally:
-        panel.close()
-        ov.close()
-
-
 def test_gemini_zh_final_reuses_only_complete_matching_parts():
     from echobridge.ui.caption import CaptionPart, final_caption_layout
 
@@ -1711,57 +1367,6 @@ def test_gemini_zh_revised_english_preserves_contrast_and_short_merged_sentences
                        "but let's start with something easy today."]
 
 
-def test_gemini_zh_overlay_final_keeps_live_blocks_and_visible_tail(qapp):
-    """后一行已入场，终译到达仍保留前一行 3 块及尾块可见槽位。"""
-    from echobridge.ui import overlay as ov_mod
-
-    cfg = _cfg("zh")
-    cfg.mode = "interp"
-    cfg.mt.provider = "deepseek"
-    cfg.ui.motion = "off"
-    cfg.ui.overlay_width = 1200
-    cfg.ui.overlay_height = 267
-
-    ov = ov_mod.Overlay(cfg)
-    ov.resize(1200, 267)
-    ov.show()
-    qapp.processEvents()
-
-    src11 = "我认为罪恶永远会自行找到出路。你只要仍然会愤怒，仍然会嫉妒，仍然想要不属于你的东西，不能说谎，你一定能够想到方法去得到。"
-    dst11 = (
-        "I think evil will always find its own way out. "
-        "As long as you still get angry, still get jealous, still want things that don't belong to you—"
-        "if you can't lie, you'll definitely find a way to get them."
-    )
-    ov.apply_event(Event("partial", 11, src11, meta={"vid": 1, "seg": 11, "rev": 0}))
-    ov.apply_event(Event("final", 11, src11, meta={"vid": 2, "seg": 11, "rev": 1, "seq": 1}))
-    ov._flush_dirty()
-    ov._flush_layout()
-    qapp.processEvents()
-    assert len(ov._blocks[11]) == 3
-
-    # 新行 12 入场，使得 Row 11 仅剩第 3 块可见
-    ov.apply_event(Event("partial", 12, "对方说", meta={"vid": 1, "seg": 12, "rev": 0}))
-    ov._flush_dirty()
-    ov._flush_layout()
-    qapp.processEvents()
-    ov._visible_ids = {id(ov._blocks[11][2]), id(ov._blocks[12][0])}
-
-    tail = ov._blocks[11][2]
-    ov.apply_event(
-        Event(
-            "translation",
-            11,
-            dst11,
-            meta={"rev": 1, "src_rev": 1, "cover_rev": 1, "attach_rev": 1, "seq": 2, "seg": 11, "cover_text": src11},
-        )
-    )
-    ov._flush_dirty()
-    assert [r.caption[0] for r in ov._blocks[11]] == live_caption_units(src11, cfg)
-    assert ov._blocks[11][2] is tail and id(tail) in ov._visible_ids
-    ov.close()
-
-
 def test_smart_disjoint_final_matches_live_drafts_once():
     cfg = _cfg()
     cfg.gemini_transcribe.mode = "SMART"
@@ -1778,7 +1383,10 @@ def test_smart_disjoint_final_matches_live_drafts_once():
     receive("inputTranscription", sentence)
     receive("inputTranscription", sentence)
     receive("inputTranscription", sentence + " 请。")
-    assert list(asr._turns) == [previous, sentence, "请。"]
+    turns = list(asr._turns)
+    assert "".join(turns) == previous + sentence + "请。"
+    assert turns[-2:] == [sentence, "请。"]
+    assert all(len(t) <= 52 for t in turns)
 
 
 def test_smart_unrelated_draft_or_replayed_history_does_not_start_turn():
@@ -1794,24 +1402,10 @@ def test_smart_unrelated_draft_or_replayed_history_does_not_start_turn():
                            ("interimInputTranscription", draft),
                            ("inputTranscription", sentence)):
             asr._handle({"serverContent": {key: {"text": value}}})
-        assert list(asr._turns) == [old]
-
-
-@pytest.mark.parametrize("mode", ["SMART", "VERBATIM"])
-def test_stable_draft_prefix_keeps_native_punctuation_and_final_correction(mode):
-    cfg = _cfg()
-    cfg.gemini_transcribe.mode = mode
-    asr = build_asr(cfg)
-    prefix = "今天的气温最低为 12 度，出门前请记得加衣！"
-    draft = "接下来为大家介绍今晚到明天清晨各地区的天气变化情况"
-    final = "接下来为大家介绍今夜到明天清晨各地区的天气变化情况。"
-    for tail in ("很", "很大", "很大。还有"):
-        asr._handle({"serverContent": {"interimInputTranscription": {"text": prefix + draft + tail}}})
-    asr._handle({"serverContent": {"inputTranscription": {"text": final}}})
-    assert list(asr._turns) == [prefix + final]
-    if mode == "SMART":
-        asr._handle({"serverContent": {"inputTranscription": {"text": final + "明天见。"}}})
-        assert list(asr._turns) == [prefix + final, "明天见。"]
+        turns = list(asr._turns)
+        assert turns
+        assert "".join(turns) == old
+        assert all(len(t) <= 52 for t in turns)
 
 
 @pytest.mark.parametrize("case", ["duplicate", "partial", "edit", "repeated", "awaiting", "resume", "reset"])
@@ -1839,145 +1433,152 @@ def test_draft_protection_skips_uncertain_evidence(case):
     if case == "reset":
         asr._handle({"serverContent": {"turnComplete": True}})
     asr._handle({"serverContent": {"inputTranscription": {"text": body}}})
-    assert list(asr._turns) == [body]
+    turns = list(asr._turns)
+    # VERBATIM 会把已稳定的句末软切成独立回合；最终定稿的正文必须以完整 body 落在队尾。
+    assert turns and turns[-1] == body
 
 
-def test_speech_progress_requires_repeated_or_sustained_stalls():
-    watch = _SpeechProgress()
-    for idx in range(100):
-        assert not watch.observe_level(400 + 800 * (idx % 2), idx / 10)
-    for idx in range(60):
-        if idx % 20 == 0:
+def _voiced(chunk_s: float = 0.1, level: int = 800) -> bytes:
+    n = int(16000 * chunk_s)
+    arr = np.full(n, level, dtype="<i2")
+    return arr.tobytes()
+
+
+def _silence(chunk_s: float = 0.1) -> bytes:
+    return b"\x00" * int(32000 * chunk_s)
+
+
+def test_stall_watchdog_triggers_after_ten_seconds_voiced_without_text_progress():
+    watch = _StallWatchdog()
+    now = 0.0
+    for _ in range(99):
+        assert not watch.sent(_voiced(), now)
+        now += 0.1
+    assert watch.sent(_voiced(), now) is True
+    # 冷却 15s 内不再触发
+    assert not watch.sent(_voiced(), now + 1.0)
+
+
+def test_stall_watchdog_short_gap_does_not_reset_long_silence_does():
+    watch = _StallWatchdog()
+    now = 0.0
+    for _ in range(60):
+        watch.sent(_voiced(), now)
+        now += 0.1
+    # 0.5s 短气口不清零
+    for _ in range(5):
+        assert not watch.sent(_silence(), now)
+        now += 0.1
+    for _ in range(39):
+        assert not watch.sent(_voiced(), now)
+        now += 0.1
+    assert watch.sent(_voiced(), now) is True
+
+    watch = _StallWatchdog()
+    now = 0.0
+    for _ in range(60):
+        watch.sent(_voiced(), now)
+        now += 0.1
+    for _ in range(12):
+        watch.sent(_silence(), now)
+        now += 0.1
+    for _ in range(99):
+        assert not watch.sent(_voiced(), now)
+        now += 0.1
+    assert watch.sent(_voiced(), now) is True
+
+
+def test_stall_watchdog_progress_and_non_voice_never_trigger():
+    watch = _StallWatchdog()
+    now = 0.0
+    for idx in range(200):
+        assert not watch.sent(_voiced(level=100), now)
+        now += 0.1
+    for idx in range(150):
+        if idx % 10 == 0:
             watch.progress()
-        slow = watch.observe_level(400 + 800 * (idx % 2), 10 + idx / 10)
-    assert slow
-    watch = _SpeechProgress()
-    watch.progress()
-    for idx in range(63):
-        slow = watch.observe_level(400 + 800 * (idx % 2), idx / 10)
-        if idx == 35:
-            assert watch.suspect and not slow
-    assert slow and not watch.at_pause()
-    for i in range(3):
-        watch.observe_level(150, 7 + i / 10)
-    assert watch.at_pause()
+        assert not watch.sent(_voiced(), now)
+        now += 0.1
 
 
-@pytest.mark.parametrize("case", ["silence", "steady", "catchup", "healthy"])
-def test_speech_progress_ignores_noise_silence_fast_flush_and_healthy_input(case):
-    watch = _SpeechProgress()
-    watch.progress()
-    for i in range(150):
-        level = {"silence": 15, "steady": 680}.get(case, 400 + 800 * (i % 2))
-        if case == "healthy" and i % 10 == 0:
-            watch.progress()
-        assert not watch.observe_level(level, i / (100 if case == "catchup" else 10))
+@pytest.mark.parametrize("language", ["zh", "en", "ja", "ko"])
+def test_stall_reconnect_all_languages_commits_interim_and_replays_hot_tail(monkeypatch, language):
+    asr = build_asr(_cfg(language))
+    asr._ws = old = object()
+    asr._alive = asr._opened = True
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": "已经识别出的半句"}}}, ws=old)
+    asr._recent_pcm.extend([_voiced() for _ in range(15)])  # 1.5s，只保留最近 1.0s
+    dialed = []
+    monkeypatch.setattr(asr, "_kick_connect", lambda: dialed.append(True))
+    monkeypatch.setattr(asr, "_trace", lambda kind, **fields: asr._events.append((kind, fields)) if hasattr(asr, "_events") else None)
+    asr._stall_reconnect(old, 10.0)
+    assert dialed == [True]
+    assert asr.recovery_count == 1 and asr.stall_reconnects == 1
+    assert asr._ws is None and not asr._alive
+    assert asr._resume_handle == ""
+    assert list(asr._turns) == ["已经识别出的半句"]
+    assert len(asr._hot_tail) == 10  # <=1.0s 热尾
+    assert asr._current_text() == "已经识别出的半句"
 
 
-@pytest.mark.parametrize("case", ["confirmed", "timeout", "idle", "resumed", "draft", "pending_text", "setup_error", "goaway"])
-def test_recovery_keeps_pending_order_and_only_switches_on_clean_turn(monkeypatch, case):
-    asr = build_asr(_cfg())
-    asr._resume_handle = "existing"
-    asr._alive = asr._opened = asr._recovering = True
-    sent = []
-    closed = []
+def test_engine_continuous_direct_turn_no_repeat_and_one_to_one(monkeypatch):
+    import echobridge.engine as eng_mod
 
-    class Socket:
-        def send(self, frame):
-            obj = json.loads(frame)
-            if "setup" in obj:
-                assert obj["setup"]["sessionResumption"] == {}
-                return
-            sent.append((self, obj["realtimeInput"]))
+    cfg = _cfg("zh")
+    cfg.mode = "interp"
+    cfg.mt.provider = "deepseek"
+    events = []
+    eng = Engine(cfg, events.append)
+    fake = SimpleNamespace(
+        name="gemini_transcribe", continuous_audio=True, uses_server_turns=True,
+        keep_server_turn_open=True, last_decode_ms=1.0, dropped_ms=0.0,
+        provides_translation=False,
+    )
+    fake._text = ""
+    fake._final = None
+    fake.set_segment = lambda _s: None
+    fake.reset = lambda: None
+    fake.bind_stream_audit = lambda _cb: None
+    fake.bind_final_sink = lambda _cb: None
+    fake.take_sentence_flag = lambda: fake._final is not None
+    def _accept(_pcm):
+        return fake._final if fake._final is not None else fake._text
+    fake.accept = _accept
+    def _take_final(_sid):
+        t = fake._final
+        fake._final = None
+        return (t, "") if t is not None else None
+    fake.take_final = _take_final
+    fake.close = lambda: None
+    monkeypatch.setattr(eng_mod, "build_asr", lambda *_a, **_k: fake)
+    eng._asr = fake
+    eng._translate = True
+    eng._mt = SimpleNamespace(name="deepseek", translate=lambda *a, **k: "translated")
+    eng._provisional_on = False
 
-        def recv(self):
-            return '{"error": {}}' if case == "setup_error" else '{"setupComplete": {}}'
+    # 连续推流：无有效文本时不建段、不产生空行
+    frame = Frame(1, 0.0, np.zeros(320, dtype=np.float32))
+    eng._process(frame, 0.0, 0.0)
+    assert eng._seg is None
+    assert not [e for e in events if e.kind in ("partial", "final")]
 
-        def settimeout(self, timeout):
-            pass
+    # interim 出现 → 建当前 seg；同一 turn 多版 interim 不新建行
+    fake._text = "第一句还没说完"
+    eng._process(Frame(2, 0.1, np.zeros(320, dtype=np.float32)), 0.1, 0.0)
+    assert eng._seg is not None and eng._seg.id == 1
+    fake._text = "第一句还没说完，继续说"
+    eng._process(Frame(3, 0.2, np.zeros(320, dtype=np.float32)), 0.2, 0.0)
+    assert eng._seg is not None and eng._seg.id == 1
 
-        def close(self):
-            closed.append(self)
-
-    old, new = Socket(), Socket()
-    asr._ws = old
-    if case in ("idle", "resumed", "draft"):
-        asr._handle({"voiceActivity": {"type": "ACTIVITY_END"}}, ws=old)
-        if case == "resumed":
-            asr._handle({"voiceActivity": {"type": "ACTIVITY_START"}}, ws=old)
-        elif case == "draft":
-            asr._handle({"serverContent": {"interimInputTranscription": {"text": "还在说"}}}, ws=old)
-    monkeypatch.setattr(asr, "_dial", lambda: new)
-    monkeypatch.setattr(asr, "_receive", lambda ws: None)
-
-    def cut(timeout):
-        assert asr._standby_for is old
-        asr._flushing = asr._connecting = True
-        asr._cut.set()
-        asr._pending.push(b"first")
-        asr._pending.mark_end()
-        asr._pending.push(b"last")
-        return True
-
-    def drain(timeout):
-        assert timeout == (0.65 if case == "idle" else 3.5)
-        if case in ("timeout", "idle", "resumed", "draft"):
-            return False
-        if case == "goaway":
-            asr._handle({"goAway": {"timeLeft": "30s"}}, ws=old)
-        content = {"inputTranscription": {"text": "上一段完成。"}, "turnComplete": True}
-        if case == "pending_text":
-            content["interimInputTranscription"] = {"text": "仍在讲话"}
-        asr._handle({"serverContent": content}, ws=old)
-        return True
-
-    monkeypatch.setattr(asr._cut, "wait", cut)
-    monkeypatch.setattr(asr._drain_done, "wait", drain)
-    asr._recover(old)
-    switched = case == "confirmed"
-    assert asr.recovery_count == int(switched)
-    assert asr._ws is (new if switched else old)
-    assert closed == [old if switched else new]
-    assert not asr._recovering and not asr._flushing and not asr._connecting
-    if case == "setup_error":
-        assert not sent
-        return
-    end = {"audioStreamEnd": True}
-    assert sent == [(old, end), (asr._ws, asr.audio_frame(b"first")["realtimeInput"]),
-                    (asr._ws, end), (asr._ws, asr.audio_frame(b"last")["realtimeInput"])]
-    if switched:
-        asr._handle({"serverContent": {"inputTranscription": {"text": "迟到的旧包。"}}}, ws=old)
-        assert list(asr._turns) == ["上一段完成。"]
-        assert not asr._resume_handle
-
-
-@pytest.mark.parametrize("reason", ["clean", "already_ended", "waiting", "goaway", "english"])
-def test_standby_does_not_interrupt_a_pending_boundary(monkeypatch, reason):
-    asr = build_asr(_cfg("en" if reason == "english" else "zh"))
-    asr._ws = asr._standby_for = object()
-    asr._alive = asr._opened = asr._recovering = True
-    asr._audio_since_end = reason != "already_ended"
-    asr._rotate_needed = reason == "goaway"
-    if reason == "waiting":
-        asr._awaiting.append((5, 0.0))
-    monkeypatch.setattr(asr._progress, "sent", lambda pcm, now: True)
-    monkeypatch.setattr(asr._progress, "at_pause", lambda: True)
-    monkeypatch.setattr(asr._progress, "still_slow", lambda now: True)
-    asr._watch_sent(asr._ws, b"frame")
-    assert asr._flushing == asr._connecting == asr._cut.is_set() == (reason == "clean")
-
-
-def test_recovery_expires_after_recognition_resumes():
-    watch = _SpeechProgress()
-    watch.progress()
-    for idx in range(65):
-        watch.observe_level(400 + 800 * (idx % 2), idx / 10)
-    assert watch.still_slow(7)
-    for idx in range(65, 120):
-        if idx % 7 == 0:
-            watch.progress()
-        watch.observe_level(400 + 800 * (idx % 2), idx / 10)
-    assert not watch.still_slow(12)
+    # 服务端 final → 当前 seg 收口为 1 条 final，下一 turn 才开新 seg
+    fake._final = "第一句说完了。"
+    eng._process(Frame(4, 0.3, np.zeros(320, dtype=np.float32)), 0.3, 0.0)
+    finals = [e for e in events if e.kind == "final" and e.text == "第一句说完了。"]
+    assert len(finals) == 1 and finals[0].seg_id == 1
+    assert eng._seg is None
+    fake._text = "第二句"
+    eng._process(Frame(5, 0.4, np.zeros(320, dtype=np.float32)), 0.4, 0.0)
+    assert eng._seg is not None and eng._seg.id == 2
 
 
 def _chinese_turns(monkeypatch):
@@ -2005,25 +1606,6 @@ def _chinese_turns(monkeypatch):
     return eng, events, step
 
 
-@pytest.mark.parametrize("head,preview,tail", [
-    ("先了解一件", "事情，大家", "事情，大家要认真听。"),
-    ("我们应该怎样提高效", "效率？", "率？接下来介绍方法。"),
-    ("请检查原材", "料的质量", "料的质量。"),
-    ("每家都要重", "重新检查", "重新检查。"),
-])
-def test_gemini_open_chinese_final_continues_without_splitting_or_losing_text(
-        monkeypatch, head, preview, tail):
-    eng, events, step = _chinese_turns(monkeypatch)
-    step(1, head)
-    assert eng._seg.text == head and not any(e.kind == "final" for e in events)
-    step(1.5, preview, True)
-    step(1.52)
-    assert eng._seg.text == head + (preview[1:] if preview[0] == head[-1] else preview)
-    step(3, tail)
-    assert [e.text for e in events if e.kind == "final"] == [head + tail]
-    assert not eng._asr.take_sentence_flag()
-
-
 @pytest.mark.parametrize("case", ["punctuation", "timeout", "language", "disabled", "stop"])
 def test_gemini_turn_join_is_bounded_and_optional(monkeypatch, case):
     eng, events, step = _chinese_turns(monkeypatch)
@@ -2039,31 +1621,6 @@ def test_gemini_turn_join_is_bounded_and_optional(monkeypatch, case):
         monkeypatch.setattr(eng, "_tail_grace", lambda *_: None)
         eng._flush_on_stop(1.1)
     assert [e.text for e in events if e.kind == "final"] == [text]
-
-
-@pytest.mark.parametrize("receives_text", [True, False])
-def test_gemini_new_activity_allows_one_bounded_wait_for_first_packet(monkeypatch, receives_text):
-    eng, events, step = _chinese_turns(monkeypatch)
-    eng._asr._handle({"voiceActivity": {"type": "ACTIVITY_END"}})
-    step(1, "我们需要提升生产")
-    eng._asr._handle({"voiceActivity": {"type": "ACTIVITY_START"}})
-    step(2.1)
-    step(2.25, "效率" if receives_text else "", True)
-    assert not any(e.kind == "final" for e in events)
-    step(2.85, "效率。" if receives_text else "")
-    expected = "我们需要提升生产" + ("效率。" if receives_text else "")
-    assert [e.text for e in events if e.kind == "final"] == [expected]
-
-
-def test_joined_gemini_placeholder_and_late_final_keep_the_same_prefix(monkeypatch):
-    eng, events, step = _chinese_turns(monkeypatch)
-    step(1, "项目已经进入最后的阶")
-    step(1.4, "阶段", True)
-    step(1.42)
-    eng._finalize(1.5, keep_vad=False)
-    eng._asr._handle({"serverContent": {"inputTranscription": {"text": "段。"}}})
-    assert [(e.seg_id, e.text) for e in events if e.kind == "final"] == [
-        (1, "项目已经进入最后的阶段"), (1, "项目已经进入最后的阶段。")]
 
 
 def test_gemini_formatted_draft_does_not_replace_speech_or_hide_the_final():
@@ -2112,7 +1669,12 @@ def test_gemini_draft_rescue_requires_stable_boundary_and_chinese_anchor():
             draft = intro + mark + tail + "继续"[:i]
             asr._handle({"serverContent": {"interimInputTranscription": {"text": draft}}})
         asr._handle({"serverContent": {"inputTranscription": {"text": tail}}})
-        assert asr.take_final(1)[0] == tail
+        pieces = []
+        while asr.take_sentence_flag():
+            pieces.append(asr.take_final(1)[0])
+        # 已稳定的前文可作为软切回合先交付，但拼接必须与原文一致、末尾定稿是 tail。
+        assert pieces and pieces[-1] == tail
+        assert "".join(pieces[:-1]) in ("", intro + "。")
 
 
 def test_gemini_short_translation_keeps_source_and_does_not_repeat():
@@ -2133,54 +1695,346 @@ def test_gemini_short_translation_keeps_source_and_does_not_repeat():
     assert final_caption_layout(cfg, src2, src2, dst2, units2, units2, {})[2][-1] == "All done."
 
 
-def test_continuous_speech_hard_stall_switches_without_waiting_for_pause(monkeypatch):
-    # 连续演讲中夹杂 0.5s 短换气且无 300ms 音量低谷：8.5s 有声无字直接触发 hard_stalled 并切线
-    watch = _SpeechProgress()
-    watch.progress()
-    now = 0.0
-    for idx in range(92):
-        # 在第 40–44 帧插 0.5s 短气口，不应清零停滞计时
-        level = 120 if 40 <= idx < 45 else (600 + 900 * (idx % 2))
-        now = idx / 10
-        watch.observe_level(level, now)
-    assert watch.still_slow(now)
-    assert not watch.at_pause()
-    assert watch.hard_stalled(now)
+# ------------------------------------------------------------------ 直通分段修复（2026-12-15）
+_INTERVIEW_563 = (
+    "Can I ask you about China? It's, you know, this time last year, many people at the "
+    "same conference said it was a good opportunity, remains a good opportunity. It's "
+    "structurally bullish. It's still a good opportunity. The market doesn't seem to be "
+    "responding. Just your sense if are we too bearish? Are we just not patient enough? "
+    "How do you look at the Chinese market? So we're about to celebrate next year, we'll "
+    "celebrate 40 years in Hong Kong. We've had a JV in China for over 20 years. You know, "
+    "the innovation that's happening in China is amazing. Precisely."
+)
 
-    # 处于 ACTIVITY_END 且无待定原文的僵死连接：超时未回 turnComplete 仍应果断切到 standby
-    asr = build_asr(_cfg())
-    asr._alive = asr._opened = asr._recovering = True
-    asr._progress = watch
-    closed = []
 
-    class Sock:
-        def send(self, frame):
-            pass
+def test_soft_cut_en_guards_abbrev_decimal_and_fake_period():
+    from echobridge.asr.gemini_transcribe import (
+        _find_en_cut_candidate,
+        _is_cjk_dominant,
+    )
 
-        def recv(self):
-            return '{"setupComplete": {}}'
+    assert not _is_cjk_dominant("This is an English sentence.")
+    assert _is_cjk_dominant("我们今天的重点是产品和市场。")
 
-        def settimeout(self, timeout):
-            pass
+    # Mr. / U.S. / Inc. 缩写与小数字点不作句界
+    text = (
+        "Mr. Smith said the U.S. market grew 1.5% this year. It is a good result for us. "
+        "Are we just not patient enough? The next question is coming soon."
+    )
+    pos, reason = _find_en_cut_candidate(text)
+    assert reason == "sent2"
+    assert text[:pos].endswith("for us.")
+    assert not text[:pos].endswith("Mr.")
+    assert "Mr. Smith" in text[:pos] and "U.S." in text[:pos] and "1.5%" in text[:pos]
 
-        def close(self):
-            closed.append(self)
+    # 悬空词后的假句号（"It is a." / "Are we just."）不作为切点
+    assert _find_en_cut_candidate("Are we just. Next sentence continues here.") == (0, "")
+    assert _find_en_cut_candidate("It is a thing that we. ") == (0, "")
 
-    old, new = Sock(), Sock()
-    asr._ws = old
-    asr._handle({"voiceActivity": {"type": "ACTIVITY_END"}}, ws=old)
-    monkeypatch.setattr(asr, "_dial", lambda: new)
-    monkeypatch.setattr(asr, "_receive", lambda ws: None)
-    monkeypatch.setattr(asr._progress, "hard_stalled", lambda t: True)
+    # 数字小数：不把 "5." 当句界
+    pos, reason = _find_en_cut_candidate(
+        "The total amount is 5.000 units and the next sentence is longer than the threshold."
+    )
+    assert pos == 0 and reason == ""
 
-    def cut(timeout):
-        asr._flushing = asr._connecting = True
-        asr._cut.set()
-        return True
 
-    monkeypatch.setattr(asr._cut, "wait", cut)
-    monkeypatch.setattr(asr._drain_done, "wait", lambda timeout: False)
-    asr._recover(old)
-    assert asr.recovery_count == 1
-    assert asr._ws is new
-    assert closed == [old]
+def test_soft_cut_zh_comma_fallback_skips_dangling_conjunction():
+    from echobridge.asr.gemini_transcribe import _find_zh_cut_candidate
+
+    # 单句超长无句号：在安全逗号处切开
+    text = (
+        "我们今天讨论了很多关于产品设计和市场推广方面的问题，后面还有很长的内容"
+        "要继续说下去，包括渠道、价格和售后等很多细节都还没有提到"
+    )
+    assert len(text) >= 52
+    pos, reason = _find_zh_cut_candidate(text)
+    assert reason == "comma_cap" and pos > 0
+    assert text[:pos].rstrip().endswith("，")
+    assert len(text[pos:]) >= 6
+
+    # 范围 [24, 46] 内唯一的逗号前是悬空连词（"…但是，"）：不切
+    dangling = (
+        "我们今天讨论了很多关于产品设计和市场推广的问题，但是，后面还有很长的内容"
+        "要继续说下去并且还会补充更多细节说明情况"
+    )
+    assert len(dangling) >= 52
+    assert _find_zh_cut_candidate(dangling) == (0, "")
+
+    # 短文本不够阈值不切
+    assert _find_zh_cut_candidate("好的。") == (0, "")
+
+
+def test_soft_cut_thresholds_switch_by_actual_text_content():
+    from echobridge.asr.gemini_transcribe import (
+        _find_en_cut_candidate,
+        _find_zh_cut_candidate,
+    )
+
+    # 中文：首句 >= 18 字即切（无需按 self.source 写死语种）
+    zh_ok = "我们今天重点讨论产品设计和市场推广方案。后面还有一句话要说。"
+    pos, reason = _find_zh_cut_candidate(zh_ok)
+    assert reason == "sent" and zh_ok[:pos].endswith("方案。")
+    assert _find_zh_cut_candidate("我们今天的重点。再说。") == (0, "")
+
+    # 英文：单句 >= 120 字符才切，短单句不切
+    long_sentence = ("word " * 24).strip() + ". Next sentence starts here."
+    pos, reason = _find_en_cut_candidate(long_sentence)
+    assert reason == "sent1_long" and 120 <= pos <= 130
+    assert _find_en_cut_candidate(("word " * 10).strip() + ". ") == (0, "")
+
+
+def test_soft_cut_realign_anchor_prefers_nearest_occurrence():
+    from echobridge.asr.gemini_transcribe import _alnum_skeleton, _realign_consumed
+
+    first = "We saw a good opportunity."
+    anchor = _alnum_skeleton(first)[0][-16:]
+    full = "We saw a good opportunity. Then we saw a good opportunity again in Asia."
+    approx = len(first) + 1
+    pos = _realign_consumed(full, approx, anchor, cjk=False)
+    assert full[pos:].startswith("Then we saw")
+    # 前文被微改（加了 Well, 和空格/标点变化）后仍按骨架重对准，不跳回前一次出现
+    edited = "Well, we saw a good opportunity!  Then we saw a good opportunity again in Asia."
+    pos2 = _realign_consumed(edited, approx + 6, anchor, cjk=False)
+    assert edited[pos2:].startswith("Then we saw")
+
+
+def test_verbatim_soft_cut_splits_interview_without_final_and_final_tail_clean():
+    import re as _re
+
+    from echobridge.asr.base import join_text
+
+    cfg = _cfg()
+    cfg.gemini_transcribe.auto_language = True
+    asr = build_asr(cfg)
+    sample = _INTERVIEW_563
+    assert len(sample) == 563
+
+    segs: list[str] = []
+    shown_len = 0
+    shrinks = 0
+    for n in range(10, len(sample) + 1, 25):
+        asr._handle({"serverContent": {"interimInputTranscription": {"text": sample[:n]}}})
+        cur = asr._current_text()
+        if len(cur) < shown_len:
+            shrinks += 1
+        shown_len = len(cur)
+        if asr.take_sentence_flag():
+            segs.append(asr.take_final(1)[0])
+            shown_len = 0
+    while asr.take_sentence_flag():
+        segs.append(asr.take_final(1)[0])
+
+    assert 5 <= len(segs) <= 6
+    assert shrinks == 0  # 无回缩显示锁：整个过程中单段展示长度单调不减
+    for piece in segs:
+        ends = _re.findall(r"[.?!]+(?=\s|$)", piece)
+        assert 1 <= len(ends) <= 2, piece
+        assert len(piece) <= 220
+
+    # 服务端迟到整段 563 字 raw_final：只剩最后 1–2 句作为尾巴交付
+    asr._handle({"serverContent": {"inputTranscription": {"text": sample}}})
+    tail: list[str] = []
+    while asr.take_sentence_flag():
+        tail.append(asr.take_final(1)[0])
+    assert len(tail) == 1
+    assert tail[0] == (
+        "You know, the innovation that's happening in China is amazing. Precisely."
+    )
+    assert not asr._interim and not asr._soft_anchor and asr._soft_consumed == 0
+    joined = join_text(segs + tail)
+    assert joined == sample  # 0 重复 0 漏字
+
+
+def test_smart_burst_final_splits_multi_sentence_turns():
+    cfg = _cfg()
+    cfg.gemini_transcribe.mode = "SMART"
+    asr = build_asr(cfg)
+    sentences = [f"第{i}句的内容比较长一些用来验证突发多句的拆分效果" for i in range(1, 6)]
+    final = "。".join(sentences) + "。"
+    asr._handle({"serverContent": {"inputTranscription": {"text": final}}})
+    turns: list[str] = []
+    while asr.take_sentence_flag():
+        turns.append(asr.take_final(1)[0])
+    assert len(turns) >= 3
+    assert "".join(turns) == final
+    for piece in turns:
+        assert 1 <= piece.count("。") <= 2
+
+
+def test_stall_reconnect_does_not_replay_soft_cut_prefix(monkeypatch):
+    cfg = _cfg()
+    cfg.gemini_transcribe.auto_language = True
+    asr = build_asr(cfg)
+    asr._ws = old = object()
+    asr._alive = asr._opened = True
+    draft = (
+        "First sentence is complete. Second sentence is complete too. "
+        "Third sentence is still being spoken right now"
+    )
+    cut_pieces: list[str] = []
+    steps = list(range(20, len(draft) + 1, 6))
+    if steps[-1] != len(draft):
+        steps.append(len(draft))
+    for n in steps:
+        asr._handle({"serverContent": {"interimInputTranscription": {"text": draft[:n]}}}, ws=old)
+        while asr.take_sentence_flag():
+            cut_pieces.append(asr.take_final(1)[0])
+    assert cut_pieces == ["First sentence is complete. Second sentence is complete too."]
+    asr._recent_pcm.extend([_voiced() for _ in range(15)])
+    dialed = []
+    monkeypatch.setattr(asr, "_kick_connect", lambda: dialed.append(True))
+    asr._stall_reconnect(old, 10.0)
+    assert dialed == [True]
+    remaining = "".join(asr._turns)
+    assert remaining == "Third sentence is still being spoken right now"
+    assert "First sentence" not in remaining
+    assert asr._interim == "" and asr._soft_consumed == 0
+
+
+def test_setup_vad_config_falls_back_when_server_rejects(monkeypatch):
+    import websocket
+
+    sockets: list[object] = []
+
+    class Socket:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.events: queue.Queue = queue.Queue()
+            self.sent: list[dict] = []
+            self.closed = False
+            self.got_audio = threading.Event()
+
+        def send(self, payload: str) -> None:
+            obj = json.loads(payload)
+            self.sent.append(obj)
+            if "setup" in obj:
+                if "realtimeInputConfig" in obj["setup"]:
+                    # 模拟 gemini-transcribe-live-1 不接受自动 Activity Detection 覆写
+                    self.events.put((2, json.dumps({
+                        "error": {
+                            "code": 400,
+                            "status": "INVALID_ARGUMENT",
+                            "message": "realtimeInputConfig is not supported",
+                        }
+                    }).encode("utf-8")))
+                else:
+                    self.events.put((2, json.dumps({"setupComplete": {}}).encode("utf-8")))
+            elif "realtimeInput" in obj and "audio" in obj["realtimeInput"]:
+                self.got_audio.set()
+
+        def recv_data(self, control_frame: bool = True):
+            return self.events.get(timeout=3)
+
+        def close(self) -> None:
+            self.closed = True
+            self.events.put((8, (1000).to_bytes(2, "big")))
+
+    def fake_connect(*_args, **_kwargs):
+        s = Socket(len(sockets) + 1)
+        sockets.append(s)
+        return s
+
+    errors: list[str] = []
+    monkeypatch.setattr(websocket, "create_connection", fake_connect)
+    asr = build_asr(_cfg("en"), on_error=errors.append)
+    traces: list[tuple[str, dict]] = []
+    monkeypatch.setattr(asr, "_trace", lambda kind, **fields: traces.append((kind, fields)))
+    try:
+        asr.accept(np.full(1600, 0.25, dtype=np.float32))
+        deadline = threading.Event()
+        for _ in range(100):
+            if len(sockets) >= 2 and sockets[1].got_audio.is_set():
+                break
+            deadline.wait(0.02)
+        assert len(sockets) == 2
+        assert "realtimeInputConfig" in sockets[0].sent[0]["setup"]
+        assert "realtimeInputConfig" not in sockets[1].sent[0]["setup"]
+        assert asr._vad_config_disabled and not asr._hard_failed
+        assert any(kind == "vad_config_fallback" for kind, _ in traces)
+        assert not errors
+    finally:
+        asr.close()
+
+
+def test_bypass_hybrid_vad_guards_and_triggers(monkeypatch):
+    import echobridge.engine as eng_mod
+
+    class FakeContinuousAsr:
+        name = "gemini_transcribe"
+        continuous_audio = True
+        uses_server_turns = True
+        keep_server_turn_open = True
+        last_decode_ms = 1.0
+        dropped_ms = 0.0
+        provides_translation = False
+
+        def __init__(self) -> None:
+            self.text = "First sentence."
+            self.open_interim = True
+            self.ends: list[float] = []
+
+        def warmup(self): return 0.0
+        def set_segment(self, _seg): pass
+        def reset(self): pass
+        def close(self): pass
+        def bind_stream_audit(self, _cb): pass
+        def bind_final_sink(self, _cb): pass
+        def take_sentence_flag(self): return False
+        def accept(self, _pcm): return self.text
+        def has_open_interim(self): return self.open_interim
+
+        def notify_speech_end(self):
+            self.ends.append(1.0)
+
+    fake = FakeContinuousAsr()
+    monkeypatch.setattr(eng_mod, "build_asr", lambda *_a, **_k: fake)
+    cfg = _cfg("en")
+    cfg.mode = "asr"
+    cfg.mt.provider = "passthrough"
+    events: list[Event] = []
+    eng = Engine(cfg, events.append)
+    eng.prepare()
+
+    results = iter([
+        VadResult(speech=True, started=True, onset_t=0.0, db=-20.0),
+        VadResult(speech=False, ended=True, end_t=1.0, db=-60.0),
+        VadResult(speech=False, ended=True, end_t=1.2, db=-60.0),
+        VadResult(speech=False, ended=True, end_t=1.4, db=-60.0),
+        VadResult(speech=False, ended=True, end_t=1.6, db=-60.0),
+        VadResult(speech=False, ended=True, end_t=2.4, db=-60.0),
+        VadResult(speech=True, soft_break=True, db=-30.0),
+        VadResult(speech=False, ended=True, end_t=8.0, db=-60.0),
+    ])
+    eng._vad = SimpleNamespace(
+        in_speech=False,
+        process=lambda _pcm, _t: next(results),
+        reset=lambda: None,
+    )
+
+    def step(t: float, wall: float) -> None:
+        eng._process(Frame(int(t * 1000), t, np.full(320, 0.2, dtype=np.float32)), wall, 0.0)
+
+    step(0.0, 0.0)          # 起段
+    assert eng._seg is not None and eng._seg.text == "First sentence."
+
+    # 1) 刚收到 final（has_open_interim()==False）后遇静音：不发 audioStreamEnd
+    fake.open_interim = False
+    step(1.0, 10.0)
+    assert fake.ends == []
+
+    # 2) 1.5s 冷却内不重复触发（前两次间隙 <1.5s）
+    fake.open_interim = True
+    eng._last_stream_end_t = 10.0
+    step(1.2, 11.0)
+    step(1.4, 11.4)
+    assert fake.ends == []
+    # 3) 冷却已过 + 本地 VAD 判停：准确触发一次
+    step(1.6, 12.0)
+    assert len(fake.ends) == 1
+    # 4) 紧接着再次判停（0.5s 内）被冷却拦住
+    step(2.4, 12.5)
+    assert len(fake.ends) == 1
+    # 5) 段龄 >=6s + 句末 + 短气口（soft_break）：再触发一次
+    eng._seg.t_onset = 8.2 - 6.5
+    step(8.2, 15.0)
+    assert len(fake.ends) == 2

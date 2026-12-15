@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import zlib
 
@@ -71,8 +72,7 @@ class HighlightLabel(QLabel):
                 bg = QColor(color)
                 bg.setAlpha(58)
                 fmt.setBackground(bg)
-        if bold:
-            fmt.setFontWeight(QFont.Weight.Bold)
+        fmt.setFontWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
         if scale and scale != 100:
             font = QFont(self.font())
             base_px = QFontInfo(self.font()).pixelSize()
@@ -96,6 +96,7 @@ class HighlightLabel(QLabel):
             px = max(1, int(round(base_px * scale / 100.0)))
             if px > 0:
                 font.setPixelSize(px)
+            font.setBold(bool(bold))
             fmt.setFont(font)
         return fmt
 
@@ -165,6 +166,8 @@ class HighlightLabel(QLabel):
             y += height_sum
             base += len(part) + 1
         total = y
+        if len(self._layouts_cache) >= 16:
+            self._layouts_cache.pop(next(iter(self._layouts_cache)))
         self._layouts_cache[key] = (layouts, total)
         return layouts, total
 
@@ -173,7 +176,7 @@ class HighlightLabel(QLabel):
             return super().heightForWidth(width)
         _, total = self._build_layouts(width)
         mt, mb = self._pad()
-        return int(round(total)) + mt + mb
+        return math.ceil(total) + mt + mb
 
     def sizeHint(self):  # noqa: N802
         if not self._spans:

@@ -464,7 +464,7 @@ class UiConfig:
     #: **只影响绘制**：事件、翻译、封口一律不等动画。
     motion: str = "soft"
     #: 滚动时长（毫秒）。期间合并新的显示更新。
-    motion_ms: int = 720
+    motion_ms: int = 450
     #: 左侧字幕内容列占整条字幕带的宽度比例。字号随窗口尺寸缩放。
     content_ratio: float = 0.95
     #: 悬浮字幕常规译文是否加粗。默认 False（Normal 400），
@@ -532,6 +532,8 @@ class TermsConfig:
     panel_color: str = ""
     panel_show_explain: bool = False
     panel_max_rows: int = 200
+    #: compact_stream 模式下右侧术语框体同词跨行去重冷却窗（秒）；0 = 关闭
+    panel_dedup_window_s: int = 45
 
     def resolved_glossary_path(self, cfg: "AppConfig") -> str:
         for value in (
@@ -592,6 +594,9 @@ def _clean_terms(terms: "TermsConfig", defaults: "TermsConfig") -> "TermsConfig"
     if terms.panel_auto_hide_s and terms.panel_auto_hide_s < 10:
         terms.panel_auto_hide_s = defaults.panel_auto_hide_s
     terms.panel_max_rows = _int_or(terms.panel_max_rows, defaults.panel_max_rows, 10, 1000)
+    terms.panel_dedup_window_s = _int_or(
+        terms.panel_dedup_window_s, defaults.panel_dedup_window_s, 0, 600
+    )
     terms.ai_max_terms_per_sentence = _int_or(
         terms.ai_max_terms_per_sentence, defaults.ai_max_terms_per_sentence, 1, 12
     )

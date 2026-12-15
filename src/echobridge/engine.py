@@ -29,7 +29,7 @@ from .asr.factory import build_asr
 from .audio.capture import AudioCapture
 from .audio.frame import Frame
 from .audio.vad import build_vad
-from .config import AppConfig
+from .config import AppConfig, LOG_DIR
 from .usage import UsageTracker
 from .events import Event, SegmentTiming
 from .metrics import LatencyLog, MtAudit
@@ -75,7 +75,13 @@ from .subtitle import (
 MT_INBOX_CAP = 16
 #: 草稿一次最多送这么多字。超过就在**句末**截断（不是硬截），
 #: 否则界面按句对齐会把半句译文贴到错块上。
-PROVISIONAL_MAX_CHARS = 360
+PROVISIONAL_MAX_CHARS = 600
+#: 直通草稿上限与 `LlmTranslator.max_tokens = 1200` 对齐：超长无停顿段不再因截回
+#: 同一前缀而永久停译（见 `_maybe_provisional`）。
+DIRECT_PROVISIONAL_MAX_CHARS = 1200
+#: 旁路 Hybrid VAD（只读本地静音，不截断上行）的冷却与长段催促阈值（秒）。
+HYBRID_VAD_COOLDOWN_S = 1.5
+HYBRID_VAD_LONG_AGE_S = 6.0
 
 # 两条通道共用腾讯账号。按各自的最早发送时间限速，历史补译不会抢占当前句的额度。
 # 任意 60 秒内，本引擎最多发 37 条当前句和 20 条历史终译。
@@ -215,6 +221,9 @@ class Engine:
         self._mai_draft_enabled = False
         self._mai_draft_busy = False
         self._mai_final_row = 0
+        #: Gemini 直通路径的最新草稿译文：row -> (送译原文, 译文, rev)。
+        #: 定稿同文时 0ms 晋升为终译，避免重复调用与闪回。
+        self._direct_drafts: dict[int, tuple[str, str, int]] = {}
         #: close() 返回之后才置：代表本场不会再有新的 ASR 尾包。
         #: 只看 `_stop` 会提前退（close 还没交尾包时队列可能恰好为空）。
         self._feeder_stop = threading.Event()
@@ -323,6 +332,7 @@ class Engine:
         self._last_block_t = 0.0
         # 上一次给云端送保活静音的时刻（见 _keepalive）
         self._last_keepalive = 0.0
+        self._last_stream_end_t = 0.0
         self._timings: dict[int, SegmentTiming] = {}
         self._context: deque[tuple[str, str]] = deque(maxlen=max(1, cfg.mt.context_turns))
         # 上下文快照（P4-04-C1）：默认 None = 走旧 deque，行为与旧版一致。
@@ -355,7 +365,7 @@ class Engine:
         self._translate = cfg.mode == "interp"
         # 专业术语/专有名词旁路：独立线程，不占主翻译队列；只在本场 start 时激活。
         self._term_watch = (
-            TermWatcher(cfg, self._on_terms_event)
+            TermWatcher(cfg, self._on_terms_event, audit_dir=LOG_DIR)
             if getattr(cfg, "terms", None) is not None
             else None
         )
@@ -739,6 +749,26 @@ class Engine:
             scope, self._book.context_entries(), exclude=row_id
         )
 
+    def _wants_spoken_interpreter(self) -> bool:
+        """是否启用 DeepSeek 顺句驱动解释器（Gemini 直通路径也必须启用）。
+
+        顺序驱动原则：已读译文锁定，定稿/续写只翻译尚未覆盖的新增原文、按序追加，
+        不对整句重新翻译改写。Gemini 连续直通与其它识别器的 DeepSeek 同传一致走这里；
+        仅当翻译器支持增量续译（`incremental`）且用户未关闭顺句口译时启用。
+        """
+        return bool(
+            self._translate
+            and self.cfg.mode == "interp"
+            and self.cfg.mt.provider == "deepseek"
+            and self.cfg.deepseek.interpreter
+            and getattr(self._mt, "incremental", False)
+        )
+
+    def _open_spoken_interpreter(self) -> None:
+        self._context.clear()
+        self._interpreter = ip.Session(ip.Boundaries(
+            self._glossary, self._source_lang(), self.cfg.mt.target_lang, self._term_domain))
+
     def start(self, capture: bool = True) -> None:
         with self._state_lock:
             if self.running:
@@ -773,14 +803,19 @@ class Engine:
             # 回调里的 run 号对不上，直接隔离，不能写进新一场。
             self._mai_display = (0, "")
             self._mai_final_row = 0
+            self._direct_drafts.clear()
+            self._mai_draft_job = None
             self._interpreter = None
-            if (self._translate and self.cfg.mode == "interp" and self.cfg.mt.provider == "deepseek"
-                    and self.cfg.deepseek.interpreter and getattr(self._mt, "incremental", False)):
-                self._context.clear()
-                self._interpreter = ip.Session(ip.Boundaries(
-                    self._glossary, self._source_lang(), self.cfg.mt.target_lang, self._term_domain))
-            self._mai_draft_enabled = (not self._interpreter and caps.uses_reading_first_mai_zh(self.cfg)
-                                       and getattr(self._mt, "name", "") == "deepseek")
+            direct_turn = caps.uses_direct_turn_interp(self.cfg)
+            if self._wants_spoken_interpreter():
+                self._open_spoken_interpreter()
+            mt_name = getattr(self._mt, "name", "")
+            self._mai_draft_enabled = (
+                not self._interpreter and mt_name != "passthrough" and (
+                    (caps.uses_reading_first_mai_zh(self.cfg) and mt_name == "deepseek")
+                    or (direct_turn and mt_name not in ("", "passthrough"))
+                )
+            )
             if caps.uses_reading_first_mai_zh(self.cfg):
                 provider = getattr(self._mt, "name", None) or self.cfg.mt.provider
                 if provider != "passthrough":
@@ -788,7 +823,7 @@ class Engine:
                         self._lat.path.parent, provider, run,
                         prefix="mai-mt", asr="azure_mai_sdk",
                     )
-            elif caps.uses_gemini_zh_audit(self.cfg):
+            elif caps.uses_gemini_zh_audit(self.cfg) or caps.uses_direct_turn_interp(self.cfg):
                 provider = getattr(self._mt, "name", None) or self.cfg.mt.provider
                 if provider != "passthrough":
                     self._mt_audit = MtAudit(
@@ -868,6 +903,7 @@ class Engine:
             self._last_lag_ms = 0.0
             self._t_started = time.perf_counter()
             self._last_loud_t = 0.0
+            self._last_stream_end_t = 0.0
             self._silent_notified = False
             self._preroll.clear()
             if self._vad is not None:
@@ -1489,7 +1525,94 @@ class Engine:
                 return
             self._consume_frame(frame, time.perf_counter())
 
+    def _process_continuous(self, frame: Frame, wall: float, backlog_ms: float) -> None:
+        """连续音频直通：每帧真实音频都送 Gemini，回合边界只认服务端 final。"""
+        asr = self._asr
+        try:
+            arr = np.asarray(frame.pcm, dtype=np.float32).reshape(-1)
+            if arr.size and float(np.sqrt(np.mean(arr * arr))) > 0.02:
+                self._last_loud_t = wall
+        except Exception:
+            pass
+        # 旁路只读 VAD：只跟踪本地能量停顿，**绝不拦截上行音频**。
+        # 它的唯一用途是判断"讲者停了"，向服务端补一个官方 Hybrid VAD 收口信号。
+        vad_res = None
+        if self._vad is not None:
+            try:
+                vad_res = self._vad.process(frame.pcm, frame.t)
+            except Exception:
+                vad_res = None
+        if (self._interpreter and vad_res is not None and vad_res.soft_break
+                and backlog_ms < 250):
+            # 与普通链路一致：停顿时让顺句试译的 Offer 采用更短的等待档位。
+            self._interpreter.pause_until = wall + 0.45
+        self._usage.add(self.provider_name(), len(frame.pcm) / max(1, self.cfg.audio.samplerate))
+        text = asr.accept(frame.pcm)
+        flag = bool(asr.take_sentence_flag()) if hasattr(asr, "take_sentence_flag") else False
+        if self._seg is None:
+            if not text and not flag:
+                return
+            self._begin(frame.t, frame.t)
+        seg = self._seg
+        if seg is None:
+            return
+        if flag:
+            if text:
+                seg.text = text
+            self._finalize(frame.t, keep_vad=True, cut=True)
+            return
+        if (vad_res is not None
+                and hasattr(asr, "notify_speech_end")
+                and (not hasattr(asr, "has_open_interim") or asr.has_open_interim())
+                and wall - self._last_stream_end_t >= HYBRID_VAD_COOLDOWN_S):
+            age = frame.t - seg.t_onset
+            pause_trigger = vad_res.ended or (
+                age >= HYBRID_VAD_LONG_AGE_S and vad_res.soft_break
+                and ends_with_sentence(seg.text)
+            )
+            if pause_trigger:
+                # 只发官方的 audioStreamEnd，不在本地强切：服务端随后返回权威
+                # final 自然收口，避免占位闪回与切碎下一句开头。
+                try:
+                    asr.notify_speech_end()
+                except Exception:
+                    pass
+                self._last_stream_end_t = wall
+        if not text:
+            return
+        seg.t_last_audio = frame.t
+        if text == seg.text and seg.last_shown:
+            self._maybe_provisional(seg, wall)
+            return
+        seg.text = text
+        timing = self._timings.get(seg.id)
+        is_first = timing is not None and not timing.t_first_partial
+        now = time.perf_counter()
+        if text != seg.last_shown and (is_first or now - seg.last_emit_t >= 0.12):
+            if is_first:
+                timing.t_first_partial = now
+            seg.last_emit_t = now
+            seg.last_shown = text
+            row_id, row_text = self._preview_row(seg.id, text)
+            self._emit(
+                Event(
+                    "partial",
+                    row_id,
+                    row_text,
+                    meta={
+                        "seg": seg.id,
+                        "decode_ms": round(getattr(asr, "last_decode_ms", 0.0), 1),
+                        "backlog_ms": round(backlog_ms),
+                        "vid": self._src_vid_for(row_id, row_text),
+                    },
+                )
+            )
+        self._maybe_provisional(seg, now)
+
     def _process(self, frame: Frame, wall: float, backlog_ms: float) -> None:
+        if getattr(self._asr, "continuous_audio", False):
+            self._process_continuous(frame, wall, backlog_ms)
+            return
         # 段内一切时间戳都用**采集时刻**：主循环偶尔被占住时，
         # 用消费时刻会把句子起点整体推后，测出来的延迟跟着失真。
         now = frame.t
@@ -1519,8 +1642,7 @@ class Engine:
             return
         if getattr(self._asr, "uses_server_turns", False):
             if self._punct_end():
-                if not self._continue_gemini_zh(now):
-                    self._roll(now, cut=True)
+                self._roll(now, cut=True)
             elif self._vad.in_speech:
                 self._seg.quiet_since = None
             elif self._seg.quiet_since is None:
@@ -1724,37 +1846,6 @@ class Engine:
             return
         self._mt_warm_t = time.perf_counter()
         threading.Thread(target=self._mt.warmup, name="mt-warm", daemon=True).start()
-
-    def _continue_gemini_zh(self, now: float) -> bool:
-        """未带标点的中文尾巴先继续上屏，短暂等相邻话轮，不能阻塞音频线程。"""
-        if (not self._interpreter or not self._interpreter.boundaries.fast_zh
-                or self.cfg.asr.provider != "gemini_transcribe" or not hasattr(self._asr, "peek_turns")):
-            return False
-        seg = self._seg
-        head, following, active = self._asr.peek_turns()
-        if (not re.search(r"[\u3400-\u9fff]$", head) or len(seg.joined_zh) + len(head) >= 240):
-            return False
-        if not seg.join_until:
-            seg.join_until = now + 1.2
-        if now >= seg.join_until:
-            return False
-        if not following:
-            # 服务端已报下一次开口，首字仍在路上。只在一次明确的结束→开口后
-            # 给首包留时间。不能因为一直在讲话就无限延后落句。
-            if seg.join_activity is None and active is False:
-                seg.join_activity = False
-            elif seg.join_activity is False and active is True:
-                seg.join_activity = True
-                seg.join_until = max(seg.join_until, now + 0.6)
-            return True
-        if not re.match(r"[\u3400-\u9fff]", following):
-            return False
-        # 队首只由本线程取走。下一轮的假设可能回放上轮末字，真定稿则逐字保留。
-        seg.joined_zh += self._asr.take_final(seg.id)[0]
-        seg.join_until = 0.0
-        seg.join_activity = None
-        seg.quiet_since = None
-        return True
 
     def _punct_end(self) -> bool:
         """识别结果刚说完一整句（末尾是句号）→ 立刻落句。
@@ -2036,8 +2127,15 @@ class Engine:
             return
         if caps.uses_live_caption_units(self.cfg):
             return  # 悬浮条的当前句走独立的短请求，历史队列只保留定稿。
+        direct = caps.uses_direct_turn_interp(self.cfg)
         reading_first = caps.uses_reading_first_mai_zh(self.cfg)
-        if reading_first:
+        if direct:
+            # 顺句直通草稿：首译 0.45s / 4 字（英文 2 词），之后 0.65s 且新增 >=5 字（或新增标点）。
+            after_s = 0.45
+            min_chars = 4
+            grow_chars = 5
+            interval_s = 0.65
+        elif reading_first:
             first_draft = seg.last_prov_len == 0
             after_s = max(it.after_s, 0.55)
             min_chars = max(it.min_chars, 7)
@@ -2053,25 +2151,34 @@ class Engine:
         # 草稿翻的是**整行**的稳定前缀，不是这一段的：不然第二段开始
         # 屏幕上会先冒出一句只翻了后半截的译文，把前半句盖掉。
         row_id, row_text = self._preview_row(seg.id, seg.text)
-        stable = (
-            row_text.strip()
-            if (self._is_chirp3() and (self._is_chirp3_confirmed(seg.id) or ends_with_sentence(row_text)))
-            else stable_prefix(row_text)
-        )
+        if direct:
+            stable = row_text.strip()
+        else:
+            stable = (
+                row_text.strip()
+                if (self._is_chirp3() and (self._is_chirp3_confirmed(seg.id) or ends_with_sentence(row_text)))
+                else stable_prefix(row_text)
+            )
+        if direct and not re.search(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]", stable):
+            if len(stable.split()) < 2:
+                return
         if self.cfg.mt.provider == "llamacpp" and self.cfg.mt.source_lang == "en":
             min_words = 4 if self.cfg.asr.provider == "rumble2_flash" else 6
             if len(stable.split()) < min_words:
                 return
         grown = len(stable) - seg.last_prov_len
-        if len(stable) < min_chars or grown < grow_chars:
+        added = stable[seg.last_prov_len:] if len(stable) > seg.last_prov_len else ""
+        new_punct = direct and bool(re.search(r"[，。！？,.!?;:；：、…]", added))
+        if len(stable) < min_chars or (grown < grow_chars and not new_punct):
             return
         # 一口气说很长时，草稿最多带这么多字：整段每 0.5s 重翻一次既费额度，
         # 又会让字幕块反复长高。**不能只截最近一段**——界面按句把译文贴到块上，
         # 只翻尾巴会让整段对齐失败、译文贴到第一块（"译文错位"的老毛病）。
         # 截断点退到句末，宁可少翻一句，也不要给半句。
         text = stable
-        if len(text) > PROVISIONAL_MAX_CHARS:
-            text = text[:PROVISIONAL_MAX_CHARS]
+        cap = DIRECT_PROVISIONAL_MAX_CHARS if direct else PROVISIONAL_MAX_CHARS
+        if len(text) > cap:
+            text = text[:cap]
             cut = max(text.rfind("。"), text.rfind("！"), text.rfind("？"),
                       text.rfind(". "), text.rfind("? "), text.rfind("! "))
             if cut >= min_chars:
@@ -2079,6 +2186,14 @@ class Engine:
         # 截断后内容没变就不必再调一次（原文只是超出了上限还在长）
         if text == getattr(seg, "last_prov_text", ""):
             seg.last_prov_len = len(stable)
+            if (direct and len(stable) > cap + 40
+                    and hasattr(self._asr, "notify_speech_end")):
+                # 极端无停顿场景（SMART 不软切 interim）仍越过上限：催促服务端结单，
+                # 不再让整段永久停在旧草稿上（29 秒零译文更新的假死）。
+                try:
+                    self._asr.notify_speech_end()
+                except Exception:
+                    pass
             return
         if now - seg.last_prov_t < interval_s:
             return
@@ -4184,7 +4299,7 @@ class Engine:
                         self._live_caption_inflight.discard((job.row, job.index))
                         self._live_caption_cv.notify_all()
 
-    def _mai_draft_loop(self) -> None:
+    def _direct_draft_loop(self) -> None:
         while True:
             with self._mai_draft_cv:
                 self._mai_draft_cv.wait_for(lambda: self._mai_draft_job is not None or not self._mai_draft_enabled)
@@ -4198,9 +4313,13 @@ class Engine:
                 with self._mai_draft_cv:
                     self._mai_draft_busy = False
 
+    def _mai_draft_loop(self) -> None:
+        """兼容旧名称：单槽草稿线程已泛化为 `_direct_draft_loop`。"""
+        return self._direct_draft_loop()
+
     def _mt_loop(self) -> None:
         if self._mai_draft_enabled:
-            worker = threading.Thread(target=self._mai_draft_loop, name="mai-draft", daemon=True)
+            worker = threading.Thread(target=self._direct_draft_loop, name="direct-draft", daemon=True)
             worker.start()
             try:
                 self._run_mt_jobs()
@@ -4635,8 +4754,8 @@ class Engine:
         ctx_trimmed = ctx.trimmed if (ctx is not None and supports_ctx) else 0
         plan = None
         t_prep_done = t_deq
-        if not provisional and self._glossary is not None:
-            # 术语只在定稿注入：草稿每 0.45s 一次，带上术语块会推高首译延迟。
+        if (not provisional or caps.uses_direct_turn_interp(self.cfg)) and self._glossary is not None:
+            # 旧路径术语只在定稿注入；直通路径草稿与定稿均注入，确保译文术语一致。
             # 截断/冲突都记在 bench，不阻断这句翻译。
             try:
                 limit = max(1, min(32, int(self.cfg.mt.glossary_limit or 8)))
@@ -4665,6 +4784,9 @@ class Engine:
                 ),
             )
         terms = list(plan.hints) if plan is not None and plan.hints else None
+        if not provisional and caps.uses_direct_turn_interp(self.cfg):
+            if self._try_promote_direct_draft(row_id, text, rev, seg_id, plan):
+                return
         cached_final = (
             self._try_cached_qwen_final(row_id, text)
             if (not provisional and caps.uses_qwen_zh_audit(self.cfg) and not terms)
@@ -4728,7 +4850,8 @@ class Engine:
             stream_id = None
             try:
                 allow_stream = getattr(self._mt, "streaming", False) and (
-                    not captioned
+                    not caps.uses_direct_turn_interp(self.cfg)
+                    and not captioned
                     or (
                         self._is_chirp3()
                         and (caps.uses_google_zh_audit(self.cfg) or caps.uses_caption_en_audit(self.cfg))
@@ -4754,7 +4877,30 @@ class Engine:
                     with self._mt_gate_lock:
                         self._mt_stream_serial += 1
                         stream_id = self._mt_stream_serial
-                if stream_id is not None:
+                if (provisional and caps.uses_direct_turn_interp(self.cfg)
+                        and getattr(self._mt, "streaming", False)
+                        and hasattr(self._mt, "translate_stream")):
+                    line = self._book.get(row_id)
+                    had_readable = bool((line.translation or "").strip())
+                    last_prog = [0.0]
+
+                    def _on_direct_progress(preview: str) -> None:
+                        if had_readable or not preview:
+                            return
+                        tick = self._clock()
+                        if tick - last_prog[0] < 0.08:
+                            return
+                        last_prog[0] = tick
+                        self._publish_translation_ex(
+                            row_id, preview, rev, draft=True, timing_id=seg_id,
+                            source_text=text, preview_request="draft",
+                        )
+
+                    out = self._mt.translate_stream(
+                        text, context, on_progress=_on_direct_progress,
+                        terms=(list(plan.hints) if plan is not None and plan.hints else None),
+                    )
+                elif stream_id is not None:
                     out = self._read_mt_stream(
                         row_id, seg_id, rev, provisional, text, context,
                         terms, stream_id,
@@ -4826,12 +4972,65 @@ class Engine:
                 self._note_mt_suppressed(row_id, rev, out, reason=reason)
             return
         if provisional:
+            if caps.uses_direct_turn_interp(self.cfg) and ok:
+                with self._mt_gate_lock:
+                    if row_id > self._mai_final_row:
+                        self._direct_drafts[row_id] = (text, out, rev)
+                        if len(self._direct_drafts) > 64:
+                            for stale_row in list(self._direct_drafts)[:-32]:
+                                self._direct_drafts.pop(stale_row, None)
             return
 
         # 旧 deque 仍然维护：legacy 模式靠它取上下文；snapshot 模式不读它，
         # 但保留追加的代价只有一次 append，切回 legacy 时不会突然断档。
         self._context.append((text, out))
         self._settle(seg_id, out)
+
+    @staticmethod
+    def _direct_norm(text: str) -> str:
+        return re.sub(r"[\s。.!?！？,，;；:：]+$", "", (text or "").strip())
+
+    def _try_promote_direct_draft(self, row_id: int, text: str, rev: int,
+                                  seg_id: int | None, plan) -> bool:
+        """定稿与最新草稿同文（忽略末尾空白/标点）且无新增强制术语 → 0ms 晋升。"""
+        if rev is None:
+            return False
+        with self._mt_gate_lock:
+            rec = self._direct_drafts.get(row_id)
+        if not rec:
+            return False
+        prev_text, out, _prev_rev = rec
+        if not out or self._direct_norm(prev_text) != self._direct_norm(text):
+            return False
+        if plan is not None and any(h.mandatory for h in plan.hints):
+            limit = max(1, min(32, int(self.cfg.mt.glossary_limit or 8)))
+            try:
+                draft_plan = plan_injection(
+                    self._glossary, prev_text,
+                    src_lang=self._source_lang() or "auto",
+                    dst_lang=self.cfg.mt.target_lang or "auto",
+                    domain=(str(self.cfg.mt.glossary_domain or "").strip() or None),
+                    limit=limit,
+                    provider_mode=getattr(self._mt, "glossary_mode", "none"),
+                )
+            except Exception:
+                return False
+            new_mandatory = {h.source for h in plan.hints if h.mandatory}
+            old_mandatory = {h.source for h in draft_plan.hints if h.mandatory}
+            if new_mandatory - old_mandatory:
+                return False
+        ok, reason = self._publish_translation_ex(
+            row_id, out, rev, draft=False, timing_id=seg_id or row_id, source_text=text,
+        )
+        self._mt_note("mt_promote", run=self._run_no, row=row_id, rev=rev,
+                      ok=bool(ok), reason=reason)
+        if not ok:
+            return False
+        with self._mt_gate_lock:
+            self._direct_drafts.pop(row_id, None)
+        self._context.append((text, out))
+        self._settle(seg_id or row_id, out)
+        return True
 
     def _fail_mt(self, row_id: int, rev: int, reason: str, *, draft: bool = False,
                  cause: BaseException | None = None) -> None:

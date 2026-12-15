@@ -1214,6 +1214,7 @@ class SettingsDialog(QDialog):
             w.valueChanged.connect(self._refresh_preview)
         self.chk_ov_src.toggled.connect(self._refresh_preview)
         self.chk_ov_dst_bold.toggled.connect(self._refresh_preview)
+        self.chk_ov_dst_bold.toggled.connect(self._refresh_terms_preview)
 
         row = QHBoxLayout()
         btn = QPushButton("按屏幕宽度铺满")
@@ -1256,7 +1257,7 @@ class SettingsDialog(QDialog):
         ):
             self.cmb_tr_source.addItem(label, value)
         form.addRow("术语来源", self.cmb_tr_source)
-        self.chk_tr_asr = QCheckBox("识别模式下也启用行内术语高亮")
+        self.chk_tr_asr = QCheckBox("识别模式下也启用专业术语识别与显示")
         form.addRow("", self.chk_tr_asr)
 
         form.addRow(QLabel("② 术语表与 AI 抽取"))
@@ -1552,19 +1553,32 @@ class SettingsDialog(QDialog):
             return
         self.lab_tr_ai.setText("测试中…")
 
-        def work():
-            from ..term_watch import probe_ai
-            return probe_ai(draft)
-
-        def done(result) -> None:
+        def work() -> tuple[bool, object]:
             try:
-                items = result
+                from ..term_watch import probe_ai
+                return True, probe_ai(draft)
+            except Exception as exc:
+                return False, str(exc)
+
+        def done(result: tuple[bool, object]) -> None:
+            ok, payload = result
+            if not ok:
+                self.lab_tr_ai.setText(f"测试失败：{payload}")
+                return
+            try:
+                items = payload
                 if not items:
                     self.lab_tr_ai.setText("未抽取到术语（请检查提示词/模型）")
                     return
-                preview = "、".join(
-                    f"{x.get('source', '')}→{x.get('target', '')}" for x in items[:4]
-                )
+                parts = []
+                for x in items[:4]:
+                    if not isinstance(x, dict):
+                        continue
+                    src = str(x.get("src") or x.get("source") or "").strip()
+                    dst = str(x.get("dst") or x.get("target") or "").strip()
+                    if src or dst:
+                        parts.append(f"{src}→{dst}" if dst else src)
+                preview = "、".join(parts)
                 self.lab_tr_ai.setText(f"抽取到 {len(items)} 条：{preview}")
             except Exception as exc:
                 self.lab_tr_ai.setText(f"测试失败：{exc}")
@@ -1579,13 +1593,13 @@ class SettingsDialog(QDialog):
             self._collect_terms(draft)
         except Exception:
             draft = self.cfg.terms
-        palette = [
-            p.strip().upper() for p in self.ed_tr_palette.text().replace("，", ",").split(",")
-            if p.strip()
-        ]
-        draft.paired_palette = palette or list(draft.paired_palette)
+        dst_bold = (
+            bool(self.chk_ov_dst_bold.isChecked())
+            if hasattr(self, "chk_ov_dst_bold")
+            else bool(self.cfg.ui.overlay_dst_bold)
+        )
         if hasattr(self, "term_preview"):
-            self.term_preview.refresh(draft)
+            self.term_preview.refresh(draft, dst_bold=dst_bold)
 
     def _load_terms(self, terms) -> None:
         def select(cmb: QComboBox, value: str) -> None:
@@ -1631,6 +1645,9 @@ class SettingsDialog(QDialog):
         self._refresh_terms_preview()
 
     def _collect_terms(self, terms) -> None:
+        from ..config import TermsConfig, _color_or
+
+        defaults = TermsConfig()
         terms.display_mode = self.cmb_tr_display.currentData() or "off"
         terms.source_mode = self.cmb_tr_source.currentData() or "hybrid"
         terms.enable_in_asr_mode = self.chk_tr_asr.isChecked()
@@ -1644,13 +1661,14 @@ class SettingsDialog(QDialog):
         terms.ai_max_terms_per_sentence = int(self.spn_tr_ai_max.value())
         terms.ai_extract_proper_nouns = self.chk_tr_proper.isChecked()
         terms.ai_extract_domain_terms = self.chk_tr_domain_terms.isChecked()
-        terms.highlight_color = self.ed_tr_color.text().strip() or "#FF6B6B"
+        terms.highlight_color = _color_or(self.ed_tr_color.text().strip(), defaults.highlight_color)
         terms.color_mode = self.cmb_tr_color_mode.currentData() or "single"
-        palette = [
-            p.strip().upper() for p in self.ed_tr_palette.text().replace("，", ",").split(",")
+        raw_palette = [
+            p.strip() for p in self.ed_tr_palette.text().replace("，", ",").split(",")
             if p.strip()
         ]
-        terms.paired_palette = palette
+        cleaned_palette = [c for c in (_color_or(p, "") for p in raw_palette) if c]
+        terms.paired_palette = cleaned_palette or list(defaults.paired_palette)
         terms.highlight_bold = self.chk_tr_bold.isChecked()
         terms.inline_font_scale = int(self.spn_tr_scale.value())
         terms.inline_bg_tint = self.chk_tr_tint.isChecked()
@@ -1664,7 +1682,7 @@ class SettingsDialog(QDialog):
         terms.panel_bold = self.chk_tr_panel_bold.isChecked()
         terms.panel_color = (
             "" if self.chk_tr_panel_color_follow.isChecked()
-            else self.ed_tr_panel_color.text().strip()
+            else _color_or(self.ed_tr_panel_color.text().strip(), "", allow_empty=True)
         )
         terms.panel_show_explain = self.chk_tr_explain.isChecked()
         terms.panel_max_rows = int(self.spn_tr_max_rows.value())

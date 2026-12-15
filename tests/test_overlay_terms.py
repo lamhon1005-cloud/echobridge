@@ -167,3 +167,31 @@ def test_overlay_terms_mode_blocks_sentence_and_renders_terms_bottom_up(qapp):
         assert all("hello world" not in t for t in texts)
     finally:
         ov.close()
+
+
+def test_overlay_terms_rejects_late_zero_rev_and_keeps_all_rows_for_inline(qapp):
+    ov = _ov(qapp)
+    try:
+        segs = range(1, 6)
+        for seg in segs:
+            ov.apply_event(Event("final", seg, "心肌梗死会导致室颤", meta={"rev": 1, "vid": 1, "seq": 1}))
+            ov.apply_event(Event("translation", seg, "Myocardial infarction can cause ventricular fibrillation",
+                                 meta={"rev": 1, "src_rev": 1, "attach_rev": 1, "seq": 2}))
+        ov._flush_dirty()
+        ov._flush_layout()
+        for seg in segs:
+            ov.apply_event(_terms(seg, [_item("心肌梗死", "myocardial infarction")], merge=False, rev=1))
+        ov._flush_layout()
+        qapp.processEvents()
+        # 主字幕条行内高亮：5 句全部保留（与右侧框体去重解耦）
+        assert set(ov._row_terms) == set(segs)
+        assert all(ov._row_terms[s] for s in segs)
+        # 已定稿行迟到的 rev=0 草稿不得覆盖
+        ov.apply_event(_terms(1, [{
+            "key": "心肌", "source": "心肌", "target": "myocardium", "explain": "",
+            "category": "term", "origin": "ai", "src_surfaces": ["心肌"],
+            "dst_surfaces": ["myocardium"], "repeated": False,
+        }], merge=False, rev=0))
+        assert set(ov._row_terms[1]) == {"心肌梗死"}
+    finally:
+        ov.close()

@@ -1126,8 +1126,26 @@ class ControlPanel(QWidget):
         dst_chunks = []
         draft_flags = []
         group_ids: list[tuple[int, int, int]] | None = None
+        direct = caps.uses_direct_turn_interp(self.cfg)
         spoken = self._spoken.handles(seg_id)
-        if spoken:
+        if direct:
+            # 直通路径：1 seg_id = 1 控件（原文在上 + 译文在下），稳定折行不回跳。
+            width = self._text_width()
+            src_wrapped = "\n".join(wrap_lines(
+                src, self._measure(self.stream_source_font_px), width,
+                balance_tail=False, han_words=False,
+            ))
+            dst_wrapped = (
+                "\n".join(wrap_lines(
+                    dst, self._measure(self.stream_font_px), width,
+                    balance_tail=False, han_words=False,
+                ))
+                if dst.strip() else ""
+            )
+            src_chunks = [src_wrapped] if src_wrapped.strip() else []
+            dst_chunks = [dst_wrapped] if src_chunks else []
+            draft_flags = [dst_draft] if dst_chunks else []
+        elif spoken:
             group_ids, units, targets = self._spoken.groups_with_ids(seg_id, src, dst)
             width = self._text_width()
             src_chunks = ["\n".join(wrap_lines(u, self._measure(self.stream_source_font_px), width,
@@ -1166,7 +1184,7 @@ class ControlPanel(QWidget):
                 src, self._dst_cover.get(seg_id, ""), dst, self._azure_evidence.get(seg_id),
                 allow_new_cuts=dst_draft, cfg=self.cfg,
             )
-        if not spoken and not captioned and not dst_chunks:
+        if not direct and not spoken and not captioned and not dst_chunks:
             if caps.uses_reading_first_mai_zh(self.cfg):
                 width = self._text_width()
                 src_wrapped = "\n".join(wrap_lines(src, self._measure(self.stream_source_font_px), width))
@@ -1192,6 +1210,8 @@ class ControlPanel(QWidget):
                     # 草稿还在流：比原文短时只往前发，不把上一句的译文借给新块。
                     partial=dst_draft,
                 )
+        if direct and self._blocks.get(seg_id) and self._draft_handoff.waiting(seg_id, bool(dst.strip())):
+            return
         if (
             (segment or (caps.uses_reading_first_mai_zh(self.cfg) and self._blocks.get(seg_id)))
             and self._draft_handoff.waiting(seg_id, any(c.strip() for c in dst_chunks))
@@ -1219,7 +1239,7 @@ class ControlPanel(QWidget):
             if self._draft_handoff.waiting(seg_id, has_ready):
                 return
         paired = None
-        if not spoken and caption_unit_sentences(self.cfg) == 2 and len(src_chunks) == 1:
+        if not direct and not spoken and caption_unit_sentences(self.cfg) == 2 and len(src_chunks) == 1:
             target = dst_chunks[0] if dst_chunks else ""
             if target and "".join(target.split()) == "".join(dst.split()):
                 target = dst
@@ -1519,7 +1539,11 @@ class ControlPanel(QWidget):
         anim = self._tail_anim
         if anim is None:
             anim = QPropertyAnimation(bar, b"value", self)
-            anim.setDuration(MOTION_MS)
+            try:
+                duration = int(getattr(self.cfg.ui, "motion_ms", MOTION_MS) or MOTION_MS)
+            except (TypeError, ValueError):
+                duration = MOTION_MS
+            anim.setDuration(max(60, min(1600, duration)))
             anim.setEasingCurve(QEasingCurve.Type.OutCubic)
             self._tail_anim = anim
         if anim.state() == QAbstractAnimation.State.Running:
@@ -1992,6 +2016,11 @@ class ControlPanel(QWidget):
         self._sync_engine_choices()
         self._fill_langs()
 
+    def apply_terms_style(self) -> None:
+        """专业术语样式保存后刷新主面板已渲染的术语流条目。"""
+        for widget in self._term_widgets.values():
+            widget.apply_style()
+
     def _refresh_hint(self) -> None:
         provider = self.cfg.asr.provider
         src = self.cfg.mt.source_lang
@@ -2010,9 +2039,9 @@ class ControlPanel(QWidget):
             if source_mode == "glossary" and not has_glossary:
                 error = "请先在设置 → 专业术语中选择本地术语表，或切换为 AI 实时识别。"
             elif source_mode == "ai" and not has_ai:
-                error = "请先在设置中配置 DeepSeek / LLM / 专业术语 AI 密钥。"
+                error = "请先在设置 → 专业术语中填写独立的 AI 密钥（或切换为跟随当前 LLM 翻译）。"
             elif source_mode == "hybrid" and not has_glossary and not has_ai:
-                error = "请至少导入一份本地术语表或配置 AI 密钥。"
+                error = "请先在设置 → 专业术语中导入本地术语表或填写独立的 AI 密钥。"
         elif self.cfg.mode == "interp":
             if src == self.cfg.mt.target_lang:
                 error = "源语言和目标语言相同，请更换目标语言。"
@@ -2178,6 +2207,16 @@ class ControlPanel(QWidget):
                 drop = bool(covered) and not is_prefix_version(covered, ev.text)
             if drop and not self._spoken.handles(ev.seg_id):
                 if (
+                    caps.uses_direct_turn_interp(self.cfg)
+                    and self.cfg.mode == "interp"
+                    and self._blocks.get(ev.seg_id)
+                    and any(row.dst.text().strip() for row in self._blocks.get(ev.seg_id, ()))
+                ):
+                    # 原文从 interim 转 final 被改写：保留当前可读草稿 ≤2.5s，等终译到达。
+                    self._draft_handoff.arm(
+                        ev.seg_id, reset=ev.kind == "final", timeout_ms=2500,
+                    )
+                elif (
                     caps.uses_reading_first_mai_zh(self.cfg)
                     and self.cfg.mode == "interp"
                     and not ev.meta.get("placeholder")
@@ -2434,7 +2473,11 @@ class ControlPanel(QWidget):
         except (TypeError, ValueError):
             rev = 0
         last_rev = self._term_rev.get(seg)
-        if rev and last_rev is not None and rev < last_rev:
+        if last_rev is not None and last_rev > 0:
+            # 已定稿的行绝不再接受迟到的 rev=0 草稿或更旧版本
+            if rev == 0 or rev < last_rev:
+                return
+        elif rev and last_rev is not None and rev < last_rev:
             return
         if rev:
             self._term_rev[seg] = rev
