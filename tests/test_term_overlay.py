@@ -180,3 +180,16 @@ def test_pinned_terms_panel_waits_for_visible_subtitle_overlay(qapp):
     finally:
         to.close()
         fake.close()
+
+
+def test_term_row_has_no_category_badge(qapp):
+    cfg = _cfg()
+    to = TermOverlay(cfg)
+    try:
+        to.apply_event(_terms(1, [_item("CAD", "冠心病")]))
+        qapp.processEvents()
+        labels = [lbl.text() for lbl in to._rows[1]._labels]
+        assert labels == ["CAD  →  冠心病"]
+        assert all("·" not in text and "术语" not in text.replace("CAD", "").replace("冠心病", "") for text in labels)
+    finally:
+        to.close()

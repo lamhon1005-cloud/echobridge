@@ -343,3 +343,200 @@ def test_stop_returns_quickly_even_when_ai_hangs():
     w.stop()
     assert time.monotonic() - t0 < 0.12
     gate.set()
+
+
+def test_prompt_prioritizes_completeness_and_common_word_terms():
+    cfg = _cfg(source_mode="ai")
+    w = TermWatcher(cfg, lambda *_: None)
+    msgs = w._messages("This can cause chest pain and shortness of breath.", "", [])
+    system = msgs[0]["content"]
+    assert "宁缺毋滥" not in system
+    assert "尽量找全" in system
+    assert "chest pain" in system and "shortness of breath" in system
+    assert "常见词" in system
+    payload = json.loads(msgs[1]["content"])
+    assert payload["max_terms"] == cfg.terms.ai_max_terms_per_sentence
+    assert cfg.terms.ai_max_terms_per_sentence == 8
+    w.stop()
+
+
+def test_partial_extracts_before_final_and_final_merges():
+    cfg = _cfg(source_mode="ai")
+    cfg.terms.ai_min_words_latin = 1
+    calls: list = []
+    bodies = [
+        json.dumps({"terms": [
+            {"src": "Coronary artery disease", "dst": "冠状动脉疾病", "category": "term", "explain": ""},
+        ]}, ensure_ascii=False),
+        json.dumps({"terms": [
+            {"src": "heart attack", "dst": "心脏病发作", "category": "term", "explain": ""},
+        ]}, ensure_ascii=False),
+    ]
+
+    def factory(**kw):
+        return shared
+
+    shared = _FakeClient(bodies, calls=calls)
+    got: list = []
+    partial_ev = threading.Event()
+    final_ev = threading.Event()
+
+    def on_terms(seg, meta, mode):
+        got.append((seg, meta))
+        if meta.get("rev") == 0:
+            partial_ev.set()
+        elif meta.get("rev") == 3:
+            final_ev.set()
+
+    w = TermWatcher(cfg, on_terms, client_factory=factory)
+    w.start(1)
+    try:
+        w.submit_partial(1, "Coronary artery disease is a condition that affects your heart.")
+        assert partial_ev.wait(2.0)
+        first = got[-1][1]
+        assert first["rev"] == 0 and first["merge"] is True
+        assert [it["source"] for it in first["items"]] == ["Coronary artery disease"]
+        # 定稿到达：只补新词条，已由草稿抽出的词不重复请求/重复发射
+        w.submit_final(1, "Coronary artery disease can cause a heart attack.", 3)
+        assert final_ev.wait(2.0)
+        final_items = got[-1][1]["items"]
+        assert [it["source"] for it in final_items] == ["heart attack"]
+        payload = json.loads(calls[1][1]["messages"][-1]["content"])
+        assert "coronary artery disease" in payload["session_known"]
+        assert len(calls) == 2
+    finally:
+        w.stop()
+
+
+def test_provisional_result_after_final_is_discarded():
+    cfg = _cfg(source_mode="ai")
+    cfg.terms.ai_min_words_latin = 1
+    gate = threading.Event()
+    entered = threading.Event()
+    calls: list = []
+
+    class _Gated(_FakeClient):
+        def post(self, url: str, json: dict) -> _Resp:
+            calls.append((url, json))
+            idx = len(calls)
+            if idx == 1:
+                entered.set()
+                gate.wait(2.0)
+                return _Resp('{"terms":[{"src":"GPU","dst":"GPU","category":"acronym","explain":""}]}')
+            return _Resp('{"terms":[{"src":"NVLink","dst":"NVLink","category":"acronym","explain":""}]}')
+
+    got: list = []
+    final_ev = threading.Event()
+
+    def on_terms(seg, meta, mode):
+        got.append(meta)
+        if meta.get("rev") == 2:
+            final_ev.set()
+
+    w = TermWatcher(cfg, on_terms, client_factory=lambda **_: _Gated([]))
+    w.start(1)
+    try:
+        w.submit_partial(1, "GPU latency analysis matters today.")
+        assert entered.wait(1.5)
+        w.submit_final(1, "GPU latency analysis matters today with NVLink.", 2)
+        assert final_ev.wait(1.5)
+        gate.set()
+        time.sleep(0.15)
+        # 迟到的草稿结果不得在定稿之后覆盖/追加
+        assert all(m.get("rev") == 2 for m in got)
+        assert any(it["source"] == "NVLink" for it in got[-1]["items"])
+    finally:
+        gate.set()
+        w.stop()
+
+
+def test_partial_jobs_never_displace_finals_in_queue():
+    cfg = _cfg(source_mode="ai")
+    w = TermWatcher(cfg, lambda *_: None)
+    for i in range(8):
+        w._enqueue_job({"provisional": False, "row_id": i, "seq": 0})
+    # 队列已满：草稿任务直接放弃，不挤掉任何定稿
+    w._enqueue_job({"provisional": True, "row_id": 99, "seq": 1})
+    assert len(w._q) == 8
+    assert all(not job["provisional"] for job in w._q)
+    # 定稿入队会清掉同行的待办草稿
+    w._q[0] = {"provisional": True, "row_id": 5, "seq": 1}
+    w._enqueue_job({"provisional": False, "row_id": 5, "seq": 0})
+    assert all(not (job["provisional"] and job["row_id"] == 5) for job in w._q)
+    # 同行新草稿覆盖旧草稿
+    w._q.clear()
+    w._enqueue_job({"provisional": True, "row_id": 7, "seq": 1})
+    w._enqueue_job({"provisional": True, "row_id": 7, "seq": 2})
+    assert len(w._q) == 1 and w._q[0]["seq"] == 2
+    w.stop()
+
+
+def test_partial_l1_glossary_emits_synchronously(tmp_path):
+    path = tmp_path / "terms.csv"
+    path.write_text(
+        "source,target,src_lang,dst_lang,domain,mandatory,aliases,note\n"
+        "Coronary artery disease,冠心病,en,zh,,false,,\n",
+        encoding="utf-8-sig",
+    )
+    cfg = _cfg(source_mode="glossary")
+    cfg.terms.glossary_path = str(path)
+    got: list = []
+    w = TermWatcher(cfg, lambda seg, meta, mode: got.append(meta))
+    w.submit_partial(1, "Coronary artery disease is a condition")
+    assert got and got[-1]["rev"] == 0
+    assert got[-1]["items"][0]["source"] == "Coronary artery disease"
+    n = len(got)
+    # 同一前缀重复到达不重复发事件
+    w.submit_partial(1, "Coronary artery disease is a condition")
+    assert len(got) == n
+    w.stop()
+
+
+def test_surface_resolution_accepts_plural_inflection_and_rejects_hallucination():
+    from echobridge.term_watch import _resolve_surface
+
+    assert _resolve_surface("Cholesterol deposits or plaques are to blame.", "plaque") == "plaques"
+    assert _resolve_surface("These narrow your arteries.", "artery") == "arteries"
+    assert _resolve_surface("Coronary artery disease, also called CAD.", "Coronary artery disease") == "Coronary artery disease"
+    assert _resolve_surface("The KV Cache latency matters.", "KV Cache") == "KV Cache"
+    assert _resolve_surface("GPU cache latency matters.", "GPT-5") is None
+
+
+def test_parse_json_terms_salvages_truncated_objects():
+    from echobridge.term_watch import _parse_json_terms
+
+    raw = '{"terms":[{"src":"CAD","dst":"冠心病","category":"acronym","explain":""},{"src":"LDL","dst":"低密'
+    items = _parse_json_terms(raw)
+    assert [it["src"] for it in items] == ["CAD"]
+
+
+def test_ai_client_is_reused_and_closed_on_stop(monkeypatch):
+    import echobridge.term_watch as tw
+
+    created: list = []
+
+    class _Client:
+        def __init__(self, **kw):
+            self.kw = kw
+            self.closed = False
+            self.posts = 0
+            created.append(self)
+
+        def post(self, url, json=None):
+            self.posts += 1
+            return _Resp('{"terms":[]}')
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(tw.httpx, "Client", _Client)
+    cfg = _cfg(source_mode="ai")
+    w = TermWatcher(cfg, lambda *_: None)
+    provider = w._provider()
+    msgs = w._messages("GPU latency analysis today.", "", [])
+    w._call_ai(provider, msgs)
+    w._call_ai(provider, msgs)
+    assert len(created) == 1 and created[0].posts == 2 and not created[0].closed
+    assert created[0].kw["limits"].max_keepalive_connections >= 4
+    w.stop()
+    assert created[0].closed

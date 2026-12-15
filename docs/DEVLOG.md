@@ -1,5 +1,16 @@
 # DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-15）
 
+## 2026-12-15 · 术语识别提速、提示词扩充召回并移除右侧术语框「· 术语」标记
+
+- 现象：专业术语出现明显慢于「识别模型 + 翻译」模式，常常上一句已经过去很久才显示；英文医学视频里 chest pain、shortness of breath、blood flow、cholesterol deposits 等大量术语漏检；右侧伴随术语框每条末尾带「· 术语 / · 专名 / · 术语表」标记，影响阅读。
+- 根因：术语只在整句 final 后才提交给 DeepSeek，句中说出的时间全部浪费；每次 `_call_ai` 新建 `httpx.Client`，重复 TCP+TLS 握手约多耗 0.4–1.5 秒；旧提示词强调「宁缺毋滥」「最多 4 个最重要」，把常见词组成的固定专业短语也过滤掉，缩略词脱离语境直译（CAD→计算机辅助设计）；模型返回单复数不一致时 `_contains` 整条丢弃；`max_tokens=400` 词条多时 JSON 截断导致整句解析为空。
+- 改法：
+  - 引擎 `_emit` 把 `partial` 事件接入 `TermWatcher.submit_partial`：L1 术语表/会话缓存同步出词，L2 按稳定前缀节流提前抽取（每行 0.75s 且新增 3 个英文词/4 个汉字，句末标点可提前触发），不再等整句定稿；草稿任务按行覆盖、队列满时给同句定稿让路、旧草稿在途结果不因新草稿入队而作废；定稿到达后由定稿任务接管并按 `rev` 合并，迟到的草稿结果丢弃。
+  - 复用 `httpx.Client`（按 base_url/密钥/超时缓存 keep-alive 连接，停机关闭），`max_tokens` 随每句上限放大到 600–1600，新增截断 JSON 词条抢救与英文单复数/词形回退校验（按原文实际写法上屏）。
+  - 重写 DeepSeek 术语提示词：完整性优先、明确常见词固定专业短语仍属术语、缩略词结合语境消歧、长短语优先、原样对齐；每句术语默认上限 4→8（设置范围 1–12），旧配置通过 `terms.ai_prompt_version` 一次性迁移，之后手动设回任意值不再覆盖。
+  - 右侧伴随术语框 `TermRowWidget` 与主面板术语流 `TermStreamItem` 去掉 `· 术语 / · 专名 / · 术语表` 后缀，只保留「原文 → 译名」。
+- 验证：术语/配置/界面相关测试 52 passed；全量 `pytest tests -q` 1516 passed, 2 xfailed（91.17s）。真实 DeepSeek key 探针：keep-alive 后单次 0.55–1.1s（原新建连接 1.0–2.5s）；医学例句检出 chest pain/shortness of breath/heart attack、blood flow、cholesterol deposits、CAD→冠心病 等，20 条医学评测句亦覆盖 primary endpoint、placebo、renal function、dual antiplatelet therapy 等术语；原速模拟 partial 时第 1 句术语在定稿前 1.60s/2.23s 已出。临时配置界面快速回归 39 项：通过 37、失败 1（既有 `t_ui_overlay` 依赖 `overlay_width>800`，本机 635）、跳过 1。真实 `config.json` 未改动（下次保存时自动写入新默认 8 条与版本标记）。未打包或发布。
+
 ## 2026-12-15 · 专业术语模式改为单选语言，主界面新增独立术语引擎
 
 - 专业术语模式的主界面语言选择改为与识别模式一致：只显示一个语言下拉，隐藏方向箭头和目标语言；术语输出方向仍沿用已记住的合法方向（默认中英互补）。悬浮字幕条的语向按钮在术语模式下也只切换识别语言。专业术语模式仍然使用原 ASR 识别引擎，且不创建整句翻译层；整句翻译下拉禁用。

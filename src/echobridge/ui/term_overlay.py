@@ -54,15 +54,7 @@ class TermRowWidget(QWidget):
                 continue
             src = str(item.get("source") or "").strip()
             dst = str(item.get("target") or "").strip()
-            category = str(item.get("category") or item.get("kind") or "")
-            origin = str(item.get("origin") or "")
-            if origin == "glossary":
-                badge = "术语表"
-            else:
-                badge = {"proper_noun": "专名", "term": "术语", "acronym": "术语"}.get(category, "术语")
             line = f"{src}  →  {dst}" if dst else src
-            if badge:
-                line = f"{line}  · {badge}"
             label = QLabel(line, self)
             label.setWordWrap(True)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)

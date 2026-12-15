@@ -5056,6 +5056,12 @@ class Engine:
             self._on_event(ev)
         except Exception:
             pass
+        if self._term_watch is not None and ev.kind == "partial" and ev.text:
+            # 术语旁路不等整句定稿：句中稳定前缀先同步匹配/节流抽取，定稿再收口。
+            try:
+                self._term_watch.submit_partial(ev.seg_id, ev.text)
+            except Exception:
+                pass
         if candidate:
             with self._mt_gate_lock:
                 if (session is self._interpreter

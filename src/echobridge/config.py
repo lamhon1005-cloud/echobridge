@@ -504,7 +504,9 @@ class TermsConfig:
     ai_timeout_s: float = 6.0
     ai_extract_proper_nouns: bool = True
     ai_extract_domain_terms: bool = True
-    ai_max_terms_per_sentence: int = 4
+    ai_max_terms_per_sentence: int = 8
+    #: 术语提示词/默认上限的迁移标记（旧档没有此字段时把旧默认 4 条升到 8 条）。
+    ai_prompt_version: int = 2
     ai_min_chars_cjk: int = 6
     ai_min_words_latin: int = 3
 
@@ -591,7 +593,7 @@ def _clean_terms(terms: "TermsConfig", defaults: "TermsConfig") -> "TermsConfig"
         terms.panel_auto_hide_s = defaults.panel_auto_hide_s
     terms.panel_max_rows = _int_or(terms.panel_max_rows, defaults.panel_max_rows, 10, 1000)
     terms.ai_max_terms_per_sentence = _int_or(
-        terms.ai_max_terms_per_sentence, defaults.ai_max_terms_per_sentence, 1, 6
+        terms.ai_max_terms_per_sentence, defaults.ai_max_terms_per_sentence, 1, 12
     )
     terms.ai_min_chars_cjk = _int_or(terms.ai_min_chars_cjk, defaults.ai_min_chars_cjk, 1, 40)
     terms.ai_min_words_latin = _int_or(terms.ai_min_words_latin, defaults.ai_min_words_latin, 1, 40)
@@ -928,6 +930,12 @@ class AppConfig:
             cfg.local_mt.files.setdefault(tag, path)
         if cfg.mode not in ("asr", "interp", "terms"):
             cfg.mode = "interp"
+        # 旧档没有提示词版本标记：当时的默认「每句最多 4 条」升级为新默认 8 条，
+        # 让更完整的术语抽取立即生效；之后再手动改成任意值都会正常保留。
+        raw_terms = raw.get("terms")
+        if (isinstance(raw_terms, dict) and "ai_prompt_version" not in raw_terms
+                and cfg.terms.ai_max_terms_per_sentence == 4):
+            cfg.terms.ai_max_terms_per_sentence = 8
         cfg.terms = _clean_terms(cfg.terms, TermsConfig())
         if cfg.ui.content_ratio == 0.70:
             cfg.ui.content_ratio = UiConfig.content_ratio

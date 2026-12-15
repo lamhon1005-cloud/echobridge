@@ -145,7 +145,8 @@ def test_panel_terms_mode_only_renders_terms(qapp):
         texts = "\n".join(lbl.text() for lbl in widget._labels)
         assert "transformer  →  Transformer" in texts
         assert "蒸馏  →  distillation" in texts
-        assert "术语表" in texts
+        # 右侧术语流只保留词条与译名，不再追加「· 术语 / · 专名 / · 术语表」标记
+        assert "· 术语" not in texts and "· 专名" not in texts and "术语表" not in texts
     finally:
         panel.deleteLater()
 
@@ -222,3 +223,19 @@ def test_settings_terms_page_loads_and_collects(qapp):
         assert draft.terms.panel_width == 420
     finally:
         dlg.deleteLater()
+
+
+def test_engine_partial_event_feeds_term_watch():
+    engine = Engine(_cfg("terms"), lambda *_: None)
+    calls: list[tuple[int, str]] = []
+
+    class _Watch:
+        def submit_partial(self, row_id: int, text: str) -> None:
+            calls.append((row_id, text))
+
+    engine._term_watch = _Watch()
+    engine._emit(Event("partial", 4, "Coronary artery disease is", meta={"vid": 1}))
+    assert calls == [(4, "Coronary artery disease is")]
+    # 其他类型事件不走句中草稿入口
+    engine._emit(Event("status", 0, "running", meta={}))
+    assert len(calls) == 1

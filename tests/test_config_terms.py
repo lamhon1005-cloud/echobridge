@@ -54,8 +54,24 @@ def test_terms_invalid_values_clamped(tmp_path):
     assert 220 <= t.panel_width <= 560
     assert 12 <= t.panel_font_px <= 40
     assert t.panel_auto_hide_s == 0 or 10 <= t.panel_auto_hide_s <= 180
-    assert 1 <= t.ai_max_terms_per_sentence <= 6
+    assert 1 <= t.ai_max_terms_per_sentence <= 12
     assert t.ai_timeout_s >= 1.0
+
+
+def test_legacy_terms_config_bumps_old_default_and_keeps_explicit_value(tmp_path):
+    path = tmp_path / "config.json"
+    cfg = AppConfig()
+    cfg.terms.ai_max_terms_per_sentence = 4
+    data = cfg.to_dict()
+    data["terms"].pop("ai_prompt_version", None)  # 模拟升级前的旧配置
+    path.write_text(__import__("json").dumps(data, ensure_ascii=False), encoding="utf-8")
+    loaded = AppConfig.load(path)
+    assert loaded.terms.ai_max_terms_per_sentence == 8
+    # 迁移后再手动设回 4 并保存，必须原样保留（不会被再次迁移）。
+    loaded.terms.ai_max_terms_per_sentence = 4
+    loaded.save(path)
+    assert AppConfig.load(path).terms.ai_max_terms_per_sentence == 4
+    assert TermsConfig().ai_max_terms_per_sentence == 8
 
 
 def test_terms_ai_key_credential_guard_and_redaction(tmp_path):

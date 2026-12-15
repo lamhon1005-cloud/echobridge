@@ -397,13 +397,7 @@ class TermStreamItem(QWidget):
         for it in self._items:
             src = str(it.get("source") or "").strip()
             dst = str(it.get("target") or "").strip()
-            origin = str(it.get("origin") or "")
-            category = str(it.get("category") or "")
-            badge = "术语表" if origin == "glossary" else (
-                "专名" if category == "proper_noun" else "术语"
-            )
             text = f"{src}  →  {dst}" if dst else src
-            text = f"{text}  · {badge}"
             label = QLabel(text, self)
             label.setWordWrap(True)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)

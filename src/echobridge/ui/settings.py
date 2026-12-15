@@ -1310,7 +1310,7 @@ class SettingsDialog(QDialog):
         self.spn_tr_ai_timeout.setSuffix(" s")
         form.addRow("AI 超时", self.spn_tr_ai_timeout)
         self.spn_tr_ai_max = QSpinBox()
-        self.spn_tr_ai_max.setRange(1, 6)
+        self.spn_tr_ai_max.setRange(1, 12)
         self.spn_tr_ai_max.setSuffix(" 条/句")
         form.addRow("每句最多术语", self.spn_tr_ai_max)
         self.chk_tr_proper = QCheckBox("抽取专有名词")
