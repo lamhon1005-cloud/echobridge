@@ -440,6 +440,7 @@ class ControlPanel(QWidget):
     deviceChanged = Signal(object)
     modeChanged = Signal()
     engineChanged = Signal()
+    termsEngineChanged = Signal()
     theaterRequested = Signal()
     quotaRequested = Signal()
     settingsRequested = Signal()
@@ -817,6 +818,27 @@ class ControlPanel(QWidget):
                     if key not in ("llamacpp", "passthrough")]
         self.cmb_mt = self._model_choice(lay, "翻译引擎",
             [("本地", local_mt), ("云端", cloud_mt), ("其他", [("passthrough", caps.MT_CAPS["passthrough"])])], self._choose_mt)
+        lay.addWidget(QLabel("术语引擎"))
+        self.cmb_terms = QComboBox()
+        self.cmb_terms.setAccessibleName("术语引擎")
+        self.cmb_terms.setObjectName("modelChoice")
+        self.cmb_terms.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        for label, value in (
+            ("DeepSeek（独立密钥）", "deepseek"),
+            ("LLM（跟随翻译配置）", "llm"),
+            ("自定义 OpenAI 兼容", "custom"),
+        ):
+            self.cmb_terms.addItem(label, value)
+        self.cmb_terms.setToolTip(
+            "术语二次识别与术语翻译使用的模型；独立于识别引擎和翻译引擎。\n"
+            "密钥、模型与自定义接口在 设置 → 专业术语 中配置。"
+        )
+        self.cmb_terms.currentIndexChanged.connect(
+            lambda _: self._on_terms_engine(self.cmb_terms.currentData())
+        )
+        lay.addWidget(self.cmb_terms)
         # 用量：官方没有额度查询接口，这里显示的是本地累计的送检音频时长
         self.cloud_usage = QWidget()
         usage_row = QHBoxLayout(self.cloud_usage)
@@ -1636,6 +1658,13 @@ class ControlPanel(QWidget):
             combo.style().unpolish(combo)
             combo.style().polish(combo)
             combo.update()
+        terms_choice = self._terms_engine_value()
+        self.cmb_terms.blockSignals(True)
+        self.cmb_terms.setCurrentIndex(max(0, self.cmb_terms.findData(terms_choice)))
+        self.cmb_terms.blockSignals(False)
+        self.cmb_terms.style().unpolish(self.cmb_terms)
+        self.cmb_terms.style().polish(self.cmb_terms)
+        self.cmb_terms.update()
 
     def refresh_devices(self) -> None:
         if self._enumerating:
@@ -1743,10 +1772,14 @@ class ControlPanel(QWidget):
 
         is_asr = self.cfg.mode == "asr"
         is_terms = self.cfg.mode == "terms"
-        self.lab_arrow.setVisible(not is_asr)
-        self.cmb_dst.setVisible(not is_asr)
+        single_lang = is_asr or is_terms
+        self.lab_arrow.setVisible(not single_lang)
+        self.cmb_dst.setVisible(not single_lang)
         if is_asr:
             self.cfg.mt.target_lang = src
+        elif is_terms:
+            # 跟识别模式一样只选一个语言；术语输出方向沿用已记住的合法方向。
+            self.cfg.mt.target_lang = self._terms_target_lang(src)
 
         self._fill_targets()
         # 识别器自带译文、或当前是识别模式时，翻译引擎选了也不生效。
@@ -1756,7 +1789,7 @@ class ControlPanel(QWidget):
         self.cmb_mt.setEnabled(can_pick)
         self.cloud_usage.setVisible(provider not in caps.LOCAL_ASR)
         self.cmb_mt.setToolTip(
-            "专业术语模式不翻译整句，请在设置 → 专业术语中配置术语库或 AI 抽取模型"
+            "专业术语模式不翻译整句，术语由上方「术语引擎」独立完成二次识别与翻译"
             if is_terms
             else "当前识别引擎自带译文，翻译引擎不生效"
             if builtin
@@ -1774,21 +1807,20 @@ class ControlPanel(QWidget):
     def _fill_targets(self) -> None:
         """目标语言只列当前译文来源真能译成的，并排除与源语言相同的项。"""
         src = self.cfg.mt.source_lang
-        if self.cfg.mode == "asr":
-            # 识别模式没有"目标语言"这回事：保持 target == source，
-            # 否则 engine._source_lang() 会读到一个不一致的值。
+        if self.cfg.mode in ("asr", "terms"):
+            # 识别 / 术语模式没有"目标语言"选择：识别保持 target == source；
+            # 术语模式则由已记住的合法方向决定 AI 术语译文语言。
             self.cmb_dst.blockSignals(True)
             self.cmb_dst.clear()
             self.cmb_dst.blockSignals(False)
-            self.cfg.mt.target_lang = src
+            self.cfg.mt.target_lang = (
+                src if self.cfg.mode == "asr" else self._terms_target_lang(src)
+            )
             return
-        if self.cfg.mode == "terms":
-            targets = [t for t in caps.LANG_ORDER if t != src]
-        else:
-            targets = [
-                t for t in caps.targets_of(self.cfg.asr.provider, self.cfg.mt.provider)
-                if t != src
-            ]
+        targets = [
+            t for t in caps.targets_of(self.cfg.asr.provider, self.cfg.mt.provider)
+            if t != src
+        ]
         self.cmb_dst.blockSignals(True)
         self.cmb_dst.clear()
         for code in targets:
@@ -1808,12 +1840,7 @@ class ControlPanel(QWidget):
                 self.cfg.ui.last_target_lang = self.cfg.mt.target_lang
         self.cmb_dst.blockSignals(False)
         self.cmb_dst.setEnabled(bool(targets))
-        if self.cfg.mode == "terms":
-            self.lab_arrow.setEnabled(
-                self.cfg.mt.target_lang in caps.langs_of(self.cfg.asr.provider)
-            )
-        else:
-            self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider, src, self.cfg.mt.target_lang))
+        self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider, src, self.cfg.mt.target_lang))
 
     def _on_engine(self, val: str) -> None:
         if not val or val == self.cfg.asr.provider:
@@ -1843,6 +1870,27 @@ class ControlPanel(QWidget):
         self._sync_engine_choices()
         self._fill_langs()
         self.modeChanged.emit()
+
+    def _terms_engine_value(self) -> str:
+        value = str(self.cfg.terms.ai_provider or "").strip()
+        return "deepseek" if value == "auto" else value
+
+    def _on_terms_engine(self, val: str) -> None:
+        if not val or val == self._terms_engine_value():
+            return
+        self.cfg.terms.ai_provider = val
+        self._refresh_hint()
+        self.termsEngineChanged.emit()
+
+    def _terms_target_lang(self, src: str) -> str:
+        """术语模式隐藏的目标语言：沿用当前 / 上次方向，非法时落中英互补。"""
+        for code in (
+            (self.cfg.mt.target_lang or "").strip(),
+            (self.cfg.ui.last_target_lang or "").strip(),
+        ):
+            if code and code != src and code in caps.LANG_ORDER:
+                return code
+        return "en" if src != "en" else "zh"
 
     def _on_mode(self, mode: str) -> None:
         if self.cfg.mode == mode:
@@ -1879,11 +1927,11 @@ class ControlPanel(QWidget):
         return True
 
     def swap_languages(self) -> bool:
-        """同传模式互换源语言和目标语言，识别模式轮换识别语言。"""
+        """同传模式互换源语言和目标语言，识别/术语模式轮换识别语言。"""
         provider = self.cfg.asr.provider
         src = (self.cfg.mt.source_lang or "").strip()
-        if self.cfg.mode == "asr":
-            # 识别模式没有目标语言：在引擎听得懂的语言之间轮换，
+        if self.cfg.mode in ("asr", "terms"):
+            # 识别 / 术语模式没有目标语言：在引擎听得懂的语言之间轮换，
             # 让这个按钮在"只识别"时仍然有用（换的是听什么，不是翻成什么）。
             langs = caps.langs_of(provider)
             if len(langs) < 2:
@@ -1891,13 +1939,9 @@ class ControlPanel(QWidget):
             index = langs.index(src) if src in langs else -1
             nxt = langs[(index + 1) % len(langs)]
             self.cfg.mt.source_lang = nxt
-            self.cfg.mt.target_lang = nxt
-        elif self.cfg.mode == "terms":
-            dst = (self.cfg.mt.target_lang or "").strip()
-            if not dst or dst == src or dst not in caps.langs_of(provider):
-                return False
-            self.cfg.mt.source_lang, self.cfg.mt.target_lang = dst, src
-            self.cfg.ui.last_target_lang = self.cfg.mt.target_lang
+            self.cfg.mt.target_lang = (
+                nxt if self.cfg.mode == "asr" else self._terms_target_lang(nxt)
+            )
         else:
             dst = (self.cfg.mt.target_lang or "").strip()
             if not caps.can_reverse_direction(provider, self.cfg.mt.provider, src, dst):
@@ -1915,6 +1959,8 @@ class ControlPanel(QWidget):
             self.cfg.mt.source_lang = code
         if self.cfg.mode == "asr":
             self.cfg.mt.target_lang = self.cfg.mt.source_lang
+        elif self.cfg.mode == "terms":
+            self.cfg.mt.target_lang = self._terms_target_lang(self.cfg.mt.source_lang)
         # 源语言变了，目标列表要去掉新源，否则会出现"中译中"
         self._fill_targets()
         self._apply_mode()
@@ -1923,13 +1969,8 @@ class ControlPanel(QWidget):
         code = self.cmb_dst.currentData()
         if code:
             self.cfg.mt.target_lang = code
-        if self.cfg.mode == "terms":
-            self.lab_arrow.setEnabled(
-                self.cfg.mt.target_lang in caps.langs_of(self.cfg.asr.provider)
-            )
-        else:
-            self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider,
-                                                                 self.cfg.mt.source_lang, self.cfg.mt.target_lang))
+        self.lab_arrow.setEnabled(caps.can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider,
+                                                             self.cfg.mt.source_lang, self.cfg.mt.target_lang))
         self._apply_mode()
 
     def _apply_mode(self, silent: bool = False) -> None:

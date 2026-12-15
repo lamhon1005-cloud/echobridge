@@ -679,24 +679,20 @@ class Overlay(QWidget):
         return src, dst
 
     def _lang_caption(self) -> str:
-        """「中 → 英」。识别模式没有目标语言，只显示听什么。"""
+        """「中 → 英」。识别/术语模式没有目标语言，只显示听什么。"""
         src, dst = self._direction()
-        if self.cfg.mode == "asr" or not dst or dst == src:
+        if self.cfg.mode in ("asr", "terms") or not dst or dst == src:
             name = LANG_NAME.get(src, lang_text(src))
-            return name if self.cfg.mode == "asr" else f"{lang_text(src)} → ?"
+            return name if self.cfg.mode in ("asr", "terms") else f"{lang_text(src)} → ?"
         return f"{lang_text(src)} → {lang_text(dst)}"
 
     def _sync_lang_button(self) -> None:
         src, dst = self._direction()
         source_name = LANG_NAME.get(src, lang_text(src))
-        if self.cfg.mode == "asr":
+        if self.cfg.mode in ("asr", "terms"):
             enabled = len(langs_of(self.cfg.asr.provider)) > 1
             action = "点击切换识别语言。" if enabled else "当前引擎仅支持这一种识别语言。"
-            tip = f"识别语言：{source_name}。{action}"
-        elif self.cfg.mode == "terms":
-            enabled = dst in langs_of(self.cfg.asr.provider)
-            action = "点击互换方向。" if enabled else "当前识别引擎不支持该方向。"
-            tip = f"术语方向：{source_name} → {LANG_NAME.get(dst, lang_text(dst))}。{action}"
+            tip = f"术语识别语言：{source_name}。{action}" if self.cfg.mode == "terms" else f"识别语言：{source_name}。{action}"
         else:
             enabled = can_reverse_direction(self.cfg.asr.provider, self.cfg.mt.provider, src, dst)
             action = "点击互换方向。" if enabled else "当前引擎组合不支持反向。"

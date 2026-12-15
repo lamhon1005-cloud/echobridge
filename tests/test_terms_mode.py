@@ -72,8 +72,50 @@ def test_terms_mode_has_three_primary_buttons_in_order(qapp):
         panel._on_mode("terms")
         assert panel.cfg.mode == "terms"
         assert panel.btn_mode_terms.isChecked()
-        assert panel.cmb_dst.isEnabled()
+        assert panel.cmb_dst.isHidden()
+        assert panel.lab_arrow.isHidden()
         assert not panel.cmb_mt.isEnabled()
+        assert panel.cfg.mt.source_lang == "zh"
+        assert panel.cfg.mt.target_lang == "en"
+    finally:
+        panel.deleteLater()
+
+
+def test_terms_mode_single_language_swaps_source_only(qapp):
+    cfg = _cfg("terms")
+    panel = ControlPanel(cfg)
+    try:
+        assert "en" in [panel.cmb_src.itemData(i) for i in range(panel.cmb_src.count())]
+        panel.cmb_src.setCurrentIndex(panel.cmb_src.findData("en"))
+        assert cfg.mt.source_lang == "en"
+        assert cfg.mt.target_lang == "zh"
+        assert panel.cmb_dst.isHidden()
+        assert panel.swap_languages() is True
+        assert cfg.mt.source_lang != "en"
+        assert cfg.mt.target_lang != cfg.mt.source_lang
+    finally:
+        panel.deleteLater()
+
+
+def test_terms_engine_selector_is_independent_and_hot_switches(qapp):
+    cfg = _cfg()
+    panel = ControlPanel(cfg)
+    try:
+        assert panel.cmb_terms.accessibleName() == "术语引擎"
+        assert panel.cmb_terms.currentData() == "deepseek"
+        changed = []
+        engine_changed = []
+        panel.termsEngineChanged.connect(lambda: changed.append(True))
+        panel.engineChanged.connect(lambda: engine_changed.append(True))
+        panel.cmb_terms.setCurrentIndex(panel.cmb_terms.findData("custom"))
+        assert cfg.terms.ai_provider == "custom"
+        assert changed == [True]
+        assert engine_changed == []
+        # 回到 DeepSeek 只改术语引擎，不触发整机引擎重建
+        panel.cmb_terms.setCurrentIndex(panel.cmb_terms.findData("deepseek"))
+        assert cfg.terms.ai_provider == "deepseek"
+        assert changed == [True, True]
+        assert engine_changed == []
     finally:
         panel.deleteLater()
 

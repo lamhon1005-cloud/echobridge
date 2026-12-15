@@ -106,6 +106,7 @@ class Application:
         self.panel.settingsRequested.connect(self.open_settings)
         self.panel.logRequested.connect(self._open_log)
         self.panel.engineChanged.connect(self._on_engine_changed)
+        self.panel.termsEngineChanged.connect(self._on_terms_engine_changed)
         self.panel.theaterRequested.connect(self._to_theater)
         self.panel.quotaRequested.connect(self._open_quota)
         self.overlay.backRequested.connect(self._to_panel)
@@ -736,6 +737,15 @@ class Application:
             pass
         # 识别器在构造时就把 provider 定死了，换引擎必须重建
         self._restart_if_running()
+
+    def _on_terms_engine_changed(self) -> None:
+        try:
+            self.cfg.save()
+        except Exception:
+            pass
+        # 术语引擎只影响术语抽取链路，热更新即可，不重启识别/翻译。
+        if self._engine is not None:
+            self._engine.reload_terms_config()
 
     def _on_mode(self) -> None:
         try:
