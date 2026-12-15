@@ -116,8 +116,8 @@ class Application:
         self.overlay.modeSelected.connect(self._set_mode)
         self.overlay.langSwapRequested.connect(self._swap_language)
         self.overlay.settingsRequested.connect(self.open_settings)
-        self.overlay.termDisplayRequested.connect(self.open_settings)
-        self.term_overlay.settingsRequested.connect(self.open_settings)
+        self.overlay.termDisplayRequested.connect(self._open_terms_settings)
+        self.term_overlay.settingsRequested.connect(self._open_terms_settings)
         self.panel.sourceChanged.connect(self._on_mode)
         self.panel.deviceChanged.connect(self._on_mode)
         self.panel.updateRequested.connect(self._update_clicked)
@@ -592,13 +592,18 @@ class Application:
         self.panel.offer_update(release.version)
         self._offer_update(release)
 
-    def open_settings(self) -> None:
+    def _open_terms_settings(self) -> None:
+        self.open_settings("terms")
+
+    def open_settings(self, page: str | None = None) -> None:
         from .settings import SettingsDialog
 
         # 字幕条模式下主窗口是藏起来的：挂在隐藏窗口上的对话框会被
         # 窗口管理器压到别的程序后面，用户以为"设置按钮没反应"。
         parent = self.panel if self.panel.isVisible() else self.overlay
-        dlg = SettingsDialog(self.cfg, parent, on_update=self._settings_update)
+        dlg = SettingsDialog(
+            self.cfg, parent, on_update=self._settings_update, initial_page=page
+        )
         self.settings_dialog = dlg
         before = deepcopy(self.cfg)
         def saved():

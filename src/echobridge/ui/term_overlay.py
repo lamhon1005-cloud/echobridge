@@ -144,22 +144,12 @@ class TermOverlay(QWidget):
 
         self.frame = QFrame(self)
         self.frame.setObjectName("termFrame")
-        self.header = QLabel("专业术语 · 行位同步", self.frame)
+        self.header = QLabel("专业术语", self.frame)
         self.header.setObjectName("termHeader")
-        self.btn_pin = QPushButton("钉", self.frame)
-        self.btn_pin.setObjectName("termBtn")
-        self.btn_pin.setToolTip("保持显示 / 自动隐藏")
-        self.btn_pin.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_clear = QPushButton("清", self.frame)
-        self.btn_clear.setObjectName("termBtn")
-        self.btn_clear.setToolTip("清空术语历史")
-        self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings = QPushButton(ui_icon("app-settings", "#cfd8e6"), "", self.frame)
         self.btn_settings.setObjectName("termBtn")
-        self.btn_settings.setToolTip("术语设置…")
+        self.btn_settings.setToolTip("专业术语设置…")
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_pin.clicked.connect(self._toggle_pin)
-        self.btn_clear.clicked.connect(self.clear)
         self.btn_settings.clicked.connect(self.settingsRequested.emit)
 
         self.view = QWidget(self.frame)
@@ -409,19 +399,6 @@ class TermOverlay(QWidget):
         self._slots = parsed
         self._relayout()
 
-    def _toggle_pin(self) -> None:
-        self.cfg.terms.panel_visibility = (
-            "always" if self.cfg.terms.panel_visibility != "always" else "auto"
-        )
-        try:
-            self.cfg.save()
-        except Exception:
-            pass
-        if self.cfg.terms.panel_visibility == "always":
-            self.sync_visibility()
-        else:
-            self._arm_auto_hide()
-
     # ------------------------------------------------------------ 停靠
     def dock_to_overlay(self) -> None:
         ov = self._overlay
@@ -471,11 +448,9 @@ class TermOverlay(QWidget):
     def _layout_frame(self) -> None:
         w, h = self.width(), self.height()
         self.frame.setGeometry(0, 0, w, h)
-        self.header.setGeometry(PAD + 2, 4, max(40, w - 120), HEADER_H - 6)
+        self.header.setGeometry(PAD + 2, 4, max(40, w - 60), HEADER_H - 6)
         bw = 28
         self.btn_settings.setGeometry(w - PAD - bw, 4, bw, 22)
-        self.btn_clear.setGeometry(w - PAD - 2 * bw - 4, 4, bw, 22)
-        self.btn_pin.setGeometry(w - PAD - 3 * bw - 8, 4, bw, 22)
         self.view.setGeometry(0, HEADER_H, w, max(1, h - HEADER_H))
         self.review_badge.adjustSize()
         self.review_badge.move(PAD, h - self.review_badge.height() - 8)

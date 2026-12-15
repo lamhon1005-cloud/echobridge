@@ -193,3 +193,24 @@ def test_term_row_has_no_category_badge(qapp):
         assert all("·" not in text and "术语" not in text.replace("CAD", "").replace("冠心病", "") for text in labels)
     finally:
         to.close()
+
+
+def test_header_is_plain_and_pin_clear_buttons_removed(qapp):
+    cfg = _cfg()
+    to = TermOverlay(cfg)
+    try:
+        assert to.header.text() == "专业术语"
+        assert "行位同步" not in to.header.text()
+        assert not hasattr(to, "btn_pin")
+        assert not hasattr(to, "btn_clear")
+        to.resize(300, 200)
+        to._layout_frame()
+        # 只保留右上角设置按钮，且点击会请求打开设置
+        assert to.btn_settings.geometry().right() <= to.width()
+        fired: list[bool] = []
+        to.settingsRequested.connect(lambda: fired.append(True))
+        to.btn_settings.click()
+        qapp.processEvents()
+        assert fired == [True]
+    finally:
+        to.close()

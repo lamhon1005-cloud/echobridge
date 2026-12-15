@@ -65,7 +65,13 @@ MT_CHOICES = caps.mt_choices()
 class SettingsDialog(QDialog):
     saved = Signal()
 
-    def __init__(self, cfg: AppConfig, parent=None, on_update: Callable | None = None) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        parent=None,
+        on_update: Callable | None = None,
+        initial_page: str | None = None,
+    ) -> None:
         super().__init__(parent)
         self.cfg = cfg
         #: 由 Application 注入：设置页里点「立即更新」时交回主程序去下载安装。
@@ -153,6 +159,10 @@ class SettingsDialog(QDialog):
         if self.cfg.mt.provider == "llamacpp":
             initial = ("local_mt", self.cfg.local_mt.model)
         item = self._nav_items.get(initial, self._nav_items[("shared", "")])
+        if isinstance(initial_page, str) and initial_page:
+            target = self._nav_items.get((initial_page, "")) or self._nav_items.get(initial_page)
+            if target is not None:
+                item = target
         if item.parent():
             item.parent().setExpanded(True)
         self.navigation.setCurrentItem(item)

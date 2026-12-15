@@ -1,5 +1,11 @@
 # DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-15）
 
+## 2026-12-15 · 术语悬浮窗精简标题与按钮，设置按钮直达专业术语页
+
+- 伴随术语悬浮窗标题由「专业术语 · 行位同步」改为「专业术语」，去掉「钉」「清」两个按钮，右上角只保留设置按钮；`clear()` 仍供程序内部清空会话使用。
+- 设置按钮点击后直接定位到设置窗口的「专业术语」页；悬浮字幕条右键「术语设置…」同样直达该页，主界面/字幕条普通「设置」按钮仍落默认页。`SettingsDialog` 新增可选 `initial_page` 参数，`Application.open_settings(page)` 统一承接。
+- 验证：`test_term_overlay.py` 新增标题/按钮/设置信号回归，`test_terms_mode.py` 新增 `initial_page="terms"` 定位测试；全量 `pytest tests -q` 1518 passed, 2 xfailed（107.98s）；界面快速回归 39 项：通过 37、失败 1（既有 `t_ui_overlay` 依赖 `overlay_width>800`，本机 635）、跳过 1。未打包或发布。
+
 ## 2026-12-15 · 术语识别提速、提示词扩充召回并移除右侧术语框「· 术语」标记
 
 - 现象：专业术语出现明显慢于「识别模型 + 翻译」模式，常常上一句已经过去很久才显示；英文医学视频里 chest pain、shortness of breath、blood flow、cholesterol deposits 等大量术语漏检；右侧伴随术语框每条末尾带「· 术语 / · 专名 / · 术语表」标记，影响阅读。

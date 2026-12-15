@@ -239,3 +239,20 @@ def test_engine_partial_event_feeds_term_watch():
     # 其他类型事件不走句中草稿入口
     engine._emit(Event("status", 0, "running", meta={}))
     assert len(calls) == 1
+
+
+def test_settings_dialog_can_open_directly_on_terms_page(qapp):
+    from echobridge.ui.settings import SettingsDialog
+
+    cfg = _cfg()
+    dlg = SettingsDialog(cfg, initial_page="terms")
+    try:
+        assert dlg.pages.currentWidget() is dlg._page_widgets["terms"]
+        # 不传 initial_page 时仍落在默认页，不受影响
+        dlg2 = SettingsDialog(cfg)
+        try:
+            assert dlg2.pages.currentWidget() is not dlg2._page_widgets["terms"]
+        finally:
+            dlg2.deleteLater()
+    finally:
+        dlg.deleteLater()
