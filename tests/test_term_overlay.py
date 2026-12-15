@@ -158,3 +158,25 @@ def test_terms_mode_hides_term_overlay(qapp):
         assert not to.isVisible()
     finally:
         to.close()
+
+
+def test_pinned_terms_panel_waits_for_visible_subtitle_overlay(qapp):
+    cfg = _cfg()
+    to = TermOverlay(cfg)
+    fake = QWidget()
+    fake.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+    try:
+        # 主界面启动时字幕条整体隐藏，哪怕术语窗设为常驻也不能自己冒出来。
+        to.apply_settings()
+        assert not to.isVisible()
+        to._overlay = fake
+        fake.show()
+        qapp.processEvents()
+        to.sync_visibility()
+        assert to.isVisible()
+        fake.hide()
+        to.sync_visibility()
+        assert not to.isVisible()
+    finally:
+        to.close()
+        fake.close()

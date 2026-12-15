@@ -294,8 +294,8 @@ class TermOverlay(QWidget):
         self.setFixedWidth(width)
         self._apply_style()
         self._restyle_rows()
-        if self.cfg.mode != "terms" and not self.isVisible() and terms.panel_visibility == "always":
-            self.show()
+        # 显隐统一交给 sync_visibility() / _show_if_allowed()：
+        # 只有伴随字幕条可见时才允许显示，主界面启动时不能单独冒出术语窗。
         self.dock_to_overlay()
         self._relayout()
         if self.cfg.mode == "terms":
@@ -426,7 +426,7 @@ class TermOverlay(QWidget):
         except Exception:
             pass
         if self.cfg.terms.panel_visibility == "always":
-            self.show()
+            self.sync_visibility()
         else:
             self._arm_auto_hide()
 

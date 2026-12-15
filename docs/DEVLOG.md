@@ -1,5 +1,12 @@
 # DEVLOG — EchoBridge 开发史（2026-10-28 → 2026-12-15）
 
+## 2026-12-15 · 修复启动时术语悬浮窗误显示
+
+- 现象：重启后只打开主界面，伴生术语悬浮窗也会单独冒出来（主字幕条并未显示）。
+- 根因：`TermOverlay.apply_settings()` 在 `panel_visibility == "always"` 时直接 `show()`，没有检查主字幕条是否可见；应用启动构造 `TermOverlay` 时就调用了它。
+- 改法：`apply_settings()` 不再自行显示/隐藏，显隐统一交给 `sync_visibility()` / `_show_if_allowed()`（要求主字幕条可见）；`_toggle_pin()` 切换常驻时也改走 `sync_visibility()`。新增回归测试 `test_pinned_terms_panel_waits_for_visible_subtitle_overlay`。
+- 验证：术语相关测试 25 passed；全量 `pytest tests -q` 1503 passed, 2 xfailed（85.27s）；离线启动脚本确认主界面显示时 `term_overlay=False`、切到字幕条时 `True`、切回主界面时 `False`。
+
 ## 2026-12-15 · 术语 AI 独立密钥与并行抽取
 
 - 现象：专业术语的 L2 AI 抽取在口译模式下先等待主译文（最多 2.2 秒）再请求，且 DeepSeek 复用翻译链路的 `deepseek.api_key`，单 worker 串行处理多句术语，导致术语出现偏慢。
