@@ -555,6 +555,32 @@ def _extract_times(text: str, taken: list[tuple[int, int]]) -> list[TimeFact]:
     return out
 
 
+# Chinese weekday tokens: consume spans before quantity extraction so "周五" never leaks "5"
+_ZH_WEEKDAY_RE = re.compile(
+    r"(?:(?:星期|礼拜)[一二三四五六日天]"
+    r"|(?<![一二两三四五六七八九十百千万亿\d])周(?:[二三四五六日天]|一(?![共起直样般定切边面步下些个次位项])))"
+    r"(?![点时分秒岁年月日个块元万亿倍次])"
+)
+
+
+# “每周 + 数词 + 量词”中的数词应留给数量提取。只在频率短语里消歧，
+# 避免把“周五下午”“每周五开始”等真正的星期当成数字。
+_ZH_WEEKLY_COUNT = re.compile(
+    r"每个?(?:周|星期|礼拜)([一二三四五六])"
+    r"(?=天(?!气|空)|小时|分钟|[辆班名批份台场件人趟次位项组套箱张])"
+)
+
+
+def _extract_weekdays(text: str, taken: list[tuple[int, int]]) -> None:
+    counts = {m.end(1) for m in _ZH_WEEKLY_COUNT.finditer(text)}
+    for m in _ZH_WEEKDAY_RE.finditer(text):
+        if m.end() in counts:
+            continue
+        span = m.span()
+        if not _overlaps(span, taken):
+            taken.append(span)
+
+
 def _extract_dates(text: str, taken: list[tuple[int, int]]) -> list[DateFact]:
     out: list[DateFact] = []
 
@@ -913,7 +939,7 @@ _ANCHOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("CONCEPT:DATABASE", re.compile(r"\bdatabases?\b|数据库", re.I)),
     ("CONCEPT:SYSTEM", re.compile(r"\bsystems?\b|系统", re.I)),
     ("CONCEPT:PATCH", re.compile(r"\b(?:patch(?:es)?|updates?)\b|补丁|更新", re.I)),
-    ("CONCEPT:TEST", re.compile(r"\btests?\b|测试|验收", re.I)),
+    ("CONCEPT:TEST", re.compile(r"\btest(?:s|ing)?\b|测试|验收", re.I)),
     ("CONCEPT:MEETING", re.compile(r"\bmeetings?\b|会议", re.I)),
     ("CONCEPT:REVENUE", re.compile(r"\b(?:revenues?|incomes?)\b|营收|收入", re.I)),
     ("CONCEPT:PROFIT", re.compile(r"\bprofits?\b|利润", re.I)),
@@ -1523,6 +1549,7 @@ def extract_snapshot(text: str, *, for_target: bool = False) -> FactSnapshot:
     quarters = _extract_quarters(s, taken)
     times = _extract_times(s, taken)
     dates = _extract_dates(s, taken)
+    _extract_weekdays(s, taken)
     consumed = _merge_spans(taken)
 
     raw_clauses = _split_clauses_with_spans(s)
@@ -1636,6 +1663,23 @@ def _bipartite_max_match(n_left: int, n_right: int, edges: list[list[int]]) -> i
     return matched
 
 
+def _date_subsumed_by(coarse: DateFact, specific: DateFact) -> bool:
+    """True when ``coarse`` is a less specific restatement of ``specific`` (e.g. '6月份' -> '6月15日')."""
+    if coarse.ambiguous_md is not None or specific.ambiguous_md is not None:
+        return False
+    if coarse.year is not None and specific.year != coarse.year:
+        return False
+    if coarse.month is not None and specific.month != coarse.month:
+        return False
+    if coarse.day is not None and specific.day != coarse.day:
+        return False
+    return (
+        (coarse.year is None and specific.year is not None)
+        or (coarse.month is None and specific.month is not None)
+        or (coarse.day is None and specific.day is not None)
+    )
+
+
 def _check_dates(src: FactSnapshot, tgt: FactSnapshot, *, is_final: bool) -> str:
     if not src.dates and not tgt.dates:
         return ""
@@ -1647,16 +1691,28 @@ def _check_dates(src: FactSnapshot, tgt: FactSnapshot, *, is_final: bool) -> str
         return "date_mismatch" if has_calendar_md else "ungrounded_number"
     if is_final and src.dates and not tgt.dates:
         return "date_mismatch" if has_calendar_md else "missing_number"
-    # Every target date must match a distinct source date
-    edges = [
-        [j for j, sd in enumerate(src.dates) if _dates_compatible(sd, td, is_final=is_final)]
-        for td in tgt.dates
-    ]
-    matched = _bipartite_max_match(len(tgt.dates), len(src.dates), edges)
-    if matched < len(tgt.dates):
-        return "date_mismatch" if has_calendar_md else "ungrounded_number"
-    if is_final and matched < len(src.dates):
-        return "date_mismatch" if has_calendar_md else "missing_number"
+    # Semantic coverage (not raw mention multiplicity):
+    # - Every target date must be compatible with at least one source date.
+    # - On final, every source date must be covered by a compatible target date,
+    #   or be a coarser restatement of a more specific source date that IS covered.
+    for td in tgt.dates:
+        if not any(_dates_compatible(sd, td, is_final=is_final) for sd in src.dates):
+            return "date_mismatch" if has_calendar_md else "ungrounded_number"
+    if is_final:
+        covered_src = [
+            any(_dates_compatible(sd, td, is_final=True) for td in tgt.dates)
+            for sd in src.dates
+        ]
+        for i, sd in enumerate(src.dates):
+            if covered_src[i]:
+                continue
+            if any(
+                covered_src[j] and _date_subsumed_by(sd, sd_other)
+                for j, sd_other in enumerate(src.dates)
+                if j != i
+            ):
+                continue
+            return "date_mismatch" if has_calendar_md else "missing_number"
     return ""
 
 
@@ -1985,16 +2041,16 @@ def check_negation_alignment(
         tgt_snap = extract_snapshot(tgt, for_target=True)
 
     # 1) Clause-level anchor -> polarity binding (survives reordering, catches negation shift!)
-    if len(src_snap.clauses) >= 2 and len(tgt_snap.clauses) >= 1:
-        src_anchor_map: dict[str, list[ClauseFact]] = {}
-        tgt_anchor_map: dict[str, list[ClauseFact]] = {}
-        for sc in src_snap.clauses:
-            for a in sc.anchors:
-                src_anchor_map.setdefault(a, []).append(sc)
-        for tc in tgt_snap.clauses:
-            for a in tc.anchors:
-                tgt_anchor_map.setdefault(a, []).append(tc)
+    src_anchor_map: dict[str, list[ClauseFact]] = {}
+    tgt_anchor_map: dict[str, list[ClauseFact]] = {}
+    for sc in src_snap.clauses:
+        for a in sc.anchors:
+            src_anchor_map.setdefault(a, []).append(sc)
+    for tc in tgt_snap.clauses:
+        for a in tc.anchors:
+            tgt_anchor_map.setdefault(a, []).append(tc)
 
+    if len(src_snap.clauses) >= 2 and len(tgt_snap.clauses) >= 1:
         for a in set(src_anchor_map) & set(tgt_anchor_map):
             if len(src_anchor_map[a]) == 1 and len(tgt_anchor_map[a]) == 1:
                 sc = src_anchor_map[a][0]
@@ -2005,11 +2061,17 @@ def check_negation_alignment(
     src_neg_total = sum(1 for c in src_snap.clauses if c.is_negative)
     tgt_neg_total = sum(1 for c in tgt_snap.clauses if c.is_negative)
 
-    # 2) Unsourced negation: only flag explicit propositional polarity flip (not idiomatic "不客气/不多了")
+    # 2) Unsourced negation: single-sided negation without clause-anchor correspondence
+    #    is insufficient to prove polarity inversion (e.g. "unrelieved stress" -> "无法缓解的压力").
+    #    Only reject when a unique shared subject/entity/concept anchor flips from affirmative to strict negation.
     if src_neg_total == 0 and not text_has_negation(src, is_target=False):
         if not (_ZH_DOUBLE_NEG_RE.search(src) or _EN_DOUBLE_NEG_RE.search(src)):
-            if text_has_strict_negation(tgt):
-                return "unsourced_negation"
+            for a in set(src_anchor_map) & set(tgt_anchor_map):
+                if len(src_anchor_map[a]) == 1 and len(tgt_anchor_map[a]) == 1:
+                    sc = src_anchor_map[a][0]
+                    tc = tgt_anchor_map[a][0]
+                    if not sc.is_negative and tc.is_negative and text_has_strict_negation(tc.text):
+                        return "unsourced_negation"
 
     # 3) Missing negation (final or incremental new_src)
     if is_final:
@@ -2042,6 +2104,7 @@ def check_facts(
     src_snap: FactSnapshot | None = None,
     tgt_snap: FactSnapshot | None = None,
     committed_snap: FactSnapshot | None = None,
+    check_negation: bool = True,
 ) -> str:
     """Unified structured factual integrity check (single-pass snapshot reuse).
 
@@ -2113,10 +2176,11 @@ def check_facts(
         return err
 
     # 6) Clause-level negation scope (reusing the SAME snapshots, zero duplicate extraction!)
-    neg_err = check_negation_alignment(
-        src, tgt, is_final=is_final, src_snap=src_snap, tgt_snap=tgt_snap
-    )
-    if neg_err == "negation_scope_mismatch":
-        return neg_err
+    if check_negation:
+        neg_err = check_negation_alignment(
+            src, tgt, is_final=is_final, src_snap=src_snap, tgt_snap=tgt_snap
+        )
+        if neg_err == "negation_scope_mismatch":
+            return neg_err
 
     return ""

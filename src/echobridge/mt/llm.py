@@ -228,7 +228,11 @@ class LlmTranslator:
             r = self._client.post(self._endpoint, json=payload)
             r.raise_for_status()
             data = r.json()
-            out = data["choices"][0]["message"]["content"]
+            choice0 = (data.get("choices") or [{}])[0]
+            reason = choice0.get("finish_reason")
+            if reason not in (None, "", "stop"):
+                raise TranslationError(f"翻译接口未完整结束（{reason}）")
+            out = (choice0.get("message") or {}).get("content")
         except httpx.HTTPStatusError as e:
             raise TranslationError(f"翻译接口 {e.response.status_code}: {e.response.text[:200]}") from e
         except Exception as e:

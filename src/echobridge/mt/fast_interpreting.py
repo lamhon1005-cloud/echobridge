@@ -731,6 +731,7 @@ def check_factual_integrity(
         committed_target=committed_target,
         src_snap=src_snap,
         tgt_snap=tgt_snap,
+        check_negation=check_negation,
     )
     if fact_err:
         return fact_err
