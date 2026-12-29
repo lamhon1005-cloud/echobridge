@@ -797,6 +797,23 @@ class UpdateConfig:
 
 
 @dataclass
+class ModelVisibilityConfig:
+    """主页面的模型列表显示哪些模型、各显示什么名字、按什么顺序排列。
+
+    设置页每个模型名前有圆形显示开关，模型页里可改「主页显示名称」，
+    左侧模型列表可拖动调整顺序。
+    `hidden` 只存「被取消勾选」的键（`asr:<provider>` / `mt:<choice>`），
+    `names` 只存自定义名称（空/无记录使用官方短名），
+    `order` 按分组保存拖动后的模型键顺序（`asr_cloud` / `asr_local` /
+    `mt_local` / `mt_cloud`）。旧配置默认空 = 全部显示、官方名称、默认顺序。
+    """
+
+    hidden: list[str] = field(default_factory=list)
+    names: dict[str, str] = field(default_factory=dict)
+    order: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass
 class AppConfig:
     # 工作模式：asr = 只要原文（识别），interp = 原文 + 译文（同传）
     # 放在顶层而不是 asr 分节里，因为它是「这个程序要干什么」，
@@ -823,6 +840,7 @@ class AppConfig:
     interim: InterimConfig = field(default_factory=InterimConfig)
     ui: UiConfig = field(default_factory=UiConfig)
     update: UpdateConfig = field(default_factory=UpdateConfig)
+    model_visibility: ModelVisibilityConfig = field(default_factory=ModelVisibilityConfig)
 
     # ---------- 读 ----------
     @classmethod
@@ -954,6 +972,32 @@ class AppConfig:
         cfg.terms = _clean_terms(cfg.terms, TermsConfig())
         if cfg.ui.content_ratio == 0.70:
             cfg.ui.content_ratio = UiConfig.content_ratio
+        hidden = cfg.model_visibility.hidden
+        if not isinstance(hidden, list):
+            hidden = []
+        cfg.model_visibility.hidden = list(dict.fromkeys(
+            key.strip() for key in hidden if isinstance(key, str) and key.strip()
+        ))
+        names = cfg.model_visibility.names
+        if not isinstance(names, dict):
+            names = {}
+        cfg.model_visibility.names = {
+            key.strip(): value.strip()
+            for key, value in names.items()
+            if isinstance(key, str) and key.strip().startswith(("asr:", "mt:"))
+            and isinstance(value, str) and value.strip()
+        }
+        orders = cfg.model_visibility.order
+        if not isinstance(orders, dict):
+            orders = {}
+        cfg.model_visibility.order = {
+            group: list(dict.fromkeys(
+                key.strip() for key in keys
+                if isinstance(key, str) and key.strip().startswith(("asr:", "mt:"))
+            ))
+            for group, keys in orders.items()
+            if isinstance(group, str) and group.strip() and isinstance(keys, list)
+        }
         return cfg
 
     # ---------- 写 ----------

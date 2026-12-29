@@ -9,6 +9,8 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QSlider
 
 ACCENT = "#2155c3"
+#: logo 上层主蓝（取自 echobridge.png 顶部实色），设置页模型显示圆点跟它同深度。
+LOGO_BLUE = "#0077f7"
 ACCENT_DIM = "#7294dc"
 TEXT = "#17263b"
 TEXT_SUB = "#53637a"

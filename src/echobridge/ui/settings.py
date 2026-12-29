@@ -12,9 +12,16 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, replace
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QDrag, QPainter, QPalette, QPen
+try:
+    from shiboken6 import isValid as _qt_is_valid
+except Exception:
+    def _qt_is_valid(_obj) -> bool:
+        return True
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QColorDialog,
@@ -32,6 +39,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QStackedWidget,
+    QStyle,
+    QStyleOptionViewItem,
     QTreeWidget,
     QTreeWidgetItem,
     QSpinBox,
@@ -41,6 +50,7 @@ from PySide6.QtWidgets import (
 
 from .. import capabilities as caps
 from ..config import TencentMtConfig, AppConfig, LOCAL_MT_FILES, LOCAL_MT_MODELS, LocalMtConfig
+from ..model_visibility import asr_key, default_label, display_label, mt_key
 from .appearance import AppearanceControls, Choices, apply, colors
 from .icon_library import ui_icon
 from .background import run_background
@@ -56,10 +66,257 @@ from .google_options import (
     suggest as google_suggest,
 )
 from .preview import SubtitlePreview, TermPreview
-from .theme import BG, PANEL_QSS, style_all_combos
+from .theme import ACCENT, BG, LOGO_BLUE, PANEL_QSS, style_all_combos
 
 # 引擎/语种都由 capabilities 派生，这里不再手写第二份清单
 MT_CHOICES = caps.mt_choices()
+MODEL_KEY_ROLE = Qt.ItemDataRole.UserRole + 5
+
+
+class ModelNameEdit(QLineEdit):
+    """主页显示名称输入框：空白时按 Tab 填入模型官方默认名，方便直接微调。
+
+    不覆写高频全事件虚函数 `QWidget.event()`：避免在切页/关闭/DeferredDelete 期间
+    每条 Qt 生命周期事件都穿越 PySide6/Shiboken C++→Python 跳板。改用 Qt 标准
+    焦点切换钩子 `focusNextPrevChild(next_child)`，仅在无修饰键 Tab 触发时介入。
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.default_name = ""
+
+    def focusNextPrevChild(self, next_child: bool) -> bool:  # noqa: N802 (Qt 命名)
+        if not _qt_is_valid(self):
+            return False
+        if (
+            next_child
+            and self.isVisible()
+            and self.isEnabled()
+            and not self.text().strip()
+            and self.default_name
+            and not (
+                QApplication.keyboardModifiers()
+                & (
+                    Qt.KeyboardModifier.ShiftModifier
+                    | Qt.KeyboardModifier.ControlModifier
+                    | Qt.KeyboardModifier.AltModifier
+                    | Qt.KeyboardModifier.MetaModifier
+                )
+            )
+        ):
+            # 只填空框：已填自定义名称或按 Shift+Tab 时保持正常的焦点切换，不覆盖用户输入。
+            self.setText(self.default_name)
+            self.setCursorPosition(len(self.default_name))
+            return True
+        return super().focusNextPrevChild(next_child)
+
+
+class ModelCheckDelegate(PricingDelegate):
+    """设置导航的模型显示开关：选中实心圆、未选中空心圆。
+
+    原生 QTreeWidget 勾选框是方形带勾，改成 14px 圆形；点击命中区仍用
+    Qt 自带的 check indicator 矩形（与圆位置重合），所以勾选逻辑不用改。
+    """
+
+    #: 圆形直径、距条目左缘的偏移，以及给圆留出的左侧空间。
+    CIRCLE = 14
+    CIRCLE_LEFT = 8
+    GUTTER = 28
+    UNCHECKED_BORDER = "#8c99aa"
+
+    def _draw_circle(self, painter: QPainter, rect: QRect, checked: bool) -> None:
+        size = self.CIRCLE
+        top = rect.top() + (rect.height() - size) / 2
+        circle = QRectF(rect.left() + self.CIRCLE_LEFT, top, size, size)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if checked:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(LOGO_BLUE))
+        else:
+            painter.setPen(QPen(QColor(self.UNCHECKED_BORDER), 1.5))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(circle)
+        painter.restore()
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        check = index.data(Qt.ItemDataRole.CheckStateRole)
+        if check is None or not (index.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        gutter = QRect(opt.rect.left(), opt.rect.top(), self.GUTTER, opt.rect.height())
+        painter.save()
+        painter.setClipRect(gutter)
+        style.drawPrimitive(
+            QStyle.PrimitiveElement.PE_PanelItemViewItem, opt, painter, widget,
+        )
+        painter.restore()
+        content = QStyleOptionViewItem(opt)
+        content.rect = opt.rect.adjusted(self.GUTTER, 0, 0, 0)
+        style.drawControl(
+            QStyle.ControlElement.CE_ItemViewItem, content, painter, widget,
+        )
+        checked = getattr(check, "value", check) == Qt.CheckState.Checked.value
+        self._draw_circle(painter, opt.rect, checked)
+
+
+class NavigationTree(QTreeWidget):
+    """设置页左侧目录：模型条目可在同组内拖动调整顺序并持久化。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._drag_item: QTreeWidgetItem | None = None
+        self._drop_line: QRect | None = None
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        # 自己画插入位置线：只允许同组模型之间上下移动，禁止拖成子节点。
+        self.setDropIndicatorShown(False)
+
+    @staticmethod
+    def _is_model_item(item: QTreeWidgetItem | None) -> bool:
+        return item is not None and bool(item.data(0, MODEL_KEY_ROLE))
+
+    def _drag_target(self, pos):
+        source = self._drag_item
+        if not self._is_model_item(source):
+            return None, None
+        group = source.parent()
+        if group is None:
+            return None, None
+        target = self.itemAt(pos)
+        if target is group:
+            return source, target
+        if (target is None or target is source or target.parent() is not group
+                or not self._is_model_item(target)):
+            return None, None
+        return source, target
+
+    def _clear_drop(self) -> None:
+        if self._drop_line is not None:
+            self._drop_line = None
+            self.viewport().update()
+
+    def reorder_model_item(self, source: QTreeWidgetItem, target: QTreeWidgetItem,
+                           above: bool) -> bool:
+        """同组内移动模型条目：插到 target 前/后，或拖到组标题上时排到组尾。"""
+        group = source.parent() if source is not None else None
+        if group is None or not self._is_model_item(source):
+            return False
+        if target is not group:
+            if (target is None or target is source or target.parent() is not group
+                    or not self._is_model_item(target)):
+                return False
+        old = group.indexOfChild(source)
+        if old < 0:
+            return False
+        expanded = group.isExpanded()
+        group.takeChild(old)
+        if target is group:
+            insert_at = group.childCount()
+        else:
+            child_index = group.indexOfChild(target)
+            insert_at = child_index if above else child_index + 1
+        insert_at = max(0, min(insert_at, group.childCount()))
+        group.insertChild(insert_at, source)
+        group.setExpanded(expanded)
+        self.setCurrentItem(source)
+        return True
+
+    def startDrag(self, supported_actions) -> None:  # noqa: N802 (Qt 命名)
+        item = self.currentItem()
+        if not self._is_model_item(item):
+            return
+        self._drag_item = item
+        try:
+            # 不走 QAbstractItemView.startDrag：那套在 InternalMove 下还会按模型
+            # 自己删除源行，和这里的同组手排冲突（会把拖过的条目删没）。
+            rect = self.visualItemRect(item)
+            mime = QMimeData()
+            mime.setData(
+                "application/x-echobridge-model",
+                str(item.data(0, MODEL_KEY_ROLE)).encode("utf-8"),
+            )
+            drag = QDrag(self)
+            drag.setMimeData(mime)
+            if rect.isValid():
+                drag.setPixmap(self.viewport().grab(rect))
+                drag.setHotSpot(QPoint(min(24, rect.width() // 2), rect.height() // 2))
+            drag.exec(Qt.DropAction.MoveAction, Qt.DropAction.MoveAction)
+        finally:
+            self._drag_item = None
+            self._clear_drop()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._drag_item is not None:
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        pos = event.position().toPoint()
+        source, target = self._drag_target(pos)
+        if source is None:
+            self._clear_drop()
+            event.ignore()
+            return
+        if target is source.parent():
+            group = target
+            rect = self.visualItemRect(group)
+            count = group.childCount()
+            if count and group.isExpanded():
+                last = self.visualItemRect(group.child(count - 1))
+                x, y, width = last.left(), last.bottom() + 1, last.width()
+            else:
+                x, y, width = rect.left(), rect.bottom() + 1, rect.width()
+            self._drop_line = QRect(x, y, width, 2)
+        else:
+            rect = self.visualItemRect(target)
+            above = pos.y() < rect.center().y()
+            self._drop_line = QRect(
+                rect.left(), rect.top() if above else rect.bottom() + 1,
+                rect.width(), 2,
+            )
+        event.setDropAction(Qt.DropAction.MoveAction)
+        event.accept()
+        self.viewport().update()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._clear_drop()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        pos = event.position().toPoint()
+        source, target = self._drag_target(pos)
+        if source is None:
+            self._clear_drop()
+            event.ignore()
+            return
+        above = False
+        if target is not source.parent():
+            rect = self.visualItemRect(target)
+            above = pos.y() < rect.center().y()
+        moved = self.reorder_model_item(source, target, above)
+        self._clear_drop()
+        if moved:
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._drop_line is not None:
+            painter = QPainter(self.viewport())
+            painter.fillRect(self._drop_line, QColor(ACCENT))
+            painter.end()
 
 
 class SettingsDialog(QDialog):
@@ -102,10 +359,10 @@ class SettingsDialog(QDialog):
         columns = QHBoxLayout()
         columns.setSpacing(12)
         root.addLayout(columns, 1)
-        self.navigation = QTreeWidget()
+        self.navigation = NavigationTree()
         self.navigation.setAccessibleName("设置栏目")
         self.navigation.setHeaderHidden(True)
-        self.navigation.setItemDelegate(PricingDelegate(self.navigation))
+        self.navigation.setItemDelegate(ModelCheckDelegate(self.navigation))
         self.navigation.setExpandsOnDoubleClick(False)
         self.navigation.itemClicked.connect(self._toggle_group)
         self.navigation.setIndentation(14)
@@ -117,6 +374,10 @@ class SettingsDialog(QDialog):
         columns.addWidget(self.pages, 3)
         self._page_widgets = {}
         self._nav_items = {}
+        self._model_items: dict[str, QTreeWidgetItem] = {}
+        self._model_groups: dict[str, QTreeWidgetItem] = {}
+        self._name_drafts: dict[str, str] = {}
+        self._name_field_keys: dict[int, str] = {}
         self._asr_editor = ""
         self._mt_editor = ""
         self._add_page("asr", self._card_asr())
@@ -446,12 +707,21 @@ class SettingsDialog(QDialog):
         self.pages.addWidget(scroll)
         self._page_widgets[key] = scroll
 
-    def _nav_item(self, parent, label, page, model="", *, cap=None):
+    def _nav_item(self, parent, label, page, model="", *, cap=None, model_key=""):
         item = QTreeWidgetItem(parent, [label])
         item.setData(0, Qt.ItemDataRole.UserRole, (page, model))
         item.setToolTip(0, cap.pricing_tooltip() if cap else label)
         if cap:
             item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, cap.pricing)
+        if model_key:
+            item.setData(0, MODEL_KEY_ROLE, model_key)
+            hidden = set(getattr(self.cfg.model_visibility, "hidden", ()) or ())
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                0,
+                Qt.CheckState.Unchecked if model_key in hidden else Qt.CheckState.Checked,
+            )
+            self._model_items[model_key] = item
         self._nav_items[page, model] = item
         return item
 
@@ -468,12 +738,13 @@ class SettingsDialog(QDialog):
 
         cloud_asr = group("云端识别")
         recognition = group("本地识别", True)
-        for label, key in ENGINE_CHOICES:
+        for _, key in ENGINE_CHOICES:
             cap = caps.ASR_CAPS[key]
+            label = cap.short
             if key in caps.LOCAL_ASR:
-                self._nav_item(recognition, label, key, cap=cap)
+                self._nav_item(recognition, label, key, cap=cap, model_key=asr_key(key))
             else:
-                self._nav_item(cloud_asr, label, "asr", key, cap=cap)
+                self._nav_item(cloud_asr, label, "asr", key, cap=cap, model_key=asr_key(key))
         self._translation_group = group("本地翻译", True)
         for tag in dict.fromkeys((*LOCAL_MT_MODELS, *self.cfg.local_mt.profiles, self.cfg.local_mt.model)):
             if tag:
@@ -482,7 +753,10 @@ class SettingsDialog(QDialog):
         for _, key in MT_CHOICES:
             if key not in ("llamacpp", "passthrough"):
                 cap = caps.mt_choice(key, self.cfg)
-                self._nav_item(cloud_mt, cap.choice_label(), "mt", key, cap=cap)
+                self._nav_item(
+                    cloud_mt, cap.short, "mt", key, cap=cap,
+                    model_key=mt_key(key),
+                )
         self._nav_item(self.navigation, "本地运行设置", "shared")
         self._nav_item(self.navigation, "字幕条", "overlay")
         self._nav_item(self.navigation, "专业术语", "terms")
@@ -492,12 +766,65 @@ class SettingsDialog(QDialog):
         for item, name in ((recognition,"local-recognition"), (self._translation_group,"local-translation"),
                            (cloud_asr,"cloud-recognition"), (cloud_mt,"cloud-translation")):
             item.setIcon(0,ui_icon(name, "#78827c"))
+        self._model_groups = {
+            "asr_cloud": cloud_asr,
+            "asr_local": recognition,
+            "mt_local": self._translation_group,
+            "mt_cloud": cloud_mt,
+        }
+        self._apply_saved_model_order()
+
+    def _apply_saved_model_order(self) -> None:
+        """按配置里保存的拖动顺序重排各组模型条目。"""
+        orders = getattr(self.cfg.model_visibility, "order", {}) or {}
+        if not isinstance(orders, dict):
+            return
+        for group_name, group in self._model_groups.items():
+            saved = orders.get(group_name)
+            if not isinstance(saved, list) or not saved:
+                continue
+            rank: dict[str, int] = {}
+            for index, key in enumerate(saved):
+                if isinstance(key, str) and key not in rank:
+                    rank[key] = index
+            if not rank:
+                continue
+            expanded = group.isExpanded()
+            children = [group.takeChild(0) for _ in range(group.childCount())]
+            children = [
+                child for _, child in sorted(
+                    enumerate(children),
+                    key=lambda pair: (
+                        rank.get(pair[1].data(0, MODEL_KEY_ROLE) or "",
+                                 len(rank) + pair[0]),
+                    ),
+                )
+            ]
+            for child in children:
+                group.addChild(child)
+            group.setExpanded(expanded)
+
+    def _collect_model_order(self, cfg: AppConfig) -> None:
+        """把左侧目录里拖动后的模型顺序写进配置。"""
+        order: dict[str, list[str]] = {}
+        for group_name, group in self._model_groups.items():
+            keys = []
+            for index in range(group.childCount()):
+                key = group.child(index).data(0, MODEL_KEY_ROLE)
+                if key:
+                    keys.append(str(key))
+            if keys:
+                order[group_name] = keys
+        cfg.model_visibility.order = order
 
     def _add_translation_tag(self, tag):
         cap = caps.mt_choice("local/" + tag, self.cfg)
-        self._nav_item(self._translation_group, cap.choice_label(), "local_mt", tag, cap=cap)
+        self._nav_item(
+            self._translation_group, cap.short, "local_mt", tag,
+            cap=cap, model_key=mt_key("local/" + tag),
+        )
         combo = self.cmb_local_mt_model
-        combo.addItem(cap.choice_label(), tag)
+        combo.addItem(cap.short, tag)
         set_model_item(combo, combo.count() - 1, cap)
         combo.view().setMinimumWidth(combo.view().sizeHintForColumn(0) + 48)
 
@@ -509,13 +836,19 @@ class SettingsDialog(QDialog):
         view = self._page_widgets[page]
         if page == "asr":
             self._asr_editor = model
+            self._bind_name_field(self.ed_asr_name, asr_key(model) if model else "")
             self._refresh_visibility()
         elif page == "mt":
             self._mt_editor = model
             self.lab_mt.clear()
+            self._bind_name_field(self.ed_mt_name, mt_key(model) if model else "")
             self._refresh_visibility()
         elif page == "local_mt":
             self._edit_profile(model)
+            self._bind_name_field(
+                self.ed_local_mt_name,
+                mt_key("local/" + model) if model else "",
+            )
         if model:
             title = item.toolTip(0).split("\n", 1)[0]
             view.findChild(QLabel, "cardTitle").setText(title)
@@ -571,10 +904,43 @@ class SettingsDialog(QDialog):
         form.addRow("", hint)
         self.baidu_rows = [self.ed_appid, self.ed_apikey, self.ed_secret, actions, hint]
 
+    def _make_name_edit(self, key: str = "") -> ModelNameEdit:
+        edit = ModelNameEdit(self)
+        edit.default_name = default_label(self.cfg, key) if key else ""
+        edit.setClearButtonEnabled(True)
+        edit.setPlaceholderText(edit.default_name or "留空使用默认名称")
+        edit.setToolTip(
+            "只改变主页面模型列表中显示的名称（可自行加（推荐）等前缀）。\n"
+            "留空则恢复官方原名；在空白框内按 Tab 可填入官方原名再微调。\n"
+            "左侧列表的模型可直接拖动调整主页显示顺序。"
+        )
+        return edit
+
+    def _bind_name_field(self, edit: ModelNameEdit, key: str) -> None:
+        """共享名称输入框换模型：先把上一个模型的编辑存进草稿，再载入新模型。"""
+        old = self._name_field_keys.get(id(edit), "")
+        if old:
+            self._set_name_draft(old, edit.text())
+        self._name_field_keys[id(edit)] = key
+        edit.default_name = default_label(self.cfg, key) if key else ""
+        edit.setText(self._name_drafts.get(key, "") if key else "")
+        edit.setPlaceholderText(edit.default_name or "留空使用默认名称")
+
+    def _set_name_draft(self, key: str, value: str) -> None:
+        if not key:
+            return
+        text = str(value).strip()
+        if text:
+            self._name_drafts[key] = text
+        else:
+            self._name_drafts.pop(key, None)
+
     def _card_asr(self) -> QFrame:
         card, lay = self._card("云端识别")
         form = QFormLayout()
         form.setSpacing(8)
+        self.ed_asr_name = self._make_name_edit()
+        form.addRow("主页显示名称", self.ed_asr_name)
         self._add_baidu_fields(form)
 
         self.ed_az_ep = QLineEdit()
@@ -823,6 +1189,8 @@ class SettingsDialog(QDialog):
         card, lay = self._card("云端翻译")
         form = QFormLayout()
         form.setSpacing(8)
+        self.ed_mt_name = self._make_name_edit()
+        form.addRow("主页显示名称", self.ed_mt_name)
         self.ed_fy_appid = QLineEdit()
         self.ed_fy_secret = QLineEdit()
         self.ed_fy_secret.setEchoMode(QLineEdit.EchoMode.Password)
@@ -1017,6 +1385,8 @@ class SettingsDialog(QDialog):
 
     def _card_local_qwen(self):
         card, form = self._local_form("Qwen3-ASR 1.7B")
+        self.ed_qwen_name = self._make_name_edit(asr_key("qwen3_asr"))
+        form.addRow("主页显示名称", self.ed_qwen_name)
         hint = QLabel("Qwen3-ASR 走 llama.cpp（GGUF + mmproj），文件放在「识别部署目录 / llamacpp-ab」。")
         hint.setWordWrap(True)
         form.addRow(hint)
@@ -1034,6 +1404,8 @@ class SettingsDialog(QDialog):
 
     def _card_local_rumble(self):
         card, form = self._local_form("Rumble-2-Flash")
+        self.ed_rumble_name = self._make_name_edit(asr_key("rumble2_flash"))
+        form.addRow("主页显示名称", self.ed_rumble_name)
         hint = QLabel("Rumble 走 llama.cpp（GGUF + mmproj），文件放在「识别部署目录 / llamacpp-ab」。")
         hint.setWordWrap(True)
         form.addRow(hint)
@@ -1072,6 +1444,8 @@ class SettingsDialog(QDialog):
 
     def _card_local_mt(self):
         card, form = self._local_form("本地翻译")
+        self.ed_local_mt_name = self._make_name_edit()
+        form.addRow("主页显示名称", self.ed_local_mt_name)
         hint = QLabel("HY-MT3 走 llama.cpp（GGUF）。标签只是参数档案，模型文件在下面一行指定。")
         hint.setWordWrap(True)
         form.addRow(hint)
@@ -1776,9 +2150,52 @@ class SettingsDialog(QDialog):
         self.ed_fy_appid.setText(self.cfg.fanyi.app_id)
         self.ed_fy_secret.setText(self.cfg.fanyi.secret_key)
 
+        names = getattr(self.cfg.model_visibility, "names", {}) or {}
+        self._name_drafts = {
+            str(key): str(value).strip()
+            for key, value in names.items()
+            if isinstance(key, str) and isinstance(value, str) and value.strip()
+        }
+        self._name_field_keys = {}
+        self.ed_qwen_name.setText(self._name_drafts.get(asr_key("qwen3_asr"), ""))
+        self.ed_rumble_name.setText(self._name_drafts.get(asr_key("rumble2_flash"), ""))
+
         self._refresh_visibility()
         self._load_terms(self.cfg.terms)
         self._refresh_preview()
+
+    def _collect_model_visibility(self, cfg: AppConfig) -> None:
+        """把设置页每个模型名前的勾选状态收进配置（只记未勾选的键）。"""
+        cfg.model_visibility.hidden = [
+            key for key, item in self._model_items.items()
+            if item.checkState(0) != Qt.CheckState.Checked
+        ]
+
+    def _collect_model_names(self, cfg: AppConfig) -> None:
+        """把各模型页「主页显示名称」收进配置；留空的模型不写，恢复默认名。"""
+        for edit in (self.ed_asr_name, self.ed_mt_name, self.ed_local_mt_name):
+            key = self._name_field_keys.get(id(edit), "")
+            if key:
+                self._set_name_draft(key, edit.text())
+        self._set_name_draft(asr_key("qwen3_asr"), self.ed_qwen_name.text())
+        self._set_name_draft(asr_key("rumble2_flash"), self.ed_rumble_name.text())
+        cfg.model_visibility.names = {
+            key: value for key, value in self._name_drafts.items() if value.strip()
+        }
+
+    @staticmethod
+    def _hidden_active_names(cfg: AppConfig) -> list[str]:
+        """主页当前正在使用、却在设置里被取消勾选的模型名。"""
+        hidden = set(cfg.model_visibility.hidden)
+        names: list[str] = []
+        if asr_key(cfg.asr.provider) in hidden:
+            names.append(display_label(cfg, asr_key(cfg.asr.provider)))
+        if cfg.mt.provider != "passthrough":
+            choice = ("local/" + cfg.local_mt.model
+                      if cfg.mt.provider == "llamacpp" else cfg.mt.provider)
+            if mt_key(choice) in hidden:
+                names.append(display_label(cfg, mt_key(choice)))
+        return names
 
     @staticmethod
     def _select(cmb: QComboBox, value: str) -> None:
@@ -2290,6 +2707,9 @@ class SettingsDialog(QDialog):
     def _collect(self, cfg: AppConfig) -> None:
         self.appearance.collect(cfg.ui)
         self._collect_terms(cfg.terms)
+        self._collect_model_visibility(cfg)
+        self._collect_model_names(cfg)
+        self._collect_model_order(cfg)
         cfg.update.check_on_start = self.chk_auto_update.isChecked()
         cfg.baidu.app_id = self.ed_appid.text().strip()
         cfg.baidu.api_key = self.ed_apikey.text().strip()
@@ -2389,6 +2809,16 @@ class SettingsDialog(QDialog):
         self._collect(cfg)
         if cfg.ui.appearance_mode == "time" and cfg.ui.day_start == cfg.ui.night_start:
             QMessageBox.warning(self,"无法保存","白天和夜晚的开始时间需要不同。")
+            return
+        hidden_active = self._hidden_active_names(cfg)
+        if hidden_active:
+            QMessageBox.warning(
+                self,
+                "当前使用的模型未勾选",
+                "以下模型是主页面当前正在使用的，取消勾选后主页面将无法选择它：\n\n"
+                + "、".join(hidden_active)
+                + "\n\n请重新勾选它，或先在主页面切换到其它模型再保存。",
+            )
             return
         if replace(cfg,ui=self._baseline.ui) == self._baseline and cfg.ui != self._baseline.ui:
             updated = replace(self.cfg,ui=cfg.ui)

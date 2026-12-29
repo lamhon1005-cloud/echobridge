@@ -7,8 +7,8 @@ from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
 from .icon_library import ui_icon
 
 
-def set_model_item(combo, row, cap):
-    combo.setItemText(row, cap.choice_label())
+def set_model_item(combo, row, cap, label: str = ""):
+    combo.setItemText(row, label or cap.choice_label())
     if cap.pricing:
         combo.setItemData(row, cap.pricing, Qt.ItemDataRole.AccessibleDescriptionRole)
         combo.setItemData(row, cap.pricing_tooltip(), Qt.ItemDataRole.ToolTipRole)

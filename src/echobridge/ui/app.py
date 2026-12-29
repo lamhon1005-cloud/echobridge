@@ -731,6 +731,7 @@ class Application:
         view = deepcopy(self.cfg)
         view.ui = type(view.ui)()
         view.terms = type(view.terms)()
+        view.model_visibility = type(view.model_visibility)()
         return view
 
     # ------------------------------------------------------------------ 事件

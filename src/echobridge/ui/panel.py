@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 from .. import __version__, bench
 from .. import capabilities as caps
 from ..config import AppConfig, MtConfig, LOCAL_MT_MODELS
+from ..model_visibility import asr_key, display_label, hidden_keys, mt_key, ordered_model_keys
 from ..events import Event
 from .caption import (
     SpokenCaptions,
@@ -895,46 +896,108 @@ class ControlPanel(QWidget):
         lay.addWidget(self.lab_engine)
         return card
 
-    def _model_choice(self, layout, title, groups, handler):
+    def _model_choice(self, layout, title, handler):
         layout.addWidget(QLabel(title))
         combo = QComboBox()
         combo.setAccessibleName(title)
         combo.setObjectName("modelChoice")
         combo.setItemDelegate(PricingDelegate(combo))
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        for name, choices in groups:
-            combo.addItem(name)
-            heading = combo.model().item(combo.count() - 1)
-            heading.setFlags(Qt.ItemFlag.NoItemFlags)
-            font = combo.font()
-            font.setBold(True)
-            heading.setFont(font)
-            icon = {"本地": "engine-local", "云端": "engine-cloud"}.get(name)
-            if icon:
-                heading.setIcon(ui_icon(icon))
-                heading.setData(icon, Qt.UserRole + 1)
-            for key, cap in choices:
-                combo.addItem("", key)
-                set_model_item(combo, combo.count() - 1, cap)
-        view = combo.view()
-        view.setMinimumWidth(view.sizeHintForColumn(0) + 48)
         combo.currentIndexChanged.connect(lambda _: handler(combo.currentData()))
         layout.addWidget(combo)
         return combo
+
+    def _populate_model_combo(self, combo, groups, key_fn):
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            for name, choices in groups:
+                if not choices:
+                    continue
+                combo.addItem(name)
+                heading = combo.model().item(combo.count() - 1)
+                heading.setFlags(Qt.ItemFlag.NoItemFlags)
+                font = combo.font()
+                font.setBold(True)
+                heading.setFont(font)
+                icon = {"本地": "engine-local", "云端": "engine-cloud"}.get(name)
+                if icon:
+                    heading.setIcon(ui_icon(icon))
+                    heading.setData(icon, Qt.UserRole + 1)
+                for key, cap in choices:
+                    label = display_label(self.cfg, key_fn(key))
+                    combo.addItem(label, key)
+                    set_model_item(combo, combo.count() - 1, cap, label)
+        finally:
+            combo.blockSignals(False)
+        view = combo.view()
+        view.setMinimumWidth(view.sizeHintForColumn(0) + 48)
+
+    def _ordered_asr_choices(self, hidden: set[str], local: bool, *,
+                             ignore_hidden: bool = False):
+        keys = [
+            asr_key(key) for _, key in ENGINE_CHOICES
+            if (key in caps.LOCAL_ASR) == local
+            and (ignore_hidden or asr_key(key) not in hidden)
+        ]
+        ordered = ordered_model_keys(
+            self.cfg, "asr_local" if local else "asr_cloud", keys,
+        )
+        out = []
+        for model_key in ordered:
+            provider = model_key.removeprefix("asr:")
+            out.append((provider, caps.ASR_CAPS[provider]))
+        return out
+
+    def _ordered_mt_choices(self, hidden: set[str], local: bool):
+        if local:
+            tags = [
+                tag for tag in dict.fromkeys(
+                    (*LOCAL_MT_MODELS, *self.cfg.local_mt.profiles, self.cfg.local_mt.model))
+                if tag and mt_key("local/" + tag) not in hidden
+            ]
+            keys = [mt_key("local/" + tag) for tag in tags]
+            group = "mt_local"
+        else:
+            keys = [
+                mt_key(key) for _, key in caps.mt_choices()
+                if key not in ("llamacpp", "passthrough") and mt_key(key) not in hidden
+            ]
+            group = "mt_cloud"
+        ordered = ordered_model_keys(self.cfg, group, keys)
+        out = []
+        for model_key in ordered:
+            choice = model_key.removeprefix("mt:")
+            out.append((choice, caps.mt_choice(choice, self.cfg)))
+        return out
+
+    def _rebuild_model_choices(self) -> None:
+        """按设置页的勾选/改名/拖动排序重建主页两个模型下拉。"""
+        hidden = hidden_keys(self.cfg)
+        local_asr = self._ordered_asr_choices(hidden, True)
+        cloud_asr = self._ordered_asr_choices(hidden, False)
+        if not local_asr and not cloud_asr:
+            # 手改配置把所有识别模型都隐藏时仍给一个可用目录，避免下拉全空。
+            local_asr = self._ordered_asr_choices(hidden, True, ignore_hidden=True)
+            cloud_asr = self._ordered_asr_choices(hidden, False, ignore_hidden=True)
+        local_mt = self._ordered_mt_choices(hidden, True)
+        cloud_mt = self._ordered_mt_choices(hidden, False)
+        self._populate_model_combo(
+            self.cmb_engine, [("云端", cloud_asr), ("本地", local_asr)], asr_key,
+        )
+        self._populate_model_combo(
+            self.cmb_mt,
+            [("本地", local_mt), ("云端", cloud_mt),
+             ("其他", [("passthrough", caps.MT_CAPS["passthrough"])])],
+            mt_key,
+        )
 
     def _build_engine_card(self) -> QFrame:
         self.local_mt_light = QLabel()
         self.local_mt_light.hide()
         card, lay = self._card("引擎", action=self.local_mt_light)
-        local_asr = [(key, caps.ASR_CAPS[key]) for _, key in ENGINE_CHOICES if key in caps.LOCAL_ASR]
-        cloud_asr = [(key, caps.ASR_CAPS[key]) for _, key in ENGINE_CHOICES if key not in caps.LOCAL_ASR]
-        self.cmb_engine = self._model_choice(lay, "识别引擎",
-            [("云端", cloud_asr), ("本地", local_asr)], self._on_engine)
-        local_mt = [("local/" + tag, caps.mt_choice("local/" + tag, self.cfg)) for tag in LOCAL_MT_MODELS]
-        cloud_mt = [(key, caps.mt_choice(key, self.cfg)) for _, key in caps.mt_choices()
-                    if key not in ("llamacpp", "passthrough")]
-        self.cmb_mt = self._model_choice(lay, "翻译引擎",
-            [("本地", local_mt), ("云端", cloud_mt), ("其他", [("passthrough", caps.MT_CAPS["passthrough"])])], self._choose_mt)
+        self.cmb_engine = self._model_choice(lay, "识别引擎", self._on_engine)
+        self.cmb_mt = self._model_choice(lay, "翻译引擎", self._choose_mt)
         lay.addWidget(QLabel("术语引擎"))
         self.cmb_terms = QComboBox()
         self.cmb_terms.setAccessibleName("术语引擎")
@@ -1962,6 +2025,7 @@ class ControlPanel(QWidget):
     def _sync_from_config(self) -> None:
         self.btn_loop.setChecked(self.cfg.audio.source == "loopback")
         self.btn_mic.setChecked(self.cfg.audio.source == "mic")
+        self._rebuild_model_choices()
         self._sync_engine_choices()
         self._mode_button(self.cfg.mode).setChecked(True)
         self._fill_langs()
@@ -1978,25 +2042,42 @@ class ControlPanel(QWidget):
         self.lab_stream_font.setText(str(self.stream_font_px))
         self.lab_lines.setText(f"{self.block_lines} 行")
 
+    def _first_model_row(self, combo: QComboBox) -> int:
+        for row in range(combo.count()):
+            if combo.itemData(row):
+                return row
+        return -1
+
     def _sync_engine_choices(self) -> None:
         cap = caps.cap_of(self.cfg.asr.provider)
         self.cmb_engine.setToolTip(cap.pricing_tooltip() if cap else "")
         self.cmb_mt.blockSignals(True)
-        for tag in dict.fromkeys((*self.cfg.local_mt.profiles, self.cfg.local_mt.model)):
-            key = "local/" + tag
-            if tag and self.cmb_mt.findData(key) < 0:
-                row = self.cmb_mt.findText("云端")
-                self.cmb_mt.insertItem(row, "", key)
-                set_model_item(self.cmb_mt, row, caps.mt_choice(key, self.cfg))
         for key in ("baidu", "tencent_mt"):
-            set_model_item(self.cmb_mt, self.cmb_mt.findData(key), caps.mt_choice(key, self.cfg))
-        view = self.cmb_mt.view()
-        view.setMinimumWidth(view.sizeHintForColumn(0) + 48)
+            row = self.cmb_mt.findData(key)
+            if row >= 0:
+                cap = caps.mt_choice(key, self.cfg)
+                set_model_item(
+                    self.cmb_mt, row, cap, display_label(self.cfg, mt_key(key)),
+                )
+        self.cmb_mt.blockSignals(False)
         mt = ("local/" + self.cfg.local_mt.model
               if self.cfg.mt.provider == "llamacpp" else self.cfg.mt.provider)
         for combo, provider in ((self.cmb_engine,self.cfg.asr.provider), (self.cmb_mt,mt)):
             combo.blockSignals(True)
-            combo.setCurrentIndex(combo.findData(provider))
+            index = combo.findData(provider)
+            if index < 0:
+                # 配置里当前选中的模型被隐藏（多半是手改 config）：落到第一个可见项。
+                index = self._first_model_row(combo)
+                fallback = combo.itemData(index) if index >= 0 else None
+                if fallback:
+                    if combo is self.cmb_engine:
+                        self.cfg.asr.provider = fallback
+                    elif fallback.startswith("local/"):
+                        self.cfg.mt.provider = "llamacpp"
+                        self.cfg.local_mt.model = fallback.removeprefix("local/")
+                    else:
+                        self.cfg.mt.provider = fallback
+            combo.setCurrentIndex(index)
             combo.blockSignals(False)
             # Qt caches property-based style rules, including currentIndex.
             combo.style().unpolish(combo)
@@ -2339,6 +2420,7 @@ class ControlPanel(QWidget):
     def refresh_engine_hint(self) -> None:
         """设置页保存后调用：引擎、翻译层都可能换了，语言下拉要跟着重建。"""
         self.clear_notice()
+        self._rebuild_model_choices()
         self._sync_engine_choices()
         self._fill_langs()
 
