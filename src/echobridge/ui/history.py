@@ -153,9 +153,12 @@ class MeetingHistory(QDialog):
                     blocks.append(f'<p><a href="seek:{seek_ms}">{label}</a>　{src_html}</p>')
                 else:
                     tag = _STATUS_LABELS.get(status, "[译文未确认]")
+                    preview_tr = str(row.get("preview_translation") or "").strip()
                     parts = [f"<i>{escape(tag)}</i>"]
                     if trusted_prefix:
                         parts.append(f"<span>已确认前缀（未完成）：{escape(trusted_prefix)}</span>")
+                    elif preview_tr:
+                        parts.append(f"<span>预览（待确认）：{escape(preview_tr)}</span>")
                     blocks.append(f'<p><a href="seek:{seek_ms}">{label}</a>　'
                                   f'{src_html}<br>{"　".join(parts)}</p>')
             self.text.setHtml("".join(blocks) or "本场没有识别到字幕。")

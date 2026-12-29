@@ -1472,9 +1472,9 @@ def test_draft_protection_skips_uncertain_evidence(case):
     asr._handle({"serverContent": {"inputTranscription": {"text": body}}})
     turns = list(asr._turns)
     if case == "repeated":
-        # 首句 body 已由软切交付；最终定稿再次给出同一句（整句已交付）时不再重发成第二行，
-        # 也不把未消费的重复尾巴（body+「和数」）兜底成新句（回放 final 去重）。
-        assert turns == [body + "。", intro.split("。", 1)[1]]
+        # 整回合权威定稿仅为 body（不含中间软切 intro_rest）：按权威结果撤回未被覆盖的旧软切，
+        # 不重复 body、不留下失去依据的 intro_rest，也不把未消费尾巴（body+「和数」）兜底成新句。
+        assert turns == [body]
         assert not asr._interim
         return
     if case == "reset":

@@ -37,12 +37,14 @@ class _MeetingRow:
     source: str
     confirmed_translation: str = ""
     trusted_prefix: str = ""
+    preview_translation: str = ""
     status: str = "pending"
     reason: str = ""
     src_rev: int = 0
     dst_rev: int = 0
     generation: int = 0
     truncated: bool = False
+    source_confirmed: bool = True
     has_audio_origin: bool = True
     legacy: bool = False
 
@@ -58,6 +60,8 @@ class _MeetingRow:
         status = self.status
         if self.truncated and status == "pending":
             status = "fragment"
+        if not self.source_confirmed and status == "confirmed":
+            status = "fragment" if self.truncated else "unconfirmed"
         translation = self.confirmed_translation if status == "confirmed" else ""
         entry = {
             "seconds": seconds,
@@ -75,6 +79,8 @@ class _MeetingRow:
             entry["reason"] = self.reason
         if self.trusted_prefix and status != "confirmed":
             entry["trusted_prefix"] = self.trusted_prefix
+        if self.preview_translation and status != "confirmed":
+            entry["preview_translation"] = self.preview_translation
         return entry
 
 
@@ -239,9 +245,15 @@ class MeetingRecording:
                         return False
 
                 seconds, timestamp, has_origin = self._compute_timing(event)
+                origin_val = str(meta.get("origin") or "")
+                meta_true_final = meta.get("is_true_server_final")
+                src_confirmed = not (
+                    meta_true_final is False
+                    or origin_val in ("soft_cut", "open_unconfirmed", "stop_placeholder")
+                )
                 if row is None:
                     truncated = bool(meta.get("truncated", False))
-                    init_status = "asr_only" if asr_only else ("fragment" if truncated else "pending")
+                    init_status = "asr_only" if asr_only else ("fragment" if truncated else ("pending" if src_confirmed else "unconfirmed"))
                     row = _MeetingRow(
                         part=self.part,
                         run=eff_run,
@@ -253,6 +265,7 @@ class MeetingRecording:
                         src_rev=new_rev,
                         generation=explicit_row_gen or 0,
                         truncated=truncated,
+                        source_confirmed=src_confirmed,
                         has_audio_origin=has_origin,
                         legacy=False,
                     )
@@ -266,17 +279,23 @@ class MeetingRecording:
                     row.has_audio_origin = True
 
                 revised = cap_rev is not None or new_rev > row.src_rev
+                was_unconfirmed = not row.source_confirmed
                 if text:
                     row.source = text
                 row.src_rev = max(row.src_rev, new_rev)
+                if "is_true_server_final" in meta or origin_val:
+                    row.source_confirmed = src_confirmed
                 if meta.get("truncated") is True:
                     row.truncated = True
+                elif meta_true_final is True:
+                    row.truncated = False
                 if cap_rev is not None:
                     cap_gen = _int_or_none(cap_rev.get("generation"))
                     if cap_gen is not None:
                         row.generation = max(row.generation, cap_gen)
                     keep_len = _int_or_none(cap_rev.get("keep_target_len")) or 0
                     row.confirmed_translation = ""
+                    row.preview_translation = ""
                     row.dst_rev = 0
                     row.reason = ""
                     if keep_len <= 0:
@@ -287,13 +306,22 @@ class MeetingRecording:
                 elif revised:
                     if row.dst_rev < row.src_rev:
                         row.confirmed_translation = ""
+                        row.preview_translation = ""
                         row.dst_rev = 0
                         row.reason = ""
                         row.trusted_prefix = ""
-                        row.status = "asr_only" if asr_only else ("fragment" if row.truncated else "pending")
+                        row.status = "asr_only" if asr_only else ("fragment" if row.truncated else ("pending" if row.source_confirmed else "unconfirmed"))
+                elif was_unconfirmed and row.source_confirmed and not asr_only:
+                    if row.confirmed_translation and row.dst_rev >= row.src_rev and not row.truncated:
+                        row.status = "confirmed"
+                        row.preview_translation = ""
+                        row.reason = ""
+                    else:
+                        row.status = "fragment" if row.truncated else "pending"
                 if asr_only:
                     row.status = "asr_only"
                     row.confirmed_translation = ""
+                    row.preview_translation = ""
                     row.trusted_prefix = ""
                 return True
 
@@ -382,9 +410,15 @@ class MeetingRecording:
                 row.dst_rev = target_src_rev if target_src_rev is not None else row.src_rev
                 if explicit_row_gen is not None:
                     row.generation = max(row.generation, explicit_row_gen)
-                row.status = "confirmed"
-                row.reason = ""
-                row.trusted_prefix = ""
+                if not row.source_confirmed or row.truncated:
+                    row.preview_translation = text
+                    row.status = "fragment" if row.truncated else "unconfirmed"
+                    row.reason = "source_unconfirmed"
+                else:
+                    row.preview_translation = ""
+                    row.status = "confirmed"
+                    row.reason = ""
+                    row.trusted_prefix = ""
                 return True
 
             if kind == "error":

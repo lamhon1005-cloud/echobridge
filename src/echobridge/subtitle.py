@@ -662,6 +662,10 @@ class LineSnapshot:
     committed_len: int
     src_seg: int
     active_caption_revision: dict | None = None
+    source_confirmed: bool = True
+    origin: str = ""
+    truncated: bool = False
+    incomplete_reason: str = ""
 
 
 @dataclass
@@ -694,6 +698,11 @@ class Line:
     #: R8: 行级修订代次与当前活跃修订授权快照（双窗消费前不可变）
     revision_gen: int = 0
     active_caption_revision: dict | None = None
+    #: 权威确认状态：soft_cut / open_unconfirmed / stop_placeholder 为 False（可即时预译，但不封口、不进确认稿与 MT 历史）
+    source_confirmed: bool = True
+    origin: str = ""
+    truncated: bool = False
+    incomplete_reason: str = ""
     #: 行级短锁：只保护"改字段/读字段"，不跨翻译调用、不跨事件发送。
     #: 引擎线程与 SDK 回调都可能改同一行，没有它就做不到一致的上下文快照。
     _lock: threading.RLock = field(
@@ -721,6 +730,10 @@ class Line:
                 if self.active_caption_revision is not None
                 else None
             ),
+            source_confirmed=bool(self.source_confirmed),
+            origin=self.origin,
+            truncated=bool(self.truncated),
+            incomplete_reason=self.incomplete_reason,
         )
 
     def snapshot(self) -> LineSnapshot:
@@ -768,17 +781,28 @@ class Line:
         placeholder: bool = False,
         origin: int | None = None,
         note_same_segment: bool = False,
+        source_confirmed: bool = True,
+        delivery_origin: str = "",
+        truncated: bool = False,
+        incomplete_reason: str = "",
     ) -> tuple[int | None, str, LineSnapshot]:
         """在行锁内原子受理原文并返回不可变快照（含 `prev_src_seg` 判断所需的同段信息）。"""
         t = (text or "").strip()
+        eff_confirmed = bool(source_confirmed) and not bool(placeholder)
         with self._lock:
             if not t:
                 return None, "empty", self._snapshot_locked()
             if t == self.source:
-                if self.placeholder and not placeholder:
-                    # 原文状态确认：占位 → 真定稿
-                    self.placeholder = False
-                    self.confirmed_source = self.source
+                if (self.placeholder and not placeholder) or (not self.source_confirmed and eff_confirmed):
+                    # 原文状态确认：占位或未确认软切 -> 权威真定稿
+                    self.placeholder = bool(placeholder)
+                    if eff_confirmed:
+                        self.source_confirmed = True
+                        self.confirmed_source = self.source
+                        self.truncated = bool(truncated)
+                        self.incomplete_reason = str(incomplete_reason or "")
+                    if delivery_origin:
+                        self.origin = str(delivery_origin)
                     if origin is not None:
                         self.src_seg = origin
                     self.seq += 1
@@ -792,8 +816,13 @@ class Line:
             # `_publish_final_one` 在改拼行状态之前拦（见引擎）。
             self.source = t
             self.placeholder = placeholder
-            if not placeholder:
-                # 只有真定稿才能当"已确认正文"；占位可能只是一段错误预览
+            self.source_confirmed = eff_confirmed
+            if delivery_origin:
+                self.origin = str(delivery_origin)
+            self.truncated = bool(truncated)
+            self.incomplete_reason = str(incomplete_reason or "")
+            if eff_confirmed:
+                # 只有权威真定稿才能当"已确认正文"；占位与软切/未结束尾巴不可冒充定稿
                 self.confirmed_source = t
             if origin is not None:
                 self.src_seg = origin
@@ -838,6 +867,10 @@ class Line:
             self.source = t
             self.confirmed_source = t
             self.placeholder = False
+            self.source_confirmed = True
+            self.origin = "server_final"
+            self.truncated = False
+            self.incomplete_reason = ""
             if origin is not None:
                 self.src_seg = origin
             self.sealed = False
@@ -1170,6 +1203,9 @@ class LineBook:
                         "sealed": bool(line.sealed),
                         "draft": bool(line.draft),
                         "placeholder": bool(line.placeholder),
+                        "source_confirmed": bool(line.source_confirmed),
+                        "origin": line.origin,
+                        "truncated": bool(line.truncated),
                         "revision_gen": int(line.revision_gen),
                         "active_caption_revision": (
                             dict(line.active_caption_revision)
@@ -1201,7 +1237,7 @@ class LineBook:
                         line.translation,
                         line.mt_rev,
                         line.rev,
-                        line.draft,
+                        bool(line.draft or not line.source_confirmed),
                     )
                 )
         return out
@@ -1860,60 +1896,6 @@ class RowAssembler:
             row.confirmed_parts = list(row.parts)
             row.confirmed_tail_from = row.tail_from
         return row.id, row.full, closed
-
-    def reconcile_confirmed(
-        self,
-        spans: list[tuple[int, str]],
-        *,
-        link: int | None = None,
-    ) -> list[dict]:
-        """正式边界到达时对照已确认片段重组行归属（先在引擎内调整，再按序输出撤回与更新）。
-
-        - 与变化不相交、原文完全未变的已确认行原封不动保留（action="keep"）；
-        - 仅由本次重分段覆盖却无新来源的旧预览行输出 action="retract"（排在更新之前）；
-        - 变化相交或新增的正式片段输出 action="update" / "create"，绝不按比例拆译文。
-        """
-        link_id = self._link if link is None else int(link)
-        actions: list[dict] = []
-        valid_spans = [(int(sid), (txt or "").strip()) for sid, txt in spans if (txt or "").strip()]
-        valid_sids = {sid for sid, _ in valid_spans}
-
-        # 1) 找出仅属于已失联旧预译且未确认的行 -> 优先撤回
-        cur = self._row
-        chain: list[Row] = []
-        while cur is not None:
-            chain.append(cur)
-            cur = cur.prev
-        for r in chain:
-            if r.link != link_id or r.confirmed_full:
-                continue
-            if r.owners and r.owners.isdisjoint(valid_sids):
-                retracted_id = self.retract(r.seg_id)
-                if retracted_id is not None:
-                    actions.append({"action": "retract", "row_id": retracted_id, "seg_id": r.seg_id})
-
-        # 2) 按正式片段顺序逐段对账：原封不动保留，变化相交的更新或新建
-        for sid, txt in valid_spans:
-            existing_rid = self._seg_row.get(sid)
-            existing_row = self._find_row(existing_rid) if existing_rid is not None else None
-            if (
-                existing_row is not None
-                and existing_row.link == link_id
-                and existing_row.confirmed_full
-                and existing_row.confirmed_full.strip() == txt
-            ):
-                actions.append({"action": "keep", "row_id": existing_row.id, "seg_id": sid, "text": txt})
-                continue
-            had_existing = existing_row is not None and existing_row.link == link_id
-            rid, full, closed = self.commit(sid, txt, cut=True, link=link_id, confirmed=True)
-            actions.append({
-                "action": "update" if had_existing else "create",
-                "row_id": rid,
-                "seg_id": sid,
-                "text": full,
-                "closed": closed,
-            })
-        return actions
 
     def close(self) -> None:
         """外部要求收口（例如长时间没新段、或用户停止）。"""

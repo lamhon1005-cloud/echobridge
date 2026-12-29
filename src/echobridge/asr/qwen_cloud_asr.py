@@ -55,6 +55,7 @@ import numpy as np
 
 from ..subtitle import ABBREV, open_tail
 from .aliyun_nls import AliyunNlsAsr, _to_pcm16
+from .gemini_soft_cut import reconcile_turn_deliveries
 from .link import PendingAudio
 from .zh_boundary import word_boundaries
 
@@ -357,6 +358,7 @@ class QwenCloudAsr(AliyunNlsAsr):
         self._delivery_seq: int = 0
         self._open_soft_cuts: list[dict] = []
         self._final_meta_sink = None
+        self._final_confirm_sink = None
         #: 正在说的那一句：`sentence_id` / 当前整句全量 / 已交付出去的字数。
         self._open_sid = 0
         self._open_text = ""
@@ -543,6 +545,7 @@ class QwenCloudAsr(AliyunNlsAsr):
         final = bool(sentence.get("sentence_end"))
         interim_cb = None
         live_text = ""
+        rev_callbacks: list[tuple[bool, tuple]] = []
         with self._final_lock:
             prev_open = self._open_text
             prev_consumed = self._consumed
@@ -564,8 +567,8 @@ class QwenCloudAsr(AliyunNlsAsr):
                     self._consumed = _realign_en_consumed(text, self._consumed, self._cut_anchor)
                 self._open_text = text          # 整句全量覆盖，顺带纠正上一版
             if final:
-                # 服务端真定稿到达：先核对本句已软切边界是否被缩短或改写，必要时发出修订元信息
-                rev_callback_args = self._reconcile_soft_cuts_on_final_locked(sid, text)
+                # 服务端真定稿到达：先对本句全部软切/未确认交付做完整对账（撤回/修订/确认），再清台账
+                rev_callbacks = self._reconcile_soft_cuts_on_final_locked(sid, text)
                 self._flush_open_locked(
                     split_long=self._zh_soft_cut or self._en_soft_cut, server_final=True
                 )
@@ -577,7 +580,6 @@ class QwenCloudAsr(AliyunNlsAsr):
                 self._turn_held = False
                 self._open_soft_cuts.clear()
             else:
-                rev_callback_args = None
                 if self._zh_soft_cut and self._soft_cut_zh_locked():
                     pass
                 elif self._en_soft_cut and self._soft_cut_en_locked():
@@ -594,11 +596,13 @@ class QwenCloudAsr(AliyunNlsAsr):
             ):
                 interim_cb = self._interim_sink
                 live_text = self._visible_text_locked()
-        if rev_callback_args is not None and self._final_meta_sink is not None:
-            try:
-                self._final_meta_sink(*rev_callback_args)
-            except Exception:
-                pass
+        for is_confirm, cb_args in rev_callbacks:
+            sink = self._final_confirm_sink if is_confirm else self._final_meta_sink
+            if sink is not None:
+                try:
+                    sink(*cb_args)
+                except Exception:
+                    pass
         if interim_cb is not None and live_text:
             try:
                 interim_cb(live_text)
@@ -622,29 +626,134 @@ class QwenCloudAsr(AliyunNlsAsr):
         self._turn_metas.append(meta)
         return meta
 
-    def _reconcile_soft_cuts_on_final_locked(self, sid: int, final_text: str):
-        """若权威 sentence_end 定稿把最近一次软切缩短或实质改写，发出归属修正而非静默错位。"""
-        if not self._open_soft_cuts or not final_text:
-            return None
-        last = self._open_soft_cuts[-1]
-        if last.get("taken") and len(final_text.strip()) < len(last["text"].strip()):
-            self._delivery_seq += 1
-            rev_meta = {
+    def _reconcile_soft_cuts_on_final_locked(self, sid: int, final_text: str) -> list[tuple[bool, tuple]]:
+        """按整句权威 sentence_end 定稿核对本句全部软切/未确认交付（支持等长改数、插入否定、变长、缩短与首段消失撤回）。"""
+        callbacks: list[tuple[bool, tuple]] = []
+        clean_final = (final_text or "").strip()
+        if not self._open_soft_cuts or not clean_final:
+            return callbacks
+        scoped = [r for r in self._open_soft_cuts if int(r["meta"].get("turn_id", sid)) == int(sid)]
+        if not scoped:
+            return callbacks
+        deliveries = [
+            {
+                "delivery_id": r["meta"]["delivery_id"],
                 "turn_id": int(sid),
-                "delivery_id": self._delivery_seq,
-                "parent_delivery_id": last["meta"]["delivery_id"],
-                "origin": "server_final",
-                "is_revision": True,
-                "is_true_server_final": True,
-                "truncated": False,
-                "previous_text": last["text"],
-                "prev_source_span": list(last["meta"].get("source_span") or [0, len(last["text"])]),
-                "new_source_span": [0, len(final_text.strip())],
-                "source_span": [0, len(final_text.strip())],
+                "text": r["text"],
+                "source_span": list(r["meta"].get("source_span") or [0, len(r["text"])]),
+                "_rec": r,
             }
-            self._consumed = len(final_text)
-            return (last["seg_id"], final_text.strip(), "", rev_meta)
-        return None
+            for r in scoped
+        ]
+        reconciled = reconcile_turn_deliveries(clean_final, deliveries, raw_final_orig=final_text)
+        actions = list(reconciled["actions"])  # type: ignore[arg-type]
+
+        def _drop_queued(did: int) -> bool:
+            if len(self._turn_metas) != len(self._turns):
+                return False
+            for idx, m in enumerate(self._turn_metas):
+                if m.get("delivery_id") == did:
+                    t_list, m_list = list(self._turns), list(self._turn_metas)
+                    t_list.pop(idx)
+                    m_list.pop(idx)
+                    self._turns, self._turn_metas = deque(t_list), deque(m_list)
+                    return True
+            return False
+
+        def _update_queued(did: int, new_text: str, meta_upd: dict) -> bool:
+            if len(self._turn_metas) != len(self._turns):
+                return False
+            for idx, m in enumerate(self._turn_metas):
+                if m.get("delivery_id") == did:
+                    t_list, m_list = list(self._turns), list(self._turn_metas)
+                    t_list[idx] = new_text
+                    m_list[idx] = meta_upd
+                    self._turns, self._turn_metas = deque(t_list), deque(m_list)
+                    return True
+            return False
+
+        for act in actions:
+            kind = str(act.get("kind") or "")
+            rec = act["delivery"]["_rec"]
+            did = rec["meta"]["delivery_id"]
+            prev_span = list(rec["meta"].get("source_span") or [0, len(rec["text"])])
+            if kind == "retract":
+                if not rec.get("taken") and _drop_queued(did):
+                    continue
+                if rec.get("taken") and self._final_meta_sink is not None:
+                    self._delivery_seq += 1
+                    ret_meta = {
+                        "turn_id": int(sid),
+                        "delivery_id": self._delivery_seq,
+                        "parent_delivery_id": did,
+                        "origin": "server_final",
+                        "is_revision": False,
+                        "is_retract": True,
+                        "is_true_server_final": True,
+                        "truncated": False,
+                        "previous_text": rec["text"],
+                        "prev_source_span": prev_span,
+                        "new_source_span": [0, 0],
+                        "source_span": [0, 0],
+                    }
+                    callbacks.append((False, (rec["seg_id"], "", "", ret_meta)))
+                continue
+            new_span = list(act.get("new_span") or [0, len(str(act["text"]))])
+            if kind == "confirm":
+                if not rec.get("taken"):
+                    upd = dict(rec["meta"])
+                    upd["origin"] = "server_final"
+                    upd["is_true_server_final"] = True
+                    upd["truncated"] = False
+                    upd["source_span"] = new_span
+                    _update_queued(did, str(act["text"]), upd)
+                elif self._final_confirm_sink is not None:
+                    self._delivery_seq += 1
+                    cfm_meta = {
+                        "turn_id": int(sid),
+                        "delivery_id": self._delivery_seq,
+                        "parent_delivery_id": did,
+                        "origin": "server_final",
+                        "is_revision": False,
+                        "is_confirm": True,
+                        "is_true_server_final": True,
+                        "truncated": False,
+                        "prev_source_span": prev_span,
+                        "new_source_span": new_span,
+                        "source_span": new_span,
+                    }
+                    callbacks.append((True, (rec["seg_id"], str(act["text"]), "", cfm_meta)))
+                continue
+            if kind == "revise":
+                new_text = str(act["text"])
+                self._delivery_seq += 1
+                rev_meta = {
+                    "turn_id": int(sid),
+                    "delivery_id": self._delivery_seq,
+                    "parent_delivery_id": did,
+                    "origin": "server_final",
+                    "is_revision": True,
+                    "is_true_server_final": True,
+                    "truncated": False,
+                    "previous_text": rec["text"],
+                    "prev_source_span": prev_span,
+                    "new_source_span": new_span,
+                    "source_span": new_span,
+                }
+                if not rec.get("taken"):
+                    upd = dict(rev_meta)
+                    upd["delivery_id"] = did
+                    upd["revised_in_queue"] = True
+                    _update_queued(did, new_text, upd)
+                elif self._final_meta_sink is not None:
+                    callbacks.append((False, (rec["seg_id"], new_text, "", rev_meta)))
+                else:
+                    # 同步无回调模式下无法向已取走的旧段发送修订，保留原有 _consumed 避免吞尾。
+                    return callbacks
+
+        tail_offset = int(reconciled["tail_offset"]) if reconciled["matched"] else 0
+        self._consumed = max(0, min(tail_offset, len(final_text)))
+        return callbacks
 
     def _soft_cut_zh_locked(self) -> bool:
         """中文中译英均匀安全软切：仅在已稳定（前包骨架未改写且尾缓冲充足）的边界提前成行。"""
@@ -836,6 +945,10 @@ class QwenCloudAsr(AliyunNlsAsr):
         with self._final_lock:
             self._final_meta_sink = cb
 
+    def set_final_confirm_callback(self, cb) -> None:
+        with self._final_lock:
+            self._final_confirm_sink = cb
+
     def take_final_with_meta(self, seg_id: int, *, with_audio: bool = False):
         """非阻塞取件并附带真实来源元信息（区分 server_final / soft_cut / 未确认尾巴）。"""
         t0 = time.perf_counter()
@@ -855,6 +968,7 @@ class QwenCloudAsr(AliyunNlsAsr):
                 self._consumed = len(self._open_text)
                 if text:
                     self._delivery_seq += 1
+                    open_start = max(0, len(self._open_text) - len(text))
                     meta = {
                         "turn_id": int(self._open_sid),
                         "delivery_id": self._delivery_seq,
@@ -863,8 +977,10 @@ class QwenCloudAsr(AliyunNlsAsr):
                         "is_revision": False,
                         "is_true_server_final": False,
                         "truncated": True,
-                        "source_span": [0, len(text)],
+                        "source_span": [open_start, len(self._open_text)],
                     }
+                    if self._open_sid > 0:
+                        self._open_soft_cuts.append({"text": text, "meta": meta, "taken": True, "seg_id": int(seg_id)})
                     if self._zh_soft_cut:
                         self._cut_anchor = _zh_skeleton(text)[-10:]
                         self._prev_rest = ""

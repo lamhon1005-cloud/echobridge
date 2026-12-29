@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import deque
+from collections.abc import Sequence
 
 from ..subtitle import ABBREV, SENT_END, ends_with_sentence, open_tail
 
@@ -1559,6 +1560,235 @@ def _smart_delta(prev: str, full: str, *, resumed: bool = False) -> str:
             return _after_history(f, end)
     # 续接后历史已被服务端清空，第一条独立定稿原样交付。
     return f if resumed else ""
+
+
+def _match_piece_in_skel(
+    skel: str,
+    piece_skel: str,
+    start: int,
+    *,
+    cjk: bool,
+    allow_shorter_whole: bool = False,
+) -> tuple[int, int, int] | None:
+    """在 ``skel[start:]`` 中定位单条软切交付对应的骨架区间 ``(s, e, cost)``。"""
+    if not piece_skel or start >= len(skel):
+        return None
+    sub = skel[start:]
+    strict_slack = 6 if cjk else 12
+    end_s, cost_s = _anchored_prefix_end(sub, piece_skel, slack=strict_slack)
+    strict_max = max(1, min(8, len(piece_skel) // 5))
+    if end_s >= 1 and cost_s <= strict_max:
+        return (start, start + end_s, cost_s)
+
+    loose_slack = max(strict_slack, len(piece_skel) // 2)
+    end_l, cost_l = _anchored_prefix_end(sub, piece_skel, slack=loose_slack)
+    loose_max = max(5 if cjk else 4, int(len(piece_skel) * 0.50))
+    if end_l >= 1 and cost_l <= loose_max:
+        head = sub[:end_l]
+        common = sum(min(head.count(ch), piece_skel.count(ch)) for ch in set(piece_skel))
+        if common * 100 >= len(piece_skel) * 50:
+            return (start, start + end_l, cost_l)
+
+    if allow_shorter_whole and len(sub) < len(piece_skel) and len(sub) >= (4 if cjk else 8):
+        end_p, cost_p = _anchored_prefix_end(piece_skel, sub, slack=max(6, len(sub) // 2))
+        if end_p >= 1 and cost_p <= max(4, int(len(sub) * 0.45)):
+            common = sum(min(sub.count(ch), piece_skel[:end_p].count(ch)) for ch in set(sub))
+            if common * 100 >= len(sub) * 60:
+                return (start, start + len(sub), cost_p)
+        common_all = sum(min(sub.count(ch), piece_skel.count(ch)) for ch in set(sub))
+        edge_len = min(6, len(sub))
+        if common_all * 100 >= len(sub) * 75 and (
+            sub[:edge_len] in piece_skel or sub[-edge_len:] in piece_skel
+        ):
+            return (start, start + len(sub), len(piece_skel) - common_all)
+
+    probe_len = min(len(piece_skel), 10 if cjk else 18)
+    anchor_len = min(len(piece_skel), 10 if cjk else 16)
+    if probe_len >= (6 if cjk else 10):
+        pos_head = sub.find(piece_skel[:probe_len])
+        if pos_head > 0:
+            end_h, cost_h = _anchored_prefix_end(sub[pos_head:], piece_skel, slack=loose_slack)
+            if end_h >= 1 and cost_h <= loose_max:
+                head = sub[pos_head:pos_head + end_h]
+                common = sum(min(head.count(ch), piece_skel.count(ch)) for ch in set(piece_skel))
+                if common * 100 >= len(piece_skel) * 55:
+                    return (start + pos_head, start + pos_head + end_h, cost_h)
+        pos_tail = sub.find(piece_skel[-anchor_len:])
+        if pos_tail > 0:
+            est_end = pos_tail + anchor_len
+            est_start = max(0, est_end - len(piece_skel))
+            cand_slice = sub[est_start:est_end]
+            common = sum(min(cand_slice.count(ch), piece_skel.count(ch)) for ch in set(piece_skel))
+            if common * 100 >= len(piece_skel) * 50:
+                return (start + est_start, start + est_end, len(piece_skel) - common)
+    return None
+
+
+def _snap_prefix_end(text: str, char_end: int) -> int:
+    pos = max(0, min(char_end, len(text)))
+    if pos < len(text) and text[pos] in _QTY_ATTACH_SYMBOLS and pos > 0 and text[pos - 1].isdigit():
+        pos += 1
+    while pos < len(text) and text[pos] in ",.;:!?，。；：！？、…”’」』）)]】》":
+        pos += 1
+    return pos
+
+
+def reconcile_turn_deliveries(
+    raw_final: str,
+    deliveries: Sequence[dict[str, object]],
+    *,
+    raw_final_orig: str = "",
+) -> dict[str, object]:
+    """按整回合权威 ``raw_final`` 逐条核对本回合全部未确认交付（Gemini/Qwen 共享）。
+
+    返回 ``{"matched": bool, "actions": [...], "tail": str, "tail_offset": int}``：
+    - ``actions`` 中每条为 ``{"kind": "retract"|"confirm"|"revise", "delivery": rec, ...}``；
+    - 无匹配且未被覆盖的旧交付标为 ``retract``；
+    - 相同文本的匹配交付标为 ``confirm``（不重译、仅升级正式确认）；
+    - 等长改数、插入否定、变长或缩短等改写标为 ``revise``；
+    - 最后一条匹配交付复用 ``_analyze_soft_final_alignment`` 完成边界修复与新尾剥离。
+    """
+    if not deliveries:
+        return {"matched": False, "actions": [], "tail": raw_final, "tail_offset": 0}
+    cjk = _is_cjk_dominant(raw_final)
+    final_skel, pos_map = _alnum_skeleton(raw_final)
+    if not final_skel:
+        return {
+            "matched": False,
+            "actions": [{"kind": "retract", "delivery": rec} for rec in deliveries],
+            "tail": raw_final,
+            "tail_offset": 0,
+        }
+
+    matches: list[tuple[int, int, int] | None] = [None] * len(deliveries)
+    cursor = 0
+    for idx, rec in enumerate(deliveries):
+        d_text = str(rec.get("text") or "")
+        d_skel = str(rec.get("skel") or _alnum_skeleton(d_text)[0])
+        is_last = idx == len(deliveries) - 1
+        m = _match_piece_in_skel(final_skel, d_skel, cursor, cjk=cjk, allow_shorter_whole=is_last)
+        if m is not None:
+            matches[idx] = m
+            cursor = m[1]
+
+    matched_indices = [i for i, m in enumerate(matches) if m is not None]
+    if not matched_indices:
+        return {
+            "matched": False,
+            "actions": [{"kind": "retract", "delivery": rec} for rec in deliveries],
+            "tail": raw_final,
+            "tail_offset": 0,
+        }
+
+    char_spans: dict[int, tuple[int, int]] = {}
+    first_idx = matched_indices[0]
+    last_idx = matched_indices[-1]
+    prev_char_end = 0
+    raw_pkt_for_span = raw_final_orig or raw_final
+
+    for pos_i, idx in enumerate(matched_indices):
+        ms, me, _cost = matches[idx]  # type: ignore[misc]
+        c_start = 0 if idx == first_idx else prev_char_end
+        if idx != last_idx:
+            raw_end = len(raw_final) if me >= len(final_skel) else pos_map[me - 1] + 1
+            c_end = _snap_prefix_end(raw_final, raw_end)
+            if pos_i + 1 < len(matched_indices):
+                nxt_ms = matches[matched_indices[pos_i + 1]][0]  # type: ignore[index]
+                nxt_start = pos_map[nxt_ms] if nxt_ms < len(pos_map) else len(raw_final)
+                if c_end > nxt_start:
+                    c_end = nxt_start
+            char_spans[idx] = (c_start, c_end)
+            prev_char_end = c_end
+        else:
+            char_spans[idx] = (c_start, len(raw_final) if me >= len(final_skel) else pos_map[me - 1] + 1)
+
+    # 最后一条匹配交付：若非整句缩短，复用 _analyze_soft_final_alignment 做精细边界修复与新尾剥离
+    last_rec = deliveries[last_idx]
+    last_text = str(last_rec.get("text") or "")
+    last_skel = str(last_rec.get("skel") or _alnum_skeleton(last_text)[0])
+    last_c_start, last_est_end = char_spans[last_idx]
+    last_ms, last_me, _last_cost = matches[last_idx]  # type: ignore[misc]
+    rem_final = raw_final[last_c_start:]
+    rem_skel_len = len(final_skel) - last_ms
+    is_shorter_whole = last_me >= len(final_skel) and rem_skel_len < len(last_skel)
+
+    tail = ""
+    tail_offset = len(raw_final)
+    last_aligned_text = rem_final.strip()
+    if is_shorter_whole:
+        last_c_end = len(raw_final)
+        last_aligned_text = raw_final[last_c_start:last_c_end].strip()
+    else:
+        anchor_len = 10 if cjk else 16
+        approx_local = max(1, last_est_end - last_c_start)
+        aligned = _analyze_soft_final_alignment(
+            rem_final,
+            approx_local,
+            last_skel[-anchor_len:] if last_skel else "",
+            prefix_skel=last_skel,
+            last_piece=last_text,
+            prior_prefix_skel="",
+        )
+        if aligned["matched_prefix"]:
+            tail = str(aligned["tail"])
+            tail_offset = last_c_start + int(aligned["tail_offset"])
+            if aligned["is_revision"]:
+                last_aligned_text = str(aligned["revised_text"]).strip()
+            else:
+                last_c_end = last_c_start + int(aligned["tail_offset"])
+                cand_end = _snap_prefix_end(raw_final, last_est_end)
+                last_aligned_text = raw_final[last_c_start:max(cand_end, last_c_start)].strip()
+                if tail:
+                    pos_tail = raw_final.find(tail, last_c_start)
+                    if pos_tail > last_c_start:
+                        last_aligned_text = raw_final[last_c_start:pos_tail].strip()
+                        tail_offset = pos_tail
+            last_c_end = tail_offset if tail else len(raw_final)
+        else:
+            last_c_end = _snap_prefix_end(raw_final, last_est_end)
+            last_aligned_text = raw_final[last_c_start:last_c_end].strip()
+            tail = _after_history(raw_final, last_c_end)
+            tail_offset = last_c_end
+            while tail_offset < len(raw_final) and raw_final[tail_offset] in _SOFT_SKIP_TAIL:
+                tail_offset += 1
+    char_spans[last_idx] = (last_c_start, last_c_end)
+
+    actions: list[dict[str, object]] = []
+    search_cursor = 0
+    for idx, rec in enumerate(deliveries):
+        if matches[idx] is None:
+            actions.append({"kind": "retract", "delivery": rec})
+            continue
+        cs, ce = char_spans[idx]
+        seg_text = last_aligned_text if idx == last_idx else raw_final[cs:ce].strip()
+        old_text = str(rec.get("text") or "").strip()
+        new_span = _map_span_in_raw(raw_pkt_for_span, seg_text, search_from=search_cursor) if seg_text else (0, 0)
+        if new_span[1] > search_cursor:
+            search_cursor = new_span[1]
+        if not seg_text:
+            actions.append({"kind": "retract", "delivery": rec})
+        elif seg_text == old_text:
+            actions.append({
+                "kind": "confirm",
+                "delivery": rec,
+                "text": seg_text,
+                "new_span": new_span,
+            })
+        else:
+            actions.append({
+                "kind": "revise",
+                "delivery": rec,
+                "text": seg_text,
+                "new_span": new_span,
+                "substantive": _is_substantive_revision(old_text, seg_text),
+            })
+
+    return {
+        "matched": True,
+        "actions": actions,
+        "tail": tail,
+        "tail_offset": tail_offset,
+    }
 
 
 def _smart_new_turn(previous: str, current: str, drafts: deque[str]) -> bool:

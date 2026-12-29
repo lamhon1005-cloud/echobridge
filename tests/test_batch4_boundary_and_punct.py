@@ -154,23 +154,56 @@ def test_g_zh_4_no_double_punctuation_mutation():
         pipe.close()
 
 
-def test_row_assembler_preserves_genuine_repeat_and_reconciles_spans():
+def test_row_assembler_preserves_genuine_repeat_and_engine_reconciles_spans():
+    from types import SimpleNamespace
+    from echobridge.engine import Engine
+    from echobridge.events import Event
+
     ra = RowAssembler(cjk=True)
-    # 1) Confirmed sentence 1
+    # 1) Confirmed sentence 1 + genuine emphatic repeat on a new audio segment must stay as two rows
     r1, t1, c1 = ra.commit(1, "请再确认一次。", confirmed=True)
     assert c1 is True
-    # Genuine emphatic repeat on a new audio segment must stay as a second row
     r2, t2, c2 = ra.commit(2, "请再确认一次。", confirmed=True)
     assert r2 != r1 and t2 == "请再确认一次。"
 
-    # 2) Speculative unconfirmed preview row 3 followed by reconciliation that drops row 3
-    #    and replaces it with confirmed row 4 while keeping confirmed rows 1 & 2 untouched.
-    ra.preview(3, "未确认临时片段")
-    actions = ra.reconcile_confirmed([(1, "请再确认一次。"), (2, "请再确认一次。"), (4, "正式确认的新句子。")])
-    kinds = [(a["action"], a["seg_id"]) for a in actions]
-    assert kinds[0] == ("retract", 3), f"lost speculative row must be retracted first: {kinds}"
-    assert ("keep", 1) in kinds and ("keep", 2) in kinds
-    assert ("create", 4) in kinds
+    # 2) Real Engine + LineBook path: speculative soft_cut retracted when authoritative server_final omits it
+    cfg = AppConfig()
+    cfg.mode = "interp"
+    cfg.asr.provider = "gemini_transcribe"
+    cfg.mt.provider = "deepseek"
+    cfg.mt.source_lang, cfg.mt.target_lang = "zh", "en"
+    events: list[Event] = []
+    eng = Engine(cfg, events.append)
+    eng._run_no = 1
+    eng._accept_finals = True
+    eng._translate = True
+    eng.running = True
+    eng._mt = SimpleNamespace(name="deepseek", incremental=True, supports_context=True)
+    eng._asr = SimpleNamespace(
+        continuous_audio=True, uses_server_turns=True, provides_translation=False,
+        reset=lambda: None, set_segment=lambda _sid: None,
+    )
+    seg1 = eng._begin(0.0, 0.0)
+    eng._handle_delivery_with_meta(
+        seg1, "未确认临时片段", 0.5, 0.5,
+        meta={
+            "run": 1, "link_epoch": 1, "turn_id": 1, "delivery_id": 1,
+            "parent_delivery_id": None, "origin": "soft_cut",
+            "is_revision": False, "is_true_server_final": False, "source_span": [0, 7],
+        },
+    )
+    assert eng._book.get(seg1.id).source_confirmed is False
+    eng._handle_delivery_with_meta(
+        seg1, "", 1.0, 1.0,
+        meta={
+            "run": 1, "link_epoch": 1, "turn_id": 1, "delivery_id": 2,
+            "parent_delivery_id": 1, "origin": "server_final",
+            "is_revision": False, "is_retract": True, "is_true_server_final": True,
+        },
+    )
+    assert seg1.id in eng._retired_rows
+    assert eng._book.find(seg1.id) is None
+    assert any(e.kind == "retract" and e.seg_id == seg1.id for e in events)
 
 
 def test_qwen_cloud_asr_marks_soft_cut_unconfirmed_and_emits_shrink_revision():

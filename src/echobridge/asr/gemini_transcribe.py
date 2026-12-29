@@ -411,6 +411,7 @@ class GeminiTranscribeAsr:
         self._awaiting_since = 0.0
         self._sink = None
         self._meta_sink = None
+        self._confirm_sink = None
         self._interim_sink = None
         self._last_partial_t = 0.0
         self._decode_ms = 0.0
@@ -590,6 +591,7 @@ class GeminiTranscribeAsr:
                     "new_source_span": rev_meta.get("new_source_span", rev_meta["source_span"]),
                     "revision": rev_meta["revision"],
                     "is_revision": True,
+                    "revised_in_queue": True,
                     "parent_delivery_id": target_delivery_id,
                     "is_true_server_final": rev_meta["is_true_server_final"],
                     "truncated": bool(rev_meta.get("truncated", False)),
@@ -610,6 +612,39 @@ class GeminiTranscribeAsr:
                     rec["source_span"] = rev_meta["source_span"]
                     rec["packet_id"] = rev_meta.get("packet_id", rec.get("packet_id", 0))
                     rec["revision"] = rev_meta["revision"]
+                return True
+        return False
+
+    def _remove_queued_delivery_locked(self, target_delivery_id: int) -> bool:
+        """若被撤回的软切交付仍在 _turns 待取队列中，直接原地剔除。"""
+        if len(self._turn_metas) != len(self._turns):
+            return False
+        for i, m in enumerate(self._turn_metas):
+            if m.get("delivery_id") == target_delivery_id:
+                turns_list = list(self._turns)
+                metas_list = list(self._turn_metas)
+                turns_list.pop(i)
+                metas_list.pop(i)
+                self._turns = deque(turns_list)
+                self._turn_metas = deque(metas_list)
+                return True
+        return False
+
+    def _confirm_queued_delivery_locked(self, target_delivery_id: int, new_span: tuple[int, int] | None) -> bool:
+        """若被确认的软切交付仍在 _turns 待取队列中，原地升级为正式确认。"""
+        if len(self._turn_metas) != len(self._turns):
+            return False
+        for i, m in enumerate(self._turn_metas):
+            if m.get("delivery_id") == target_delivery_id:
+                metas_list = list(self._turn_metas)
+                updated = dict(m)
+                updated["origin"] = "server_final"
+                updated["is_true_server_final"] = True
+                if new_span is not None and new_span[1] > new_span[0]:
+                    updated["source_span"] = tuple(new_span)
+                    updated["new_source_span"] = tuple(new_span)
+                metas_list[i] = updated
+                self._turn_metas = deque(metas_list)
                 return True
         return False
 
@@ -1417,6 +1452,7 @@ class GeminiTranscribeAsr:
         new_smart_prev = snap["smart_prev"]
         update_smart_prev = False
         revision_info: dict[str, Any] | None = None
+        reconcile_actions: list[dict[str, Any]] = []
         tail_offset = 0
         final_origin = "server_final"
         traces: list[tuple[str, dict[str, Any]]] = []
@@ -1464,40 +1500,42 @@ class GeminiTranscribeAsr:
                     if snap["pending_turn_deliveries"]:
                         active_deliveries = snap["pending_turn_deliveries"]
                         used_pending_deliveries = True
-                if consumed > 0 or anchor:
-                    if not prefix_skel and active_deliveries:
-                        prefix_skel = "".join(d["skel"] for d in active_deliveries)
-                    last_rec = active_deliveries[-1] if active_deliveries else None
-                    prior_skel = (
-                        "".join(d["skel"] for d in active_deliveries[:-1])
-                        if len(active_deliveries) > 1 else ""
-                    )
-                    aligned = _sc._analyze_soft_final_alignment(
-                        raw_final,
-                        consumed,
-                        anchor,
-                        prefix_skel=prefix_skel,
-                        last_piece=last_rec["text"] if last_rec else "",
-                        prior_prefix_skel=prior_skel,
-                    )
-                    final_text = str(aligned["tail"])
-                    tail_offset = int(aligned["tail_offset"])
-                    if aligned["is_revision"] and last_rec is not None:
-                        rev_txt = str(aligned["revised_text"])
-                        raw_pkt_for_rev = raw_final_orig or raw_final
-                        new_rev_span = _sc._map_span_in_raw(
-                            raw_pkt_for_rev, rev_txt, search_from=0,
+                if consumed > 0 or anchor or active_deliveries:
+                    if active_deliveries:
+                        reconciled = _sc.reconcile_turn_deliveries(
+                            raw_final,
+                            active_deliveries,
+                            raw_final_orig=raw_final_orig,
                         )
-                        revision_info = {
-                            "target_delivery_id": last_rec["delivery_id"],
-                            "turn_id": last_rec["turn_id"],
-                            "previous_text": last_rec["text"],
-                            "revised_text": rev_txt,
-                            "source_span": last_rec["source_span"],
-                            "prev_source_span": last_rec["source_span"],
-                            "new_source_span": new_rev_span,
-                            "used_pending": used_pending_deliveries,
-                        }
+                        final_text = str(reconciled["tail"])
+                        tail_offset = int(reconciled["tail_offset"])
+                        reconcile_actions = list(reconciled["actions"])  # type: ignore[arg-type]
+                        for act in reconcile_actions:
+                            if act.get("kind") == "revise":
+                                d_rec = act["delivery"]
+                                rev_txt = str(act["text"])
+                                new_rev_span = tuple(act["new_span"])
+                                revision_info = {
+                                    "target_delivery_id": d_rec["delivery_id"],
+                                    "turn_id": d_rec["turn_id"],
+                                    "previous_text": d_rec["text"],
+                                    "revised_text": rev_txt,
+                                    "source_span": d_rec["source_span"],
+                                    "prev_source_span": d_rec["source_span"],
+                                    "new_source_span": new_rev_span,
+                                    "used_pending": used_pending_deliveries,
+                                }
+                    else:
+                        aligned = _sc._analyze_soft_final_alignment(
+                            raw_final,
+                            consumed,
+                            anchor,
+                            prefix_skel=prefix_skel,
+                            last_piece="",
+                            prior_prefix_skel="",
+                        )
+                        final_text = str(aligned["tail"])
+                        tail_offset = int(aligned["tail_offset"])
                 else:
                     final_text = raw_final
                 soft_turn_end = True
@@ -1675,6 +1713,7 @@ class GeminiTranscribeAsr:
             "new_smart_prev": new_smart_prev,
             "update_smart_prev": update_smart_prev,
             "revision_info": revision_info,
+            "reconcile_actions": reconcile_actions,
             "tail_offset": tail_offset,
             "final_origin": final_origin,
             "next_interim": next_interim,
@@ -1899,6 +1938,7 @@ class GeminiTranscribeAsr:
                 final_text = str(computed["final_text"])
                 soft_turn_end = bool(computed["soft_turn_end"])
                 revision_info = computed["revision_info"]
+                reconcile_actions = list(computed.get("reconcile_actions") or ())
                 tail_offset = int(computed["tail_offset"])
                 traces_to_emit.extend(computed["traces"])
 
@@ -1932,61 +1972,138 @@ class GeminiTranscribeAsr:
                         self._hot_replay_skels.clear()
 
                 next_interim = str(computed["next_interim"])
-                if final_text or revision_info or (next_interim and next_interim != self._interim):
+                if final_text or revision_info or reconcile_actions or (next_interim and next_interim != self._interim):
                     self._last_text_at = time.monotonic()
                     self._raw_updates += 1
                     self._watchdog.progress()
                 if raw_final or turn_done:
                     self._zh_drafts.clear()
 
-                # 1) 同回合实质修订路由给原 owner（不另建新行；队列内旧件原地更新，已取走才发带 parent_delivery_id 修订）
-                if revision_info is not None:
-                    target_did = int(revision_info["target_delivery_id"])
-                    revised_text = str(revision_info["revised_text"])
+                # 1) 按本回合全量对账结果逐条处理撤回 / 修订 / 确认（先对账，再清理台账）
+                for act in reconcile_actions:
+                    kind = str(act.get("kind") or "")
+                    d_rec = act["delivery"]
+                    target_did = int(d_rec["delivery_id"])
                     rec = self._delivery_by_id.get(target_did)
-                    prev_text = rec["text"] if rec is not None else str(revision_info["previous_text"])
-                    next_rev = (rec["revision"] + 1) if rec is not None else 1
-                    rev_turn_id = rec["turn_id"] if rec is not None else int(revision_info["turn_id"])
-                    prev_span = rec["source_span"] if rec is not None else tuple(revision_info["source_span"])
-                    new_span = tuple(revision_info.get("new_source_span") or prev_span)
-                    rev_trunc, rev_inc_reason = _sc._classify_truncation(revised_text)
-                    rev_meta = self._next_delivery_meta_locked(
-                        origin="server_final",
-                        packet_id=pkt_id,
-                        source_span=new_span,
-                        prev_source_span=prev_span,
-                        new_source_span=new_span,
-                        is_true_server_final=True,
-                        turn_id=rev_turn_id,
-                        parent_delivery_id=target_did,
-                        revision=next_rev,
-                        is_revision=True,
-                        previous_text=prev_text,
-                        truncated=rev_trunc,
-                        incomplete_reason=rev_inc_reason,
-                    )
-                    if rec is not None:
-                        rec["text"] = revised_text
-                        rec["skel"] = _alnum_skeleton(revised_text)[0]
-                        rec["source_span"] = new_span
-                        rec["packet_id"] = pkt_id
-                        rec["revision"] = next_rev
-                    self._remember_delivered((revised_text,))
-                    self._last_emitted_final = revised_text
-                    updated_in_queue = self._update_queued_delivery_locked(
-                        target_did, revised_text, rev_meta,
-                    )
-                    if not updated_in_queue:
-                        owner_seg = rec["seg_id"] if rec is not None else None
-                        if owner_seg is not None and (self._meta_sink is not None or self._sink is not None):
-                            if self._meta_sink is not None:
-                                meta_sink_calls.append(
-                                    (self._meta_sink, owner_seg, revised_text, rev_meta)
+                    owner_seg = rec["seg_id"] if rec is not None else d_rec.get("seg_id")
+                    prev_span = rec["source_span"] if rec is not None else tuple(d_rec["source_span"])
+                    rev_turn_id = rec["turn_id"] if rec is not None else int(d_rec["turn_id"])
+                    if kind == "retract":
+                        if self._remove_queued_delivery_locked(target_did):
+                            if rec is not None:
+                                rec["retracted"] = True
+                            continue
+                        if owner_seg is not None and self._meta_sink is not None:
+                            retract_meta = self._next_delivery_meta_locked(
+                                origin="server_final",
+                                packet_id=pkt_id,
+                                source_span=(0, 0),
+                                prev_source_span=prev_span,
+                                new_source_span=(0, 0),
+                                is_true_server_final=True,
+                                turn_id=rev_turn_id,
+                                parent_delivery_id=target_did,
+                                revision=(rec["revision"] + 1) if rec is not None else 1,
+                                is_revision=False,
+                                previous_text=rec["text"] if rec is not None else str(d_rec["text"]),
+                            )
+                            retract_meta["is_retract"] = True
+                            if rec is not None:
+                                rec["retracted"] = True
+                            meta_sink_calls.append((self._meta_sink, owner_seg, "", retract_meta))
+                        continue
+                    if kind == "confirm":
+                        new_span = tuple(act.get("new_span") or prev_span)
+                        if self._confirm_queued_delivery_locked(target_did, new_span):
+                            continue
+                        if owner_seg is not None and self._confirm_sink is not None:
+                            confirm_meta = self._next_delivery_meta_locked(
+                                origin="server_final",
+                                packet_id=pkt_id,
+                                source_span=new_span,
+                                prev_source_span=prev_span,
+                                new_source_span=new_span,
+                                is_true_server_final=True,
+                                turn_id=rev_turn_id,
+                                parent_delivery_id=target_did,
+                                revision=rec["revision"] if rec is not None else 0,
+                                is_revision=False,
+                            )
+                            confirm_meta["is_confirm"] = True
+                            if rec is not None:
+                                rec["source_span"] = new_span
+                                rec["packet_id"] = pkt_id
+                            meta_sink_calls.append((self._confirm_sink, owner_seg, str(act["text"]), confirm_meta))
+                        continue
+                    if kind == "revise":
+                        revised_text = str(act["text"])
+                        prev_text = rec["text"] if rec is not None else str(d_rec["text"])
+                        next_rev = (rec["revision"] + 1) if rec is not None else 1
+                        new_span = tuple(act.get("new_span") or prev_span)
+                        rev_trunc, rev_inc_reason = _sc._classify_truncation(revised_text)
+                        rev_meta = self._next_delivery_meta_locked(
+                            origin="server_final",
+                            packet_id=pkt_id,
+                            source_span=new_span,
+                            prev_source_span=prev_span,
+                            new_source_span=new_span,
+                            is_true_server_final=True,
+                            turn_id=rev_turn_id,
+                            parent_delivery_id=target_did,
+                            revision=next_rev,
+                            is_revision=True,
+                            previous_text=prev_text,
+                            truncated=rev_trunc,
+                            incomplete_reason=rev_inc_reason,
+                        )
+                        # 归并只认本回合最后一次软切之后的未消费区间。新尾另有
+                        # 交付、下一回合已开始或正式稿未覆盖整段时，保留预览。
+                        if (
+                            owner_seg is not None and raw_final and not final_text
+                            and not next_interim and not self._turns
+                            and revision_info and revision_info["target_delivery_id"] == target_did
+                        ):
+                            if revision_info["used_pending"]:
+                                tail_id, tail = snap["pending_turn_deliveries"][-1].get(
+                                    "pending_preview", (0, "")
                                 )
-                            if self._sink is not None:
-                                sink_calls.append((self._sink, owner_seg, revised_text))
-                        else:
-                            self._enqueue_turn_locked(revised_text, rev_meta)
+                                tail_turn = snap["pending_turn_id"]
+                            else:
+                                tail_id = self._cur_seg
+                                tail = snap["interim"][snap["soft_consumed"]:].strip()
+                                tail_turn = snap["turn_id"]
+                            tail_key = _alnum_skeleton(tail)[0]
+                            revised_key = _alnum_skeleton(revised_text)[0]
+                            if (
+                                tail_turn == rev_turn_id and tail_id > owner_seg and tail_key
+                                and revised_key.endswith(tail_key)
+                                and len(revised_key) > len(_alnum_skeleton(prev_text)[0])
+                            ):
+                                rev_meta["covered_preview"] = (tail_id, tail)
+                                if revision_info["used_pending"]:
+                                    self._awaiting = deque(x for x in self._awaiting if x[0] != tail_id)
+                                    self._sync_awaiting_locked()
+                        if rec is not None:
+                            rec["text"] = revised_text
+                            rec["skel"] = _alnum_skeleton(revised_text)[0]
+                            rec["source_span"] = new_span
+                            rec["packet_id"] = pkt_id
+                            rec["revision"] = next_rev
+                        self._remember_delivered((revised_text,))
+                        self._last_emitted_final = revised_text
+                        updated_in_queue = self._update_queued_delivery_locked(
+                            target_did, revised_text, rev_meta,
+                        )
+                        if not updated_in_queue:
+                            if owner_seg is not None and (self._meta_sink is not None or self._sink is not None):
+                                if self._meta_sink is not None:
+                                    meta_sink_calls.append(
+                                        (self._meta_sink, owner_seg, revised_text, rev_meta)
+                                    )
+                                if self._sink is not None:
+                                    sink_calls.append((self._sink, owner_seg, revised_text))
+                            elif act.get("substantive", True):
+                                self._enqueue_turn_locked(revised_text, rev_meta)
 
                 # 2) 真正新尾 / 独立定稿交付
                 soft_keep_live = False
@@ -2070,9 +2187,13 @@ class GeminiTranscribeAsr:
                         self._remember_delivered((tail,))
                         self._enqueue_turn_locked(tail, meta)
                     self._interim = ""
+                    self._pending_turn_deliveries.clear()
+                    self._pending_turn_id = 0
                     self._reset_soft_state_locked()
                     self._turn_id += 1
                 elif turn_done and not raw_final:
+                    self._pending_turn_deliveries.clear()
+                    self._pending_turn_id = 0
                     self._turn_id += 1
 
                 if computed["replay_turn_override"] is not None:
@@ -2097,8 +2218,6 @@ class GeminiTranscribeAsr:
                             self._soft_pending_consumed = 0
                             self._soft_pending_anchor = ""
                             self._soft_pending_skel = ""
-                            self._pending_turn_deliveries.clear()
-                            self._pending_turn_id = 0
                         if computed["realigned_consumed"] is not None and self._soft_consumed > 0:
                             self._soft_consumed = int(computed["realigned_consumed"])
                         if self._soft_consumed > 0:
@@ -2117,7 +2236,7 @@ class GeminiTranscribeAsr:
                 if interim_changed and self._interim_sink is not None:
                     interim_cb = self._interim_sink
                     live_text = self._visible_text_locked()
-                if final_text or revision_info or turn_done:
+                if final_text or revision_info or reconcile_actions or turn_done:
                     self._turn_done_ev.set()
                 self._state_ver += 1
                 break
@@ -2163,6 +2282,11 @@ class GeminiTranscribeAsr:
         """带回合/交付元数据的回调入口 `cb(seg_id, text, lang, meta)`。"""
         with self._final_lock:
             self._meta_sink = cb
+
+    def set_final_confirm_callback(self, cb) -> None:
+        """同回合未改写软切的权威确认回调 `cb(seg_id, text, lang, meta)`。"""
+        with self._final_lock:
+            self._confirm_sink = cb
 
     def bind_final_meta_sink(self, cb) -> None:
         self.set_final_meta_callback(cb)
@@ -2356,8 +2480,12 @@ class GeminiTranscribeAsr:
 
     def has_open_interim(self) -> bool:
         """当前回合是否存在尚未定稿的未消费草稿（供旁路 Hybrid VAD 防误发）。"""
+        return bool(self.open_interim_text())
+
+    def open_interim_text(self) -> str:
+        """只读当前回合余下的正文，不继承上一段缓存的预览。"""
         with self._final_lock:
-            return bool(self._interim[self._soft_consumed:].strip()) and not self._turns
+            return "" if self._turns else self._interim[self._soft_consumed:].strip()
 
     def _send_live(
         self, ws, frames: list[bytes], end_reqs: list[_EndRequest] | None = None,
@@ -2552,6 +2680,10 @@ class GeminiTranscribeAsr:
                         self._pending_turn_deliveries = [
                             dict(d) for d in self._turn_deliveries
                         ]
+                        if self._pending_turn_deliveries:
+                            self._pending_turn_deliveries[-1]["pending_preview"] = (
+                                sid, self._interim[self._soft_consumed:].strip()
+                            )
                         self._pending_turn_id = self._turn_id
                     self._interim = ""
                     self._reset_soft_state_locked()

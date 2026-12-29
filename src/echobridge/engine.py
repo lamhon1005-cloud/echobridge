@@ -395,7 +395,7 @@ class Engine:
         self._fast_mt_failed_rows: dict[int, str] = {}
         self._fast_drain_report: dict[str, object] = {}
         #: 同回合交付 (run_no, link_epoch, delivery_id) → 行号映射（受 _publish_lock 保护），以及已封/已锁修订冲突账本。
-        self._delivery_to_row: dict[tuple[int, int, int], int] = {}
+        self._delivery_to_row: dict[tuple[int, int, int], tuple[int, int | None]] = {}
         self._revision_conflicts: dict[int, dict[str, object]] = {}
         self._provisional_on = False
         self._mt_stream_serial = 0
@@ -419,6 +419,8 @@ class Engine:
         #: 原来 1.5 秒就把条目摘掉，8 秒兜底永远扫不到；迟到定稿也全被丢。
         self._settled_awaiting: set[int] = set()
         self._fin_lock = threading.Lock()
+        # 取件与登记父行之间到达的同段回调。只在短暂的同步取件期间持有。
+        self._taking_deliveries: dict[int, list[dict]] = {}
         # 所有"这一行现在长什么样"的状态都在这里：原文、译文、版本号、封口。
         # 以前是 _pub_src/_pub_dst 两个裸 dict，只防"同文重发"，防不住乱序。
         self._book = LineBook()
@@ -600,6 +602,8 @@ class Engine:
                     )
 
                 asr.set_final_meta_callback(meta_plain_final)
+                if hasattr(asr, "set_final_confirm_callback"):
+                    asr.set_final_confirm_callback(meta_plain_final)
             else:
 
                 def meta_guarded_final(seg_id: int, src: str, dst: str, meta: dict | None = None):
@@ -608,6 +612,8 @@ class Engine:
                     )
 
                 asr.set_final_meta_callback(meta_guarded_final)
+                if hasattr(asr, "set_final_confirm_callback"):
+                    asr.set_final_confirm_callback(meta_guarded_final)
             return
         if isinstance(asr, AliyunNlsAsr):
 
@@ -1089,13 +1095,19 @@ class Engine:
         meta: dict | None = None,
         link: int | None = None,
     ) -> tuple[int | None, bool]:
-        """仅按 (run_no, link_epoch, delivery_id) 精确认领父行，绝不跨场/跨连接认领或唤醒退役行。"""
+        """按场、连接和交付号认领父行。双方有回合号时还须属于同一回合。"""
         key = self._delivery_key(parent_did, meta=meta, link=link)
         if key is None:
             return None, False
         with self._publish_lock:
-            row_id = self._delivery_to_row.get(key)
-        if row_id is None or row_id in self._retired_rows:
+            parent = self._delivery_to_row.get(key)
+        if parent is None:
+            return None, False
+        row_id, turn_id = parent
+        incoming_turn = (meta or {}).get("turn_id")
+        if turn_id is not None and incoming_turn is not None and turn_id != incoming_turn:
+            return None, False
+        if row_id in self._retired_rows:
             return None, False
         return int(row_id), True
 
@@ -1113,7 +1125,7 @@ class Engine:
         if key is None:
             return
         with self._publish_lock:
-            self._delivery_to_row[key] = int(row_id)
+            self._delivery_to_row[key] = (int(row_id), (meta or {}).get("turn_id"))
 
     @staticmethod
     def _asr_has_pending_or_replay_hold(asr: object | None) -> bool:
@@ -1196,10 +1208,10 @@ class Engine:
                 and not is_prefix_version(old_src, prev_txt)
             ):
                 return False
-        # 属于边界补全 / 删重 / 同源锚定可证修订
+        # 属于边界补全 / 删重 / 同源重叠区间可证修订（如 g-zh-default 第 2 行去掉泄漏前缀 (1,37)->(0,28)）
         if is_prefix_version(old_src, new_src) or is_prefix_version(new_src, old_src):
             return True
-        if p0 == n0 and bool(prev_txt):
+        if bool(prev_txt) and (p0 == n0 or max(p0, n0) < min(p1, n1)):
             return True
         return False
 
@@ -1406,7 +1418,9 @@ class Engine:
             self._clear_fast_pending(pub.row_id, pub.rev, run=pub_run, generation=pub_gen)
             self._fast_mt_failed_rows.pop(pub.row_id, None)
             if allow_history and accepted and self._ctxw is None:
-                self._context.append((pub.source_text, pub.text))
+                cur_line = self._book.find(pub.row_id)
+                if cur_line is None or cur_line.source_confirmed:
+                    self._context.append((pub.source_text, pub.text))
             self._settle(pub.seg_id, pub.text, row_id=pub.row_id, rev=pub.rev)
         return True
 
@@ -2144,6 +2158,9 @@ class Engine:
             if rid in self._revision_conflicts:
                 unconfirmed[rid] = "revision_conflict"
                 continue
+            if not snap.get("source_confirmed", True):
+                unconfirmed[rid] = "source_unconfirmed"
+                continue
             if need_mt:
                 tr = (snap["translation"] or "").strip()
                 rev = int(snap["rev"])
@@ -2610,6 +2627,10 @@ class Engine:
         text = asr.accept(frame.pcm)
         flag = bool(asr.take_sentence_flag()) if hasattr(asr, "take_sentence_flag") else False
         seg = self._active_seg()
+        if seg is not None and seg.id in self._retired_rows:
+            # 网络回调只退役旧预览。由音频线程给后续真实发言分配新段号。
+            self._clear_seg(expected=seg)
+            seg = None
         if seg is None:
             if not text and not flag:
                 return
@@ -3366,6 +3387,69 @@ class Engine:
         else:
             self._finalize_sync(seg, end_t, keep_vad, cut)
 
+    def _retract_delivery_row(
+        self, target_row: int, meta: dict, *, preview: str | None = None
+    ) -> None:
+        """撤销已归属的行，同时废弃在途预译和界面、记录中的旧版本。"""
+        did, parent_did = meta.get("delivery_id"), meta.get("parent_delivery_id")
+        reason = "server_final_retract" if preview is None else "covered_preview"
+        with self._publish_lock:
+            if target_row in self._retired_rows:
+                return
+            line = self._book.find(target_row)
+            old_src = line.source if line is not None else ""
+            if preview is not None:
+                if target_row in self._seg_confirmed:
+                    return
+                if line is not None and old_src and (not line.placeholder or not preview.startswith(old_src)):
+                    return
+                # 与占位的受理共用临界区，迟到占位不能换一个新行号复活。
+                self._note_confirmed(target_row, None)
+            new_rev = (line.rev + 1) if line is not None else 1
+            self._retired_rows.add(target_row)
+            self._book.remove(target_row)
+        with self._fin_lock:
+            self._awaiting.pop(target_row, None)
+            self._settled_awaiting.discard(target_row)
+        self._timings.pop(target_row, None)
+        with self._fast_push_lock:
+            self._fast_pending_finals.pop(target_row, None)
+            self._fast_pending_gen.pop(target_row, None)
+        self._fast_mt_failed_rows.pop(target_row, None)
+        fast = self._fast_mt
+        if fast is not None and hasattr(fast, "revoke_for_revision"):
+            self._call_with_optional_kwargs(
+                fast.revoke_for_revision,
+                target_row,
+                new_rev,
+                old_src,
+                "",
+            )
+        self._mt_note(
+            "asr_retract",
+            run=self._run_no,
+            row=target_row,
+            delivery_id=did,
+            parent_delivery_id=parent_did,
+            turn_id=meta.get("turn_id"),
+            old_source=old_src,
+        )
+        self._emit(
+            Event(
+                "retract",
+                target_row,
+                "",
+                meta={
+                    "run": self._run_no,
+                    "seg": target_row,
+                    "reason": reason,
+                    "turn_id": meta.get("turn_id"),
+                    "delivery_id": did,
+                    "parent_delivery_id": parent_did,
+                },
+            )
+        )
+
     def _handle_delivery_with_meta(
         self,
         seg: _Segment,
@@ -3388,6 +3472,12 @@ class Engine:
         did = meta.get("delivery_id")
         parent_did = meta.get("parent_delivery_id")
         is_revision = bool(meta.get("is_revision", False))
+        is_retract = bool(meta.get("is_retract", False)) or origin == "retract"
+        is_confirm = bool(meta.get("is_confirm", False))
+        is_true_server_final = bool(meta.get("is_true_server_final", False))
+        source_confirmed = is_true_server_final and origin not in (
+            "soft_cut", "open_unconfirmed", "stop_placeholder"
+        )
         meta_run = meta.get("run")
         if meta_run is not None and self._run_no > 0:
             try:
@@ -3412,6 +3502,74 @@ class Engine:
                 turn_id=meta.get("turn_id"),
             )
             return None
+        if is_retract:
+            target_row, parent_hit_exact = self._lookup_delivery_row(
+                parent_did, meta=meta, link=link
+            )
+            if target_row is None or not parent_hit_exact or not is_true_server_final:
+                self._mt_note(
+                    "asr_retract_orphan",
+                    run=self._run_no,
+                    seg=seg.id,
+                    delivery_id=did,
+                    parent_delivery_id=parent_did,
+                    link_epoch=meta.get("link_epoch"),
+                    turn_id=meta.get("turn_id"),
+                )
+                return None
+            self._retract_delivery_row(target_row, meta)
+            return None
+        if is_confirm:
+            target_row, parent_hit_exact = self._lookup_delivery_row(
+                parent_did, meta=meta, link=link
+            )
+            if target_row is None or not parent_hit_exact or not source_confirmed:
+                return None
+            if target_row in self._retired_rows:
+                return None
+            line = self._book.find(target_row)
+            if line is None:
+                return None
+            cur_src = (text or line.source).strip()
+            with line._lock:
+                line.source_confirmed = True
+                line.confirmed_source = cur_src
+                line.origin = origin or "server_final"
+                line.truncated = False
+                line.incomplete_reason = ""
+                line.seq += 1
+                cur_rev = line.rev
+                cur_seq = line.seq
+                cur_gen = line.revision_gen
+                has_final_tr = bool((line.translation or "").strip()) and not bool(line.draft) and line.mt_rev >= line.rev
+            self._record_delivery_row(did, target_row, meta=meta, link=link)
+            self._emit(
+                Event(
+                    "final",
+                    target_row,
+                    cur_src,
+                    meta={
+                        "run": self._run_no,
+                        "rev": cur_rev,
+                        "seq": cur_seq,
+                        "vid": self._src_vid_for(target_row, cur_src),
+                        "seg": target_row,
+                        "revision_gen": cur_gen,
+                        "origin": origin or "server_final",
+                        "is_true_server_final": True,
+                        "is_confirm": True,
+                        "truncated": False,
+                        "turn_id": meta.get("turn_id"),
+                        "delivery_id": did,
+                        "parent_delivery_id": parent_did,
+                    },
+                )
+            )
+            with self._fast_push_lock:
+                already_pending = self._fast_pending_finals.get(target_row) == cur_rev
+            if not has_final_tr and not already_pending and not getattr(source_asr or self._asr, "provides_translation", False):
+                self._enqueue_mt(target_row, cur_src, cur_rev, target_row)
+            return (target_row, cur_src, False)
         if is_revision:
             target_row, parent_hit_exact = self._lookup_delivery_row(
                 parent_did, meta=meta, link=link
@@ -3442,15 +3600,20 @@ class Engine:
                         old_rev = int(line.rev)
                         is_placeholder = bool(line.placeholder)
                         is_sealed = bool(line.sealed)
+                        was_source_confirmed = bool(line.source_confirmed)
                         committed_len = int(line.committed_len or 0)
                         has_final_tr = bool(old_tr) and not bool(line.draft)
                     new_src = text.strip()
-                    # 1) 纯标点变化：原位更新源文，不报冲突、不触发整句重译
+                    # 1) 纯标点变化：原位更新源文，不报冲突、不触发整句重译；若为权威定稿则同步升级确认状态
                     if old_src and new_src and new_src != old_src and punct_equivalent(old_src, new_src):
                         with line._lock:
                             line.source = new_src
-                            if not line.placeholder:
+                            if source_confirmed:
+                                line.source_confirmed = True
                                 line.confirmed_source = new_src
+                                line.origin = origin or "server_final"
+                                line.truncated = False
+                                line.incomplete_reason = ""
                             line.seq += 1
                             cur_rev = line.rev
                             cur_seq = line.seq
@@ -3464,6 +3627,9 @@ class Engine:
                                     "rev": cur_rev,
                                     "seq": cur_seq,
                                     "is_punct_revision": True,
+                                    "origin": origin or "server_final",
+                                    "is_true_server_final": source_confirmed,
+                                    "truncated": False if source_confirmed else bool(meta.get("truncated", False)),
                                     "turn_id": meta.get("turn_id"),
                                     "delivery_id": did,
                                     "parent_delivery_id": parent_did,
@@ -3473,11 +3639,15 @@ class Engine:
                         self._record_delivery_row(did, target_row, meta=meta, link=link)
                         return (target_row, new_src, False)
 
-                    # 2) 已封口行（sealed=True）：区分「带有效区间证据的受限补丁通道」与「无证据强改冲突保护」
+                    # 2) 已封口行（sealed=True）：区分「未确认行转正 / 带有效区间证据的受限补丁通道」与「无证据强改冲突保护」
                     if not is_placeholder and is_sealed and old_src and new_src and new_src != old_src:
-                        if self._can_apply_sealed_span_patch(
-                            meta, old_src, new_src, parent_hit_exact=parent_hit_exact
-                        ):
+                        can_patch = (
+                            (not was_source_confirmed and source_confirmed and parent_hit_exact)
+                            or self._can_apply_sealed_span_patch(
+                                meta, old_src, new_src, parent_hit_exact=parent_hit_exact
+                            )
+                        )
+                        if can_patch:
                             rev_rec = {
                                 "row": target_row,
                                 "delivery_id": did,
@@ -3546,13 +3716,13 @@ class Engine:
                             )
                             return None
 
-                    # 3) 未封口但已有锁定草稿或未封口终译发生实质修订（姓名/数字/否定等）：
+                    # 3) 未封口实质修订（姓名/数字/否定/边界改写，含在途未锁草稿）：
                     #    在行锁内原子递增 rev 与 revision_gen、清锁、构造不可变 caption_revision 并在原行原地重译。
                     if (
                         preapplied_rev is None
                         and not is_placeholder
                         and not is_sealed
-                        and (committed_len > 0 or has_final_tr)
+                        and (committed_len > 0 or has_final_tr or (self._fast_mt is not None and not is_prefix_version(old_src, new_src)))
                         and old_src
                         and new_src != old_src
                         and not is_prefix_version(old_src, new_src)
@@ -3611,11 +3781,22 @@ class Engine:
                     source_asr=source_asr,
                     link=link,
                     preapplied_revision=preapplied_rev,
+                    delivery_meta=meta,
                 )
                 self._record_delivery_row(did, target_row, meta=meta, link=link)
+                if pub and source_confirmed and meta.get("covered_preview"):
+                    preview_id, tail = meta["covered_preview"]
+                    active = self._active_seg()
+                    if active is None or active.id != preview_id:
+                        with self._fin_lock:
+                            entry = self._awaiting.get(preview_id)
+                        active = entry[0] if entry else None
+                    if active is not None and active.id != target_row and tail.startswith(active.text.strip()):
+                        self._retract_delivery_row(preview_id, meta, preview=tail)
                 return pub
         pub = self._publish_final(
             seg, text, end_t, now, cut=cut, audio=audio, source_asr=source_asr, link=link,
+            delivery_meta=meta,
         )
         if pub is not None:
             self._record_delivery_row(did, pub[0], meta=meta, link=link)
@@ -3623,6 +3804,23 @@ class Engine:
 
     def _finalize_async(
         self, seg: _Segment, end_t: float | None, keep_vad: bool, cut: bool = False
+    ) -> None:
+        if not hasattr(self._asr, "take_final_with_meta"):
+            return self._take_and_publish(seg, end_t, keep_vad, cut)
+        # 适配器出队后即可回调。先登记一个短期收件处，发布期间不持锁，
+        # 避免同步回调或网络线程早于父行登记，也不在音频线程等待云端。
+        with self._fin_lock:
+            self._taking_deliveries[seg.id] = []
+        try:
+            self._take_and_publish(seg, end_t, keep_vad, cut)
+        finally:
+            with self._fin_lock:
+                pending = self._taking_deliveries.pop(seg.id)
+        for callback in pending:
+            self._on_asr_final(seg.id, **callback)
+
+    def _take_and_publish(
+        self, seg: _Segment, end_t: float | None, keep_vad: bool, cut: bool
     ) -> None:
         """落句：主循环里只取件，一秒都不等。
 
@@ -3667,6 +3865,14 @@ class Engine:
             ep = final_meta.get("link_epoch")
             tid = final_meta.get("turn_id")
             self._note_active_server_turn(ep, tid)
+            # 队内替换沿用原交付号。首次出队直接交付修订后的正文。
+            # 异步修订始终走父行查找，未知父号不能借此新建一行。
+            if (
+                is_true and origin == "server_final" and final_meta.get("is_revision")
+                and final_meta.get("revised_in_queue") and final_meta.get("delivery_id") is not None
+                and final_meta["delivery_id"] == final_meta.get("parent_delivery_id")
+            ):
+                final_meta = dict(final_meta, is_revision=False, parent_delivery_id=None)
             if is_true:
                 self._apply_server_clock_reset(self._run_no, ep, tid, origin or "server_final", now)
                 effective_cut = False
@@ -3725,6 +3931,9 @@ class Engine:
 
         # final 还没回来。先用最后一个 partial 顶上，绝不能等
         with self._fin_lock:
+            if seg.id in self._retired_rows:
+                self._awaiting.pop(seg.id, None)
+                return
             self._awaiting.setdefault(seg.id, (seg, end_t or seg.t_last_audio or now, now))
             self._settled_awaiting.discard(seg.id)
         # Rumble's live text is already visible under this segment ID. Leave
@@ -3828,11 +4037,16 @@ class Engine:
         """
         now = time.perf_counter()
         with self._fin_lock:
+            pending = self._taking_deliveries.get(seg_id)
+            if pending is not None and meta is not None:
+                pending.append(dict(src=src, dst=dst, audio=audio, source_asr=source_asr,
+                                    link=link, meta=dict(meta)))
+                return
             entry = self._awaiting.get(seg_id)
         if entry is None:
             # 迟到同回合修订可能发生在该段已被 _sweep_awaiting 回收之后：
             # 若 meta 携带 parent_delivery_id 能映射到原行，仍原地对账而不丢弃或新建第二行。
-            if meta is not None and meta.get("is_revision"):
+            if meta is not None and (meta.get("is_revision") or meta.get("is_retract") or meta.get("is_confirm")):
                 parent_did = meta.get("parent_delivery_id")
                 mapped_row, _exact = self._lookup_delivery_row(
                     parent_did, meta=meta, link=link
@@ -3853,10 +4067,10 @@ class Engine:
                             str(meta.get("origin") or "server_final"),
                             now,
                         )
-                    if src:
+                    if src or meta.get("is_retract"):
                         self._handle_delivery_with_meta(
                             seg,
-                            src.strip(),
+                            (src or "").strip(),
                             end_t,
                             now,
                             audio=audio,
@@ -3888,10 +4102,10 @@ class Engine:
             self._emit(Event("retract", seg_id, "", meta={"run": self._run_no, "seg": seg_id, "reason": "empty_final"}))
             return
         pub = None
-        if src:
+        if src or (meta is not None and meta.get("is_retract")):
             pub = self._handle_delivery_with_meta(
                 seg,
-                src.strip(),
+                (src or "").strip(),
                 end_t,
                 now,
                 audio=audio,
@@ -3927,6 +4141,7 @@ class Engine:
         audio: FinalAudio | None = None,
         source_asr: object | None = None,
         link: int | None = None,
+        delivery_meta: dict | None = None,
     ) -> tuple[int, str, bool] | None:
         """落句。**中文走「按标点切行」，英文走原来的「行 = 连续句子流」。**
 
@@ -3947,7 +4162,7 @@ class Engine:
                 text = seg.joined_zh + text
             return self._publish_final_one(
                 seg, text, end_t, now, placeholder, cut, seg.id, independent=True,
-                source_asr=source_asr, link=link,
+                source_asr=source_asr, link=link, delivery_meta=delivery_meta,
             )
         if placeholder:
             return self._publish_final_one(
@@ -4182,6 +4397,7 @@ class Engine:
         source_asr: object | None = None,
         link: int | None = None,
         preapplied_revision: tuple[int, int, dict] | None = None,
+        delivery_meta: dict | None = None,
     ) -> tuple[int, str, bool] | None:
         # **同段确认检查、拼行、原文受理、确认登记放进同一个短临界区。**
         # 分开做的话，占位可以在"检查通过"之后、"拼行提交"之前被真定稿超车：
@@ -4266,8 +4482,30 @@ class Engine:
                     vid = self._src_vid_for(row_id, text)
                     row_rev_gen = int(cap_rev.get("generation") or 0)
                 else:
+                    origin_val = str(delivery_meta.get("origin") or "") if delivery_meta else ""
+                    eff_confirmed = (
+                        bool(delivery_meta.get("is_true_server_final", False))
+                        and origin_val not in ("soft_cut", "open_unconfirmed", "stop_placeholder")
+                        if delivery_meta is not None
+                        else True
+                    )
+                    eff_truncated = (
+                        bool(delivery_meta.get("truncated", False)) and not eff_confirmed
+                        if delivery_meta is not None
+                        else False
+                    )
+                    eff_inc_reason = (
+                        str(delivery_meta.get("incomplete_reason") or "") if eff_truncated else ""
+                    )
                     src_rev, status, snap = line.apply_source_snapshot(
-                        full, placeholder=placeholder, origin=seg_id, note_same_segment=True
+                        full,
+                        placeholder=placeholder,
+                        origin=seg_id,
+                        note_same_segment=True,
+                        source_confirmed=eff_confirmed,
+                        delivery_origin=origin_val,
+                        truncated=eff_truncated,
+                        incomplete_reason=eff_inc_reason,
                     )
                     if status == "empty":
                         return None
@@ -4335,6 +4573,25 @@ class Engine:
             meta["caption_revision"] = dict(cap_rev)
             if cap_rev.get("generation") is not None:
                 meta["generation"] = int(cap_rev["generation"])
+        if delivery_meta is not None:
+            dm_origin = str(delivery_meta.get("origin") or "")
+            dm_confirmed = (
+                bool(delivery_meta.get("is_true_server_final", False))
+                and dm_origin not in ("soft_cut", "open_unconfirmed", "stop_placeholder")
+            )
+            meta["origin"] = dm_origin
+            meta["is_true_server_final"] = dm_confirmed
+            meta["truncated"] = bool(delivery_meta.get("truncated", False)) and not dm_confirmed
+            if delivery_meta.get("turn_id") is not None:
+                meta["turn_id"] = delivery_meta.get("turn_id")
+            if delivery_meta.get("delivery_id") is not None:
+                meta["delivery_id"] = delivery_meta.get("delivery_id")
+            if delivery_meta.get("parent_delivery_id") is not None:
+                meta["parent_delivery_id"] = delivery_meta.get("parent_delivery_id")
+            if delivery_meta.get("source_span") is not None:
+                meta["source_span"] = delivery_meta.get("source_span")
+            if meta["truncated"] and delivery_meta.get("incomplete_reason"):
+                meta["incomplete_reason"] = str(delivery_meta.get("incomplete_reason"))
         # 帧时钟时间戳走旁路：基准脚本用「音频位置 0 的单调时间」把它换成音频位置，
         # 从而得到本行的开口/句尾。**不用 `dur_s`/`finalize_ms` 反推**——那两个字段
         # 一个取整、一个本身就在混算时钟，拿来当基准等于循环论证。
@@ -4652,6 +4909,8 @@ class Engine:
         if cur is not None and cur.id == row_id and sentence_state(cur.full) == STRONG:
             self._rows.close()
         line = self._book.get(row_id)
+        if not line.source_confirmed or line.placeholder:
+            return
         sealed_ok, snap = line.seal_snapshot()
         if not sealed_ok:
             return
@@ -5105,6 +5364,13 @@ class Engine:
             self._asr.notify_speech_end()
         self._tail_grace(seg)
         if getattr(self._asr, "keep_server_turn_open", False):
+            if seg.id in self._retired_rows and hasattr(self._asr, "open_interim_text"):
+                # 补静音期间旧尾段可能被吸收，随后又收到下一回合。仅接回新正文。
+                self._clear_seg(expected=seg)
+                fresh = self._asr.open_interim_text()
+                if fresh or self._asr.take_sentence_flag():
+                    seg = self._begin(seg.t_last_audio or now, now, onset_known=False)
+                    seg.text = fresh
             # 尾部静音可能一次触发多个 SDK 句段，逐条结算后再关闭当前段。
             while self._asr.take_sentence_flag():
                 self._roll(seg.t_last_audio or now, cut=True)
