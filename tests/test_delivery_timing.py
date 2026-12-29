@@ -89,6 +89,39 @@ def test_first_delivery_is_independent_of_take_order(provider, when, old, new, m
         assert [ev.text for ev in events if ev.kind == "final"] == [r["source"] for r in rows]
 
 
+@pytest.mark.parametrize("provider", ["gemini_transcribe", "qwen_cloud_asr"])
+def test_revised_prefix_updates_existing_rows_and_adds_tail_once(provider):
+    """用历史改口样本验证同回合的四行原位修订，两句新话只追加一次。"""
+    engine, _, events, send, take = _engine(provider, "zh")
+    original = [
+        "啊，我们都知道就是说A股它有每年都有很多交易的机会。",
+        "啊，所以呢我们说呃这个呃A股3800左右呢，我们会呃看到一个比较好的监察机会。",
+        "那这个这个主要还是讲的是交易交易型的机会吧。",
+        "呃呃主要这个时候就说这个整个情绪非常低迷，对吧？",
+    ]
+    revised = original.copy()
+    revised[1] = revised[1].replace("监察机会", "建仓的机会")
+    tail = "那我们之前有了一波从4300到3800的这么一个回调，大概500点左右。对，500点左右。"
+
+    # 逐步追加未完的第五句，让前四行在同回合正式稿到来前先交付。
+    for end in range(3, 19, 3):
+        send("".join(original) + tail[:end])
+        take()
+    before = engine._book.snapshot_lines()
+    assert [r["source"] for r in before] == original
+    old_ids = [r["row_id"] for r in before]
+
+    events.clear()
+    send("".join(revised) + tail, final=True)
+    take()
+    rows = engine._book.snapshot_lines()
+    assert [r["row_id"] for r in rows[:4]] == old_ids
+    assert [r["source"] for r in rows[:4]] == revised
+    assert "".join(r["source"] for r in rows[4:]) == tail
+    assert all(r["source_confirmed"] for r in rows)
+    assert "".join(ev.text for ev in events if ev.kind == "final" and ev.seg_id not in old_ids) == tail
+
+
 @pytest.mark.parametrize("op", ["is_revision", "is_confirm", "is_retract"])
 def test_wrong_turn_cannot_change_an_existing_row(op):
     e, q, events, send, take = _engine("gemini_transcribe")
