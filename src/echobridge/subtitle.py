@@ -644,6 +644,26 @@ def trim_fake_end(text: str) -> str:
 # ---------------------------------------------------------------- 行状态
 
 
+@dataclass(frozen=True)
+class LineSnapshot:
+    """行锁内一次取出的不可变行状态快照，供锁外事件分发，严禁解锁后回读 Line。"""
+
+    seg_id: int
+    source: str
+    confirmed_source: str
+    translation: str
+    rev: int
+    mt_rev: int
+    seq: int
+    revision_gen: int
+    sealed: bool
+    draft: bool
+    placeholder: bool
+    committed_len: int
+    src_seg: int
+    active_caption_revision: dict | None = None
+
+
 @dataclass
 class Line:
     """一条字幕行（一个 seg_id 的全部可见状态）。
@@ -661,6 +681,7 @@ class Line:
     mt_rev: int = -1        # 已接受译文对应的原文版本
     sealed: bool = False    # 已封口（云端不会再续写了）
     draft: bool = False     # 当前译文是不是草稿
+    committed_len: int = 0  # 顺句两区渲染已锁亮字长度（同文由灰转亮放行依据）
     placeholder: bool = False  # 原文是"先用 partial 顶上"的占位
     #: 最近一次**改写正文**的音频段号。真定稿与已确认正文同文时，靠它区分
     #: "同一段的重复下发"（不重发）与"下一段说了同样的话"（要纠正本段预览）。
@@ -668,11 +689,43 @@ class Line:
     #: 事件序号：同一行每发一次变更 +1，界面据此丢弃乱序
     seq: int = 0
     history: list[tuple[int, str]] = field(default_factory=list)
+    #: R7: 同行事实修订历史（保存旧原文/新原文/旧译文/修订元信息，便于双窗提示与审计追溯）
+    revision_history: list[dict] = field(default_factory=list)
+    #: R8: 行级修订代次与当前活跃修订授权快照（双窗消费前不可变）
+    revision_gen: int = 0
+    active_caption_revision: dict | None = None
     #: 行级短锁：只保护"改字段/读字段"，不跨翻译调用、不跨事件发送。
     #: 引擎线程与 SDK 回调都可能改同一行，没有它就做不到一致的上下文快照。
     _lock: threading.RLock = field(
         default_factory=threading.RLock, repr=False, compare=False
     )
+
+    def _snapshot_locked(self) -> LineSnapshot:
+        """调用方须已持有 `self._lock`。"""
+        return LineSnapshot(
+            seg_id=int(self.seg_id),
+            source=self.source,
+            confirmed_source=self.confirmed_source,
+            translation=self.translation,
+            rev=int(self.rev),
+            mt_rev=int(self.mt_rev),
+            seq=int(self.seq),
+            revision_gen=int(self.revision_gen),
+            sealed=bool(self.sealed),
+            draft=bool(self.draft),
+            placeholder=bool(self.placeholder),
+            committed_len=int(self.committed_len),
+            src_seg=int(self.src_seg),
+            active_caption_revision=(
+                dict(self.active_caption_revision)
+                if self.active_caption_revision is not None
+                else None
+            ),
+        )
+
+    def snapshot(self) -> LineSnapshot:
+        with self._lock:
+            return self._snapshot_locked()
 
     # -- 原文 ---------------------------------------------------------
     def apply_source(self, text: str, *, placeholder: bool = False) -> int | None:
@@ -706,10 +759,21 @@ class Line:
         后者是**真定稿**——它与上一段已确认的正文同文时，行级去重会返回
         改不动，但音频段仍要登记确认，界面也要收到一条纠正事件。
         """
+        return self.apply_source_snapshot(text, placeholder=placeholder, origin=origin)[:2]
+
+    def apply_source_snapshot(
+        self,
+        text: str,
+        *,
+        placeholder: bool = False,
+        origin: int | None = None,
+        note_same_segment: bool = False,
+    ) -> tuple[int | None, str, LineSnapshot]:
+        """在行锁内原子受理原文并返回不可变快照（含 `prev_src_seg` 判断所需的同段信息）。"""
         t = (text or "").strip()
         with self._lock:
             if not t:
-                return None, "empty"
+                return None, "empty", self._snapshot_locked()
             if t == self.source:
                 if self.placeholder and not placeholder:
                     # 原文状态确认：占位 → 真定稿
@@ -718,8 +782,11 @@ class Line:
                     if origin is not None:
                         self.src_seg = origin
                     self.seq += 1
-                    return self.rev, "confirmed"
-                return None, "same"
+                    return self.rev, "confirmed", self._snapshot_locked()
+                snap = self._snapshot_locked()
+                if note_same_segment and origin is not None and not placeholder and self.src_seg != origin:
+                    self.src_seg = origin
+                return None, "same", snap
             # 这里**不按"行已确认"拦占位**：一行可能由多个音频段拼成，
             # 下一段的正常占位必须能进来。迟到占位按**音频段**判，由
             # `_publish_final_one` 在改拼行状态之前拦（见引擎）。
@@ -740,7 +807,7 @@ class Line:
             self.history.append((self.rev, t))
             if len(self.history) > 4:
                 del self.history[0]
-            return self.rev, "ok"
+            return self.rev, "ok", self._snapshot_locked()
 
     def note_segment(self, seg_id: int) -> None:
         """记下「这个音频段已经与正文对过账」。
@@ -751,7 +818,241 @@ class Line:
         with self._lock:
             self.src_seg = seg_id
 
+    def apply_revision_source(
+        self,
+        text: str,
+        *,
+        run: int,
+        parent_delivery_id: int | None,
+        reason: str,
+        keep_target_len: int = 0,
+        origin: int | None = None,
+        rev_rec: dict | None = None,
+    ) -> tuple[int, int, int, dict] | None:
+        """在行锁内原子完成实质修订：解封、清锁、递增 rev 与 revision_gen 并返回不可变 caption_revision 快照。"""
+        t = (text or "").strip()
+        if not t:
+            return None
+        with self._lock:
+            from_rev = int(self.rev)
+            self.source = t
+            self.confirmed_source = t
+            self.placeholder = False
+            if origin is not None:
+                self.src_seg = origin
+            self.sealed = False
+            keep_len = max(0, int(keep_target_len))
+            self.committed_len = keep_len
+            self.rev += 1
+            self.revision_gen += 1
+            self.seq += 1
+            to_rev = int(self.rev)
+            gen = int(self.revision_gen)
+            cap_rev = {
+                "id": f"r{int(run)}-row{int(self.seg_id)}-v{from_rev}->{to_rev}-g{gen}",
+                "run": int(run),
+                "row_id": int(self.seg_id),
+                "from_rev": from_rev,
+                "to_rev": to_rev,
+                "parent_delivery_id": parent_delivery_id,
+                "generation": gen,
+                "reason": str(reason),
+                "keep_target_len": keep_len,
+            }
+            self.active_caption_revision = dict(cap_rev)
+            self.history.append((to_rev, t))
+            if len(self.history) > 4:
+                del self.history[0]
+            if rev_rec is not None:
+                rec_copy = dict(rev_rec)
+                rec_copy.setdefault("from_rev", from_rev)
+                rec_copy.setdefault("to_rev", to_rev)
+                rec_copy.setdefault("generation", gen)
+                rec_copy.setdefault("reason", str(reason))
+                rec_copy.setdefault("caption_revision", dict(cap_rev))
+                self.revision_history.append(rec_copy)
+            return to_rev, self.seq, gen, dict(cap_rev)
+
     # -- 译文 ---------------------------------------------------------
+    def try_accept_translation_snapshot(
+        self,
+        text: str,
+        src_rev: int | None = None,
+        *,
+        draft: bool,
+        source_text: str | None = None,
+        accept_prefix: bool = False,
+        preview_request: str | None = None,
+        require_exact_source: bool = False,
+        spoken_committed_len: int | None = None,
+        numeric_update: tuple | None = None,
+        check_locked_prefix: bool = False,
+        allow_revision_override: bool = False,
+        caption_revision: dict | None = None,
+        generation: int | None = None,
+        replace_draft: bool = False,
+    ) -> tuple[bool, str, int, int, int, dict | None, int, LineSnapshot, bool]:
+        """在行锁内原子受理译文并返回不可变快照及 `draft_replaced` 标志。
+
+        返回 `(ok, reason, cover_rev, seq, attach_rev, matched_caption_revision, revision_gen, snapshot, draft_replaced)`。
+        """
+        t = (text or "").strip()
+        with self._lock:
+            # `src_rev=None` = 调用方没给（识别器自带译文）：用**此刻**的原文版本
+            rev = self.rev if src_rev is None else int(src_rev)
+            # 受理时行的当前版本：前缀版本（rev 旧）靠它挂到最新正文上
+            attach = self.rev
+            row_gen = int(self.revision_gen)
+            if not t:
+                return False, "empty", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+            if require_exact_source and self.source.strip() != (source_text or "").strip():
+                return False, "stale_source", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+            # 核对显式或隐式修订授权（全在行锁内原子判定；绝不检查 reason 拼写）
+            matched_cap_rev: dict | None = None
+            active_cap = self.active_caption_revision
+            if caption_revision is not None:
+                if not isinstance(caption_revision, dict):
+                    return False, "invalid_caption_revision", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+                cap_row = caption_revision.get("row_id")
+                cap_to = caption_revision.get("to_rev")
+                cap_gen = caption_revision.get("generation")
+                if cap_row is not None and int(cap_row) != int(self.seg_id):
+                    return False, "stale_revision", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+                if cap_to is not None and (int(cap_to) != rev or int(cap_to) != self.rev):
+                    return False, "stale_revision", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+                if active_cap is not None:
+                    if (
+                        caption_revision.get("id") != active_cap.get("id")
+                        or int(cap_gen or 0) != int(active_cap.get("generation", 0))
+                        or int(cap_to if cap_to is not None else -1) != int(active_cap.get("to_rev", -2))
+                    ):
+                        return False, "stale_revision", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+                    matched_cap_rev = dict(active_cap)
+                else:
+                    matched_cap_rev = dict(caption_revision)
+            elif allow_revision_override and active_cap is not None:
+                if int(active_cap.get("to_rev", -1)) == rev == self.rev:
+                    if generation is None or int(generation) >= int(active_cap.get("generation", 0)):
+                        matched_cap_rev = dict(active_cap)
+            revision_authorized = bool(allow_revision_override or matched_cap_rev is not None)
+            # 普通草稿清除/整段替换：只允许在当前行尚无已确认终译时清除旧草稿锁，绝不覆盖已确认内容。
+            has_confirmed_final = bool(self.translation and not self.draft)
+            draft_replaced = bool(replace_draft and not has_confirmed_final)
+            # 草稿与终译都核对原文版本，原文续写时仍可受理有效前缀。
+            if source_text is not None and self.rev > rev and preview_request != "caption":
+                if draft and preview_request != "final":
+                    fresh = is_prefix_version(source_text, self.source)
+                else:
+                    fresh = (
+                        accept_prefix
+                        and is_prefix_version(source_text, self.source)
+                    ) or (self.source.strip() == (source_text or "").strip())
+                if not fresh:
+                    return False, "stale_source", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+            if draft and self.sealed and preview_request not in ("final", "caption"):
+                return False, "sealed_draft", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+            if (
+                draft
+                and preview_request != "caption"
+                and self.translation
+                and not self.draft
+                and (rev if preview_request else self.rev) <= self.mt_rev
+            ):
+                return False, "after_final_draft", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+            if rev < self.mt_rev and preview_request != "caption":
+                return False, "older_rev", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+            if (
+                check_locked_prefix
+                and self.committed_len > 0
+                and self.translation
+                and not revision_authorized
+                and not draft_replaced
+            ):
+                locked = self.translation[: self.committed_len]
+                if locked and not t.startswith(locked):
+                    return False, "locked_prefix_mismatch", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+            clen: int | None = None
+            if spoken_committed_len is not None:
+                try:
+                    clen = max(0, min(len(t), int(spoken_committed_len)))
+                except (TypeError, ValueError):
+                    clen = 0
+            committed_advanced = clen is not None and clen > self.committed_len
+            if (
+                t == self.translation
+                and draft == self.draft
+                and rev <= self.mt_rev
+                and not committed_advanced
+                and not revision_authorized
+                and not draft_replaced
+            ):
+                return False, "same_text", rev, self.seq, attach, None, row_gen, self._snapshot_locked(), False
+            # 流式切片只用于预览，完整响应才写入可导出的已受理译文。
+            if preview_request is None:
+                prev_t = self.translation
+                self.translation = t
+                self.draft = draft
+                self.mt_rev = max(self.mt_rev, rev)
+                if clen is not None:
+                    self.committed_len = clen
+                elif not draft:
+                    self.committed_len = len(t)
+                elif draft_replaced or t != prev_t:
+                    self.committed_len = 0
+            self.seq += 1
+            snap = self._snapshot_locked()
+            return (
+                True,
+                "ok",
+                rev,
+                self.seq,
+                attach,
+                dict(matched_cap_rev) if matched_cap_rev is not None else None,
+                row_gen,
+                snap,
+                draft_replaced,
+            )
+
+    def try_accept_translation_ex(
+        self,
+        text: str,
+        src_rev: int | None = None,
+        *,
+        draft: bool,
+        source_text: str | None = None,
+        accept_prefix: bool = False,
+        preview_request: str | None = None,
+        require_exact_source: bool = False,
+        spoken_committed_len: int | None = None,
+        numeric_update: tuple | None = None,
+        check_locked_prefix: bool = False,
+        allow_revision_override: bool = False,
+        caption_revision: dict | None = None,
+        generation: int | None = None,
+        replace_draft: bool = False,
+    ) -> tuple[bool, str, int, int, int, dict | None, int]:
+        """受理一条译文并在同一把行锁内返回版本/修订授权不可变快照。
+
+        返回 `(ok, reason, cover_rev, seq, attach_rev, matched_caption_revision, revision_gen)`。
+        """
+        ok, reason, rev, seq, attach, matched_cap_rev, row_gen, _snap, _rep = self.try_accept_translation_snapshot(
+            text,
+            src_rev,
+            draft=draft,
+            source_text=source_text,
+            accept_prefix=accept_prefix,
+            preview_request=preview_request,
+            require_exact_source=require_exact_source,
+            spoken_committed_len=spoken_committed_len,
+            numeric_update=numeric_update,
+            check_locked_prefix=check_locked_prefix,
+            allow_revision_override=allow_revision_override,
+            caption_revision=caption_revision,
+            generation=generation,
+            replace_draft=replace_draft,
+        )
+        return ok, reason, rev, seq, attach, matched_cap_rev, row_gen
+
     def try_accept_translation(
         self,
         text: str,
@@ -762,84 +1063,30 @@ class Line:
         accept_prefix: bool = False,
         preview_request: str | None = None,
         require_exact_source: bool = False,
+        spoken_committed_len: int | None = None,
+        numeric_update: tuple | None = None,
+        check_locked_prefix: bool = False,
+        allow_revision_override: bool = False,
+        caption_revision: dict | None = None,
+        generation: int | None = None,
     ) -> tuple[bool, str, int, int, int]:
-        """受理一条译文，**把版本核对与写入放在同一把行锁里**。
-
-        返回 `(是否受理, 原因, cover_rev, 事件序号, attach_rev)`：
-
-        * `cover_rev`：这条译文**实际覆盖**的原文版本（送译时那一版）；
-        * `attach_rev`：受理那一刻行的**当前**版本（这条译文挂在哪一版下）。
-          前缀版本被受理时 `cover_rev < attach_rev` —— 界面必须按 `attach_rev`
-          判迟到，否则"引擎受理、界面拒收"：译文永远上不了屏。
-        * `seq`：受理后的事件序号。
-
-        后三项必须在锁内取：`_emit` 可能被挂起，事件里带的版本/序号就是面板
-        拦截迟到旧译的唯一依据——受理之后再去读 `line.rev`/`line.seq`，读到的
-        可能已经是别人那一版（A 的并发反例）。
-
-        原来核对在引擎侧（先读 `line.rev` 比一遍，再调 `apply_translation`），
-        两步之间原文可以再长一版：核对通过、写入时已被取代的旧译文照样上屏
-        （A 的第二个并发反例）。这里把两件事合到同一个临界区。
-
-        原因码：`ok` / `empty` / `stale_source` / `sealed_draft` /
-        `after_final_draft` / `older_rev` / `same_text`。
-        """
-        t = (text or "").strip()
-        with self._lock:
-            # `src_rev=None` = 调用方没给（识别器自带译文）：用**此刻**的原文版本
-            rev = self.rev if src_rev is None else src_rev
-            # 受理时行的当前版本：前缀版本（rev 旧）靠它挂到最新正文上
-            attach = self.rev
-            if not t:
-                return False, "empty", rev, self.seq, attach
-            if require_exact_source and self.source.strip() != (source_text or "").strip():
-                return False, "stale_source", rev, self.seq, attach
-            # 草稿与终译都核对原文版本，原文续写时仍可受理有效前缀。
-            # **只否"被改写"的旧译，不否"只是变长"的前缀版本**——见
-            # `is_prefix_version`：严格相等会把整条译文流饿死。
-            # `accept_prefix` 按引擎开（`SubtitlePolicy.mt_accept_prefix`）：
-            # 行会持续变长的累积型引擎才需要，硬切封口的引擎维持严格核对。
-            if source_text is not None and self.rev > rev and preview_request != "caption":
-                # 草稿与终译同一套前缀判据：草稿本来就是这句话的前半截，
-                # 只要它仍是当前正文的前缀就还有效；原文被改写（不是续写）
-                # 就收回——否则屏幕上会出现"新正文 + 旧半句译文"。
-                if draft and preview_request != "final":
-                    fresh = is_prefix_version(source_text, self.source)
-                else:
-                    fresh = (
-                        accept_prefix
-                        and is_prefix_version(source_text, self.source)
-                    ) or (self.source.strip() == (source_text or "").strip())
-                if not fresh:
-                    return False, "stale_source", rev, self.seq, attach
-            if draft and self.sealed and preview_request not in ("final", "caption"):
-                return False, "sealed_draft", rev, self.seq, attach
-            # 已经有一条**终译**时，草稿一般不许盖回去（会把黑字改回灰字）。
-            # 但原文在那之后又长过（`rev > mt_rev`）就不一样：旧终译是半句的
-            # 译文，新草稿覆盖的是更长的那句，属于正常推进——不放开的话，
-            # 一行里只要落过一次终译，后面十几秒就再也没有"边说边译"。
-            if (
-                draft
-                and preview_request != "caption"
-                and self.translation
-                and not self.draft
-                and (rev if preview_request else self.rev) <= self.mt_rev
-            ):
-                return False, "after_final_draft", rev, self.seq, attach
-            if rev < self.mt_rev and preview_request != "caption":
-                return False, "older_rev", rev, self.seq, attach
-            # **同文去重只限同一原文版本**：`rev <= mt_rev` 时同文才是真重复。
-            # 新版（rev 更新）返回同文不算重复——原文只改标点时两版译文一字不差，
-            # 挡掉会让界面在升版清屏后**再也拿不回译文**（`mt_rev` 也停在旧版）。
-            if t == self.translation and draft == self.draft and rev <= self.mt_rev:
-                return False, "same_text", rev, self.seq, attach
-            # 流式切片只用于预览，完整响应才写入可导出的已受理译文。
-            if preview_request is None:
-                self.translation = t
-                self.draft = draft
-                self.mt_rev = max(self.mt_rev, rev)
-            self.seq += 1
-            return True, "ok", rev, self.seq, attach
+        """受理一条译文，**把版本核对与写入放在同一把行锁里**（向后兼容 5 元组返回）。"""
+        ok, reason, rev, seq, attach, _cap_rev, _row_gen = self.try_accept_translation_ex(
+            text,
+            src_rev,
+            draft=draft,
+            source_text=source_text,
+            accept_prefix=accept_prefix,
+            preview_request=preview_request,
+            require_exact_source=require_exact_source,
+            spoken_committed_len=spoken_committed_len,
+            numeric_update=numeric_update,
+            check_locked_prefix=check_locked_prefix,
+            allow_revision_override=allow_revision_override,
+            caption_revision=caption_revision,
+            generation=generation,
+        )
+        return ok, reason, rev, seq, attach
 
     def apply_translation(self, text: str, src_rev: int, *, draft: bool) -> bool:
         """受理一条译文（布尔版，给不关心原因码的调用方）。
@@ -858,12 +1105,16 @@ class Line:
     # -- 封口 ---------------------------------------------------------
     def seal(self) -> bool:
         """封口。只能成功一次——重复封口不产生事件。"""
+        return self.seal_snapshot()[0]
+
+    def seal_snapshot(self) -> tuple[bool, LineSnapshot]:
+        """在行锁内封口并返回不可变快照。"""
         with self._lock:
             if self.sealed:
-                return False
+                return False, self._snapshot_locked()
             self.sealed = True
             self.seq += 1
-            return True
+            return True, self._snapshot_locked()
 
     # -- 查询 ---------------------------------------------------------
     @property
@@ -895,6 +1146,39 @@ class LineBook:
 
     def find(self, seg_id: int) -> Line | None:
         return self._lines.get(seg_id)
+
+    def remove(self, seg_id: int) -> Line | None:
+        """移除已撤回行，确保被撤回的内容永不进入上下文历史。"""
+        with self._lock:
+            return self._lines.pop(seg_id, None)
+
+    def snapshot_lines(self) -> list[dict]:
+        """在锁内导出全部行的不可变状态快照，供停机结案逐行核对。"""
+        with self._lock:
+            items = list(self._lines.items())
+        out: list[dict] = []
+        for row_id, line in items:
+            with line._lock:
+                out.append(
+                    {
+                        "row_id": int(row_id),
+                        "source": line.source,
+                        "confirmed_source": line.confirmed_source,
+                        "translation": line.translation,
+                        "rev": int(line.rev),
+                        "mt_rev": int(line.mt_rev),
+                        "sealed": bool(line.sealed),
+                        "draft": bool(line.draft),
+                        "placeholder": bool(line.placeholder),
+                        "revision_gen": int(line.revision_gen),
+                        "active_caption_revision": (
+                            dict(line.active_caption_revision)
+                            if line.active_caption_revision is not None
+                            else None
+                        ),
+                    }
+                )
+        return out
 
     def context_entries(self) -> list[tuple[int, str, str, int, int, bool]]:
         """给 MT 上下文用的只读快照：(行号, 原文, 译文, mt_rev, rev, 是否草稿)。
@@ -1211,9 +1495,11 @@ class RowAssembler:
 
         # **内容一个字没变的重复下发**。VAD 在一句话中间切了两段（停顿只有 0.3 秒），
         # 而云端那段还没产出新 final：第二段拿 seg.text 占位，文本正好是上一行的原文。
-        # `extends` 只认"更长"，长度相等就判 False，于是被当成新句子另起一行——
-        # 屏幕上就是同一段话从头再出现一遍（03 截图里那 3 组块）。
+        # 但若上一行已真定稿收口（closed 且有 confirmed_full），新的独立正式发言（final=True）
+        # 即使文本相同也是强调性重复说两遍，必须另起一行保留两次。
         if _skeleton(view) == _skeleton(row.full):
+            if final and row.closed and row.confirmed_full and seg_id != row.seg_id:
+                return self._start_new(seg_id, text, now, link=link_id)
             row.seg_id = seg_id
             row.tail_from = 0
             # 同一整行的重发：本段没有新增内容，已有分段边界不能丢，
@@ -1574,6 +1860,60 @@ class RowAssembler:
             row.confirmed_parts = list(row.parts)
             row.confirmed_tail_from = row.tail_from
         return row.id, row.full, closed
+
+    def reconcile_confirmed(
+        self,
+        spans: list[tuple[int, str]],
+        *,
+        link: int | None = None,
+    ) -> list[dict]:
+        """正式边界到达时对照已确认片段重组行归属（先在引擎内调整，再按序输出撤回与更新）。
+
+        - 与变化不相交、原文完全未变的已确认行原封不动保留（action="keep"）；
+        - 仅由本次重分段覆盖却无新来源的旧预览行输出 action="retract"（排在更新之前）；
+        - 变化相交或新增的正式片段输出 action="update" / "create"，绝不按比例拆译文。
+        """
+        link_id = self._link if link is None else int(link)
+        actions: list[dict] = []
+        valid_spans = [(int(sid), (txt or "").strip()) for sid, txt in spans if (txt or "").strip()]
+        valid_sids = {sid for sid, _ in valid_spans}
+
+        # 1) 找出仅属于已失联旧预译且未确认的行 -> 优先撤回
+        cur = self._row
+        chain: list[Row] = []
+        while cur is not None:
+            chain.append(cur)
+            cur = cur.prev
+        for r in chain:
+            if r.link != link_id or r.confirmed_full:
+                continue
+            if r.owners and r.owners.isdisjoint(valid_sids):
+                retracted_id = self.retract(r.seg_id)
+                if retracted_id is not None:
+                    actions.append({"action": "retract", "row_id": retracted_id, "seg_id": r.seg_id})
+
+        # 2) 按正式片段顺序逐段对账：原封不动保留，变化相交的更新或新建
+        for sid, txt in valid_spans:
+            existing_rid = self._seg_row.get(sid)
+            existing_row = self._find_row(existing_rid) if existing_rid is not None else None
+            if (
+                existing_row is not None
+                and existing_row.link == link_id
+                and existing_row.confirmed_full
+                and existing_row.confirmed_full.strip() == txt
+            ):
+                actions.append({"action": "keep", "row_id": existing_row.id, "seg_id": sid, "text": txt})
+                continue
+            had_existing = existing_row is not None and existing_row.link == link_id
+            rid, full, closed = self.commit(sid, txt, cut=True, link=link_id, confirmed=True)
+            actions.append({
+                "action": "update" if had_existing else "create",
+                "row_id": rid,
+                "seg_id": sid,
+                "text": full,
+                "closed": closed,
+            })
+        return actions
 
     def close(self) -> None:
         """外部要求收口（例如长时间没新段、或用户停止）。"""

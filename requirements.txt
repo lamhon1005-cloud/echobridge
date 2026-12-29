@@ -9,3 +9,4 @@ websocket-client>=1.8
 azure-cognitiveservices-speech>=1.53
 google-auth>=2.30
 google-cloud-speech>=2.30
+h2>=4.1

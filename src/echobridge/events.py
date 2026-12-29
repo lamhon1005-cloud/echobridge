@@ -38,7 +38,7 @@ class SegmentTiming:
     """一句话的完整时间戳，用来算延迟预算是否达标。"""
 
     seg_id: int
-    t_onset: float = 0.0        # 开口时刻（已按 preroll 回溯）
+    t_onset: float = 0.0        # 可信开口时刻（已按 preroll 回溯）；onset_known=False 时为 0.0（未知）
     t_speech_end: float = 0.0   # 静音开始时刻
     t_first_partial: float = 0.0
     t_first_draft_mt: float = 0.0   # 第一句「草稿译文」出现的时刻——同传的真实体验指标
@@ -48,10 +48,17 @@ class SegmentTiming:
     chars: int = 0
     text: str = ""
     translation: str = ""
+    onset_known: bool = True    # 开口时间是否来自可信语音边界或人工标注；False 表示未知，禁止拿建行时刻冒充
+    t_audio_frame: float = 0.0  # 独立保存建行/首次音频帧的单调时刻
+    row_id: int = 0
+    rev: int = 0
+    settled_count: int = 0
+    metric_recorded_rev: int = -1
+    last_status: str = ""
 
     def snapshot(self) -> dict[str, float]:
         out: dict[str, float] = {}
-        if self.t_first_partial and self.t_onset:
+        if self.t_first_partial and self.onset_known and self.t_onset:
             out["首字_ms"] = (self.t_first_partial - self.t_onset) * 1000
         if self.t_final and self.t_speech_end:
             out["落句_ms"] = (self.t_final - self.t_speech_end) * 1000
@@ -69,6 +76,6 @@ class SegmentTiming:
             out["可见_ms"] = (self.t_translation - self.t_speech_end) * 1000
         # 同传专属：开口 → 译文第一次出现在屏幕上。这个数比「可见_ms」小得多，
         # 它才是"观众觉得跟不跟得上"的判断依据。
-        if self.t_first_draft_mt and self.t_onset:
+        if self.t_first_draft_mt and self.onset_known and self.t_onset:
             out["译文首字_ms"] = (self.t_first_draft_mt - self.t_onset) * 1000
         return {k: round(v, 1) for k, v in out.items()}

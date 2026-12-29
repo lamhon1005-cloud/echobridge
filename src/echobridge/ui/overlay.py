@@ -46,10 +46,11 @@ from ..subtitle import caption_unit_sentences, extends, is_prefix_version, live_
 from .caption import (
     SpokenCaptions,
     CaptionPart, DraftHandoff, PairedCaptions, RowCaption, LocalMtPreviews, caption_target,
+    chunk_committed_lengths, display_safe_text, keep_interrupted_caption,
     exact_caption_targets, final_caption_layout, local_caption_groups, short_caption, store_caption, translation_fits,
     uses_local_mt,
 )
-from .event_order import RowOrderGuard
+from .event_order import RowOrderGuard, make_event_decision, meta_int
 from .highlight_label import HighlightLabel, spans_for_text
 from .icon_library import ui_icon
 from .motion import MOTION_MS
@@ -253,11 +254,20 @@ def auto_rows(avail: int, font_px: int, gap: int) -> int:
 
 
 class SubtitleRow(QWidget):
+    #: 已锁亮字之后、尚未定稿的灰字尾区颜色
+    _DST_TAIL_COLOR = "#9FB0C8"
+
     def __init__(self, width: int, font_px: int = 30, seg_id: int = 0) -> None:
         super().__init__()
         self.seg_id = seg_id
         self.group_key: tuple[int, int, int] | None = None
         self.caption = ("", False, "", False)
+        #: 本块正文在整行已锁亮字中的偏移（None = 未提供/对不上，走旧样式）
+        self.target_committed: int | None = None
+        self._dst_committed_len: int | None = None
+        self._dst_is_draft: bool = False
+        self._mt_error_state: str = ""
+        self._term_spans: tuple = ()
         self.elided_height: int | None = None
         self.translation_shown_at: float | None = None
         self.final_painted_at: float | None = None
@@ -266,6 +276,7 @@ class SubtitleRow(QWidget):
         #: 无条件 setFixedHeight 会让整条字幕条抖（"字词上下跳"的一半原因）。
         self._fit_key: tuple | None = None
         self._font_key: tuple = ()
+        self._render_key: tuple | None = None
         #: 窗口缩放后没重排（隐藏行不参与屏幕绘制，滚回来看时再排一次）。
         self.stale = False
         lay = QVBoxLayout(self)
@@ -362,8 +373,11 @@ class SubtitleRow(QWidget):
 
     def set_source(self, text: str, draft: bool = False, visible: bool = True) -> None:
         # 文本始终存着：关掉"显示原文"只是隐藏，重新打开时不用等下一句才回来
-        self.src.setText(text)
-        self.src.setVisible(visible and bool(text))
+        if self.src.text() != text:
+            self.src.setText(text)
+        vis = visible and bool(text)
+        if self.src.isVisible() != vis:
+            self.src.setVisible(vis)
         # 占位（云端真 final 还没回来）压暗一档：随后会被原文改写，
         # 用同样亮度会让人误以为已经定稿了
         name = "srcDraft" if draft else "src"
@@ -375,14 +389,87 @@ class SubtitleRow(QWidget):
     def set_source_visible(self, on: bool) -> None:
         self.src.setVisible(on and bool(self.src.text()))
 
-    def set_target(self, text: str, draft: bool = False) -> None:
-        self.dst.setText(text)
-        self.dst.setVisible(bool(text))
-        name = "dstDraft" if draft else "dst"
+    def paint_span_state(self) -> dict:
+        """返回本块精确的亮灰区间与终稿样式态（绝不把亮前缀+灰尾或报错行误算为整行终稿）。"""
+        txt = self.dst.text()
+        n = len(txt)
+        if n == 0 or self.dst.objectName() == "dstDraft":
+            bright = 0
+        elif self._dst_committed_len is not None:
+            bright = max(0, min(n, int(self._dst_committed_len)))
+        else:
+            bright = n
+        gray = max(0, n - bright)
+        is_final_style = bool(
+            n > 0
+            and not self._dst_is_draft
+            and not self._mt_error_state
+            and self.dst.objectName() == "dst"
+            and gray == 0
+        )
+        return {
+            "text": txt,
+            "bright_len": bright,
+            "gray_len": gray,
+            "committed_len": int(self._dst_committed_len) if self._dst_committed_len is not None else (n if not self._dst_is_draft else 0),
+            "is_draft": bool(self._dst_is_draft),
+            "error_state": self._mt_error_state,
+            "is_final_style": is_final_style,
+        }
+
+    def set_target(
+        self, text: str, draft: bool = False, *, committed_len: int | None = None, error_state: str = ""
+    ) -> None:
+        if committed_len is None:
+            clen = None
+            name = "dstDraft" if (draft or error_state) else "dst"
+        else:
+            try:
+                clen = max(0, min(len(text), int(committed_len)))
+            except (TypeError, ValueError):
+                clen = 0
+            if clen <= 0:
+                name = "dstDraft"
+            else:
+                name = "dst"
+        vis = bool(text)
+        if (
+            self.dst.text() == text
+            and self.dst.objectName() == name
+            and self._dst_committed_len == clen
+            and self._dst_is_draft == bool(draft)
+            and self._mt_error_state == str(error_state or "")
+            and self.dst.isVisible() == vis
+        ):
+            return
+        if self.dst.text() != text:
+            self.dst.setText(text)
+        if self.dst.isVisible() != vis:
+            self.dst.setVisible(vis)
+        self._dst_committed_len = clen
+        self._dst_is_draft = bool(draft)
+        self._mt_error_state = str(error_state or "")
         if self.dst.objectName() != name:
             self.dst.setObjectName(name)
             self.dst.style().unpolish(self.dst)
             self.dst.style().polish(self.dst)
+        self._apply_dst_highlights()
+        self.dst.update()
+
+    def set_dst_term_spans(self, spans) -> None:
+        """更新当前行的术语高亮 spans，并与亮字锁定后的灰字尾区合并重绘。"""
+        self._term_spans = tuple(spans or ())
+        self._apply_dst_highlights()
+
+    def _apply_dst_highlights(self) -> None:
+        text = self.dst.text()
+        merged: list[tuple[int, int, str, bool, int, bool]] = []
+        clen = self._dst_committed_len
+        if clen is not None and 0 < clen < len(text):
+            # 尾区灰字在前、术语高亮在后：setFormats 后者覆盖前者，灰字上的术语仍清晰。
+            merged.append((clen, len(text) - clen, self._DST_TAIL_COLOR, False, 100, False))
+        merged.extend(self._term_spans)
+        self.dst.set_highlights(tuple(merged))
 
 
 class Overlay(QWidget):
@@ -410,6 +497,20 @@ class Overlay(QWidget):
         self._src_raw: dict[int, tuple[str, bool]] = {}
         self._spoken = SpokenCaptions(enabled=uses_spoken_reading_groups(self.cfg))
         self._dst_raw: dict[int, tuple[str, bool]] = {}
+        #: 已锁亮字的字符数（亮字锁 + 灰字尾两区渲染；缺省即旧版整串样式）
+        self._dst_committed: dict[int, int] = {}
+        self._row_mt_error: dict[int, tuple[str, int | None]] = {}
+        self._row_mt_error_reason: dict[int, str] = {}
+        self._last_event_decision: dict = make_event_decision(accepted=False, reject_reason="", run=None, row_id=0)
+        self._row_last_decision: dict[int, dict] = {}
+        self._render_stats: dict[str, int] = {
+            "render_calls": 0,
+            "render_skips": 0,
+            "wrap_hits": 0,
+            "wrap_misses": 0,
+            "measure_hits": 0,
+            "measure_misses": 0,
+        }
         self._dst_source: dict[int, str] = {}
         self._azure_evidence: dict[int, AzureSentenceEvidence] = {}
         self._dst_parts: dict[int, dict[int, CaptionPart]] = {}
@@ -417,11 +518,11 @@ class Overlay(QWidget):
         self._closed_stream = 0
         self._retired_through = -1
         # 逐字 partial 每秒 20 次；字幕条只有几行，重排一次也要量字宽。
-        # 攒 50ms 合并成一次，视觉上反而更稳（不会一行字左右抖）。
+        # 攒 24ms 合并成一次，视觉上反而更稳（不会一行字左右抖）。
         self._dirty: set[int] = set()
         self._dirty_timer = QTimer(self)
         self._dirty_timer.setSingleShot(True)
-        self._dirty_timer.setInterval(50)
+        self._dirty_timer.setInterval(24)
         self._dirty_timer.timeout.connect(self._flush_dirty)
         self._draft_handoff = DraftHandoff(self)
         self._pairs = PairedCaptions()
@@ -432,6 +533,10 @@ class Overlay(QWidget):
         self._target_positions: dict[SubtitleRow, int] = {}
         self._visible_ids: set[int] = set()         # 当前真正显示的块
         self._shown = 0                              # 显示几块（高度不够时会减）
+        self._measure_cache: dict[tuple[str, int, bool], tuple[QFontMetrics, object]] = {}
+        self._wrap_cache: dict[tuple, str] = {}
+        self._btn_layout_key: tuple | None = None
+        self._urgent_flush_count = 0
         self.active_id: int | None = None
         # 固定视口里共用一条滚动轨道，任意一句都只绘制一份。
         self._wipe_anim: QVariantAnimation | None = None
@@ -585,6 +690,23 @@ class Overlay(QWidget):
         self._place_btns()
         self._sync_metrics()
         self._place()
+        if uses_gemini_zh_audit(self.cfg) or uses_reading_first_mai_zh(self.cfg):
+            self._prewarm_zh_word_boundaries()
+
+    @staticmethod
+    def _prewarm_zh_word_boundaries() -> None:
+        """预热系统 ICU 中文分词（首次 ctypes 加载 icu.dll 约 15–25ms）。
+
+        zh→en 直通路径的首条 urgent 译文带 `spoken_committed_len`，写入时该行会被
+        `SpokenCaptions.accept` 记入，随后 `_render_row` 折原文走 `han_words=True` →
+        `word_boundaries`。不预热的话这段冷启动会算进第一行首绘（round3 实测首行
+        17–28ms，其余行 1–6ms），把整组 Max 顶到 25ms 红线之上。
+        """
+        try:
+            from ..asr.zh_boundary import word_boundaries
+            word_boundaries("预热")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ 工具栏
     def _toolbar(self) -> list[QPushButton]:
@@ -631,7 +753,11 @@ class Overlay(QWidget):
         btns = self._toolbar()
         if not btns:
             return
-        avail = max(60, self.width() - 16)
+        w = self.width()
+        btn_key = (w, self._btn_level, tuple((id(b), b.text(), b.width()) for b in btns))
+        if self._btn_layout_key == btn_key:
+            return
+        avail = max(60, w - 16)
         for level in (0, 1, 2):
             if level != self._btn_level:
                 self._btn_level = level
@@ -639,11 +765,14 @@ class Overlay(QWidget):
             total = sum(b.width() for b in btns) + 8 * (len(btns) - 1)
             if total <= avail or level == 2:
                 break
-        x = max(4, self.width() - 12)
+        x = max(4, w - 12)
         for button in btns:
             x -= button.width()
-            button.move(max(4, x), 8)
+            nx = max(4, x)
+            if button.x() != nx or button.y() != 8:
+                button.move(nx, 8)
             x -= 8
+        self._btn_layout_key = (w, self._btn_level, tuple((id(b), b.text(), b.width()) for b in btns))
 
     def _mode_menu(self, parent: QMenu | None = None) -> QMenu:
         menu = QMenu(parent or self)
@@ -780,6 +909,13 @@ class Overlay(QWidget):
         self._finish_wipe()
         self._close_mode_menu()
         super().closeEvent(e)
+
+    def showEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
+        super().showEvent(e)
+        if getattr(self, "_dirty", None):
+            self._flush_dirty()
+        if getattr(self, "_blocks", None):
+            self._flush_layout(urgent=True)
 
     def hideEvent(self, e) -> None:  # noqa: N802 (Qt 命名)
         self._finish_wipe()
@@ -939,6 +1075,7 @@ class Overlay(QWidget):
             uses_local_mt(self.cfg) or uses_reading_first_mai_zh(self.cfg)
         ) and self._review_anchor is None
         spoken_live = self._uses_spoken_layout(rows) and self._review_anchor is None
+        direct_live = uses_direct_turn_interp(self.cfg) and self._review_anchor is None
         if local_live and len(rows) == 2 and not rows[-1].src.isHidden():
             # Leave room for the newest source to wrap once. Consume that space
             # before moving its translation, even at the upper edge of the window.
@@ -951,7 +1088,7 @@ class Overlay(QWidget):
                 reserve = min(reserve, self._target_positions[latest] - first_line)
             gap += max(0, reserve)
             total += max(0, reserve)
-        if spoken_live:
+        if spoken_live or direct_live:
             # 窗口有余量时固定顶部基线，不随总高度反复居中，避免已读译文上下漂移。
             top = self._top_floor(rect)
         else:
@@ -1128,10 +1265,15 @@ class Overlay(QWidget):
             row.deleteLater()
         self._blocks.clear()
         self._flat.clear()
-        self._order = RowOrderGuard()
+        self._order.reset()
         self._src_raw.clear()
         self._spoken.clear()
         self._dst_raw.clear()
+        self._dst_committed.clear()
+        self._row_mt_error.clear()
+        self._row_mt_error_reason.clear()
+        self._row_last_decision.clear()
+        self._last_event_decision = make_event_decision(accepted=False, reject_reason="", run=None, row_id=0)
         self._dst_source.clear()
         self._azure_evidence.clear()
         self._dst_parts.clear()
@@ -1206,13 +1348,15 @@ class Overlay(QWidget):
 
     def _apply_row_highlights(self, row: SubtitleRow) -> None:
         if self.cfg.mode == "terms" or not self._inline_terms_enabled():
-            row.src.set_highlights(())
-            row.dst.set_highlights(())
+            if row.src.highlights():
+                row.src.set_highlights(())
+            if row._term_spans:
+                row.set_dst_term_spans(())
             return
         items = list(self._row_terms.get(row.seg_id, {}).values())
         terms = self.cfg.terms
         row.src.set_highlights(spans_for_text(row.src.text(), items, "src", terms))
-        row.dst.set_highlights(spans_for_text(row.dst.text(), items, "dst", terms))
+        row.set_dst_term_spans(spans_for_text(row.dst.text(), items, "dst", terms))
 
     def _apply_terms_event(self, ev: Event) -> None:
         seg_id = ev.seg_id
@@ -1302,10 +1446,15 @@ class Overlay(QWidget):
             row.deleteLater()
         self._blocks.clear()
         self._flat.clear()
-        self._order = RowOrderGuard()
+        self._order.reset()
         self._src_raw.clear()
         self._spoken.clear()
         self._dst_raw.clear()
+        self._dst_committed.clear()
+        self._row_mt_error.clear()
+        self._row_mt_error_reason.clear()
+        self._row_last_decision.clear()
+        self._last_event_decision = make_event_decision(accepted=False, reject_reason="", run=None, row_id=0)
         self._dst_source.clear()
         self._azure_evidence.clear()
         self._dst_parts.clear()
@@ -1319,6 +1468,96 @@ class Overlay(QWidget):
         for seg_id in sorted(self._row_terms):
             self._render_terms_seg(seg_id)
 
+    @property
+    def last_event_decision(self) -> dict:
+        return dict(self._last_event_decision)
+
+    def _record_decision(
+        self,
+        ev: Event,
+        *,
+        accepted: bool,
+        reject_reason: str = "",
+        revision_id: str = "",
+    ) -> None:
+        meta = ev.meta or {}
+        run = meta_int(meta, "run")
+        if run is None:
+            run = self._order.run_no
+        gen = meta_int(meta, "generation")
+        if gen is None:
+            gen = self._order.row_gen.get(ev.seg_id)
+        decision = make_event_decision(
+            accepted=accepted,
+            reject_reason=reject_reason,
+            run=run,
+            row_id=ev.seg_id,
+            kind=ev.kind,
+            src_rev=self._order.src_rev.get(ev.seg_id),
+            dst_rev=self._order.dst_src_rev.get(ev.seg_id),
+            generation=gen,
+            revision_id=revision_id,
+        )
+        self._last_event_decision = decision
+        if ev.seg_id:
+            self._row_last_decision[ev.seg_id] = decision
+
+    def _row_visible_state(self, row_id: int) -> str:
+        if not self.isVisible():
+            return "hidden"
+        rows = self._blocks.get(row_id)
+        if not rows:
+            return "offscreen"
+        view_rect = self.view.rect()
+        any_visible = False
+        any_clipped = False
+        for row in rows:
+            if id(row) not in self._visible_ids or not row.isVisible():
+                continue
+            any_visible = True
+            rect = row.geometry()
+            if (
+                row.elided_height is not None
+                or rect.top() < view_rect.top()
+                or rect.bottom() > view_rect.bottom()
+            ):
+                any_clipped = True
+        if not any_visible:
+            return "offscreen"
+        return "clipped" if any_clipped else "visible"
+
+    def row_state_snapshot(self, row_id: int) -> dict:
+        """返回结构化只读行状态快照（供 F/G 直接核对，不从颜色推测）。"""
+        row = int(row_id)
+        src_text = self._src_raw.get(row, ("", False))[0]
+        dst_entry = self._dst_raw.get(row)
+        dst_text = dst_entry[0] if dst_entry is not None else ""
+        err_state = self._row_mt_error.get(row, ("", None))[0]
+        is_draft = bool(dst_entry[1]) if dst_entry is not None else bool(err_state)
+        err_reason = self._row_mt_error_reason.get(row, "")
+        if row in self._dst_committed:
+            committed_len = int(self._dst_committed[row])
+        elif dst_entry is not None and not is_draft and not err_state:
+            committed_len = len(dst_text)
+        else:
+            committed_len = 0
+        dec = self._row_last_decision.get(row) or self._last_event_decision
+        return {
+            "accepted": bool(dec.get("accepted", False)),
+            "reject_reason": str(dec.get("reject_reason", "")),
+            "run": self._order.run_no,
+            "row_id": row,
+            "src_rev": self._order.src_rev.get(row),
+            "dst_rev": self._order.dst_src_rev.get(row),
+            "source": src_text,
+            "translation": dst_text,
+            "is_draft": is_draft,
+            "committed_len": committed_len,
+            "error_state": err_state,
+            "error_reason": err_reason,
+            "visible_state": self._row_visible_state(row),
+        }
+
     def apply_event(self, ev: Event) -> None:
         if self.cfg.mode == "terms":
             if ev.kind == "terms":
@@ -1327,7 +1566,7 @@ class Overlay(QWidget):
         if ev.kind == "terms":
             self._apply_terms_event(ev)
             return
-        if (self._wipe_busy and not uses_direct_turn_interp(self.cfg)
+        if (self._wipe_busy
                 and (uses_gemini_zh_audit(self.cfg) or uses_spoken_reading_groups(self.cfg))
                 and ("spoken_source" in ev.meta or "spoken_breaks" in ev.meta)):
             self._catch_up_wipe()
@@ -1339,18 +1578,23 @@ class Overlay(QWidget):
         if ev.kind in ("partial", "final"):
             # 空文本不清屏：识别器偶尔回一包空结果，清掉会把已经显示的字抹了
             if not ev.text.strip():
+                self._record_decision(ev, accepted=False, reject_reason="empty_source")
                 return
-            if ev.seg_id not in self._src_raw:
+            is_new_row = ev.seg_id not in self._src_raw
+            if is_new_row:
                 # 引擎的行号单调分配。已经移出历史窗口的行不再回到直播尾部。
                 if ev.seg_id <= self._retired_through or (
                     self.active_id is not None and ev.seg_id < self.active_id
                 ):
+                    self._record_decision(ev, accepted=False, reject_reason="retired_row")
                     return
-                self.active_id = ev.seg_id
-            # **迟到旧原文不许回退显示**：与主面板同一份判据，
-            # 否则主面板拦住了、悬浮字幕条照样把旧正文挂到新译文上。
-            if self._order.stale_source(ev.seg_id, ev.meta):
+            # **先全量纯校验，再改状态**：与主面板共用同一套场次/版本/代次/修订判据。
+            src_ok, src_reject, cap = self._order.validate_source(ev.seg_id, ev.kind, ev.meta)
+            if not src_ok:
+                self._record_decision(ev, accepted=False, reject_reason=src_reject)
                 return
+            if is_new_row:
+                self.active_id = ev.seg_id
             prev_src = self._src_raw.get(ev.seg_id, ("", False))[0]
             cur_dst = self._dst_raw.get(ev.seg_id)
             audited_zh = uses_caption_zh_audit(self.cfg)
@@ -1358,6 +1602,44 @@ class Overlay(QWidget):
             spoken_mode = uses_spoken_reading_groups(self.cfg)
             self._spoken.set_enabled(spoken_mode)
             spoken_row = self._is_spoken_row(ev.seg_id) or (spoken_mode and "spoken_source" in ev.meta)
+            if cap is not None:
+                # 合法事实修订：先停旧动画避免旧克隆回画，再立即撤下 keep_target_len 之后的矛盾旧译。
+                if self._wipe_busy:
+                    self._finish_wipe()
+                keep_len = int(cap["keep_target_len"])
+                self._draft_handoff.drop(ev.seg_id)
+                self._local_previews.drop(ev.seg_id)
+                self._dst_parts.pop(ev.seg_id, None)
+                self._row_mt_error.pop(ev.seg_id, None)
+                self._row_mt_error_reason.pop(ev.seg_id, None)
+                if self._stream_preview is not None and self._stream_preview.seg_id == ev.seg_id:
+                    self._stream_preview = None
+                self._sealed.discard(ev.seg_id)
+                if keep_len > 0 and cur_dst is not None and cur_dst[0]:
+                    kept = cur_dst[0][:keep_len]
+                    self._dst_raw[ev.seg_id] = (kept, True)
+                    self._dst_committed[ev.seg_id] = len(kept)
+                    self._spoken.revoke_for_revision(ev.seg_id, len(kept))
+                else:
+                    self._dst_raw.pop(ev.seg_id, None)
+                    self._dst_committed.pop(ev.seg_id, None)
+                    self._dst_source.pop(ev.seg_id, None)
+                    self._spoken.revoke_for_revision(ev.seg_id, 0)
+                self._spoken.note_source(ev, enabled=spoken_mode)
+                self._src_raw[ev.seg_id] = (
+                    ev.meta.get("spoken_source") or ev.text,
+                    False,
+                )
+                self._order.note_source(ev.seg_id, ev.meta, prev_text=prev_src, new_text=ev.text)
+                self._order.note_revision_source(ev.seg_id, cap)
+                self._order.note_run_and_gen(ev.seg_id, ev.meta)
+                other = self._pairs.note_source(ev, self._src_raw)
+                if other is not None:
+                    self.queue_reflow(other)
+                self._dirty.discard(ev.seg_id)
+                self._reflow(ev.seg_id, urgent=True)
+                self._record_decision(ev, accepted=True, revision_id=cap["id"])
+                return
             if (
                 not spoken_row
                 and (audited_zh or audited_en)
@@ -1404,7 +1686,10 @@ class Overlay(QWidget):
             self._spoken.sync_numbers(ev, self._dst_raw)
             self._spoken.note_source(ev, enabled=spoken_mode)
             self._src_raw[ev.seg_id] = (
-                ev.meta.get("spoken_source", ev.text),
+                # 键存在但值为空串（如 en→zh 首包 preview 为空）时必须回落 ev.text：
+                # 否则 `_src_raw[seg]=("",)` 会让 `_reflow` 的直通分支得到空 captions
+                # （`_resize_blocks(seg, 0)`），把首条 urgent 译文吃掉。
+                ev.meta.get("spoken_source") or ev.text,
                 # 占位（云端真 final 还没回来）压暗一档：随后会被改写
                 ev.kind == "final" and bool(ev.meta.get("placeholder")),
             )
@@ -1435,7 +1720,9 @@ class Overlay(QWidget):
                     ):
                         self._draft_handoff.arm(ev.seg_id)
                     self._dst_raw.pop(ev.seg_id, None)
+                    self._dst_committed.pop(ev.seg_id, None)
                     self._dst_source.pop(ev.seg_id, None)
+            self._order.note_run_and_gen(ev.seg_id, ev.meta)
             # 原文又长了 = 这一行重新打开：解除封口，让随后的草稿译文能上屏。
             # 不解除的话，第一次静默 1.5 秒之后这行就永久只剩终译，
             # 长句中间再也没有"边说边译"。
@@ -1444,10 +1731,18 @@ class Overlay(QWidget):
             if other is not None:
                 self.queue_reflow(other)
             if ev.kind == "partial" or paired_azure:
-                self.queue_reflow(ev.seg_id)
+                if (ev.kind == "partial" and ev.seg_id not in self._blocks
+                        and uses_direct_turn_interp(self.cfg)):
+                    # 直通路径新行首条 partial：立即重排，不进 24ms dirty 定时器，
+                    # 消灭首译比首原文快到而被 if ev.seg_id not in self._src_raw 丢弃的竞态。
+                    self._dirty.discard(ev.seg_id)
+                    self._reflow(ev.seg_id)
+                else:
+                    self.queue_reflow(ev.seg_id)
             else:
                 self._dirty.discard(ev.seg_id)
                 self._reflow(ev.seg_id)
+            self._record_decision(ev, accepted=True)
         elif ev.kind in ("draft_translation", "translation"):
             if ev.meta.get("stream_preview") or ev.meta.get("stream_end"):
                 self._apply_stream_preview(ev)
@@ -1455,42 +1750,67 @@ class Overlay(QWidget):
             if ev.meta.get("caption_only"):
                 self._apply_caption_translation(ev)
                 return
+            # **先全量纯校验，全部通过前绝不修改任何状态！**
+            urgent_meta = bool(ev.meta.get("urgent_paint"))
+            seed_empty_src = False
+            seed_self_src = ""
             if ev.seg_id not in self._src_raw:
-                return
-            # **迟到旧译不许上屏**：原文已更到新版时，旧译文再写进来，
-            # 悬浮字幕条就会把「新原文 + 旧译文」配成一行。
-            if self._order.stale_translation(ev.seg_id, ev.meta):
+                # 1) 可独立理解的正式终译先于原文事件到达（乱序）：携带自包含原文时直接配对建行
+                self_src = str(ev.meta.get("row_source") or ev.meta.get("cover_text") or "").strip()
+                if (
+                    ev.kind == "translation"
+                    and self_src
+                    and ev.text.strip() not in ("", "…")
+                    and ev.seg_id > self._retired_through
+                    and (self.active_id is None or ev.seg_id >= self.active_id)
+                ):
+                    seed_self_src = self_src
+                else:
+                    # 2) 直通同传下首译早于首条 partial 时允许空原文建行
+                    if not (
+                        urgent_meta
+                        and self.cfg.mode == "interp"
+                        and uses_direct_turn_interp(self.cfg)
+                        and ev.text.strip() not in ("", "…")
+                        and ev.seg_id > self._retired_through
+                        and (self.active_id is None or ev.seg_id >= self.active_id)
+                    ):
+                        self._record_decision(ev, accepted=False, reject_reason="unknown_row")
+                        return
+                    seed_empty_src = True
+            prev = self._dst_raw.get(ev.seg_id)
+            has_final_dst = prev is not None and not prev[1]
+            ev_rev_chk = meta_int(ev.meta, "attach_rev")
+            if ev_rev_chk is None:
+                ev_rev_chk = meta_int(ev.meta, "src_rev")
+            if ev_rev_chk is None:
+                ev_rev_chk = meta_int(ev.meta, "rev")
+            cur_src_rev_chk = self._order.src_rev.get(ev.seg_id)
+            replace_draft = (
+                bool(ev.meta.get("replace_draft"))
+                and not has_final_dst
+                and (cur_src_rev_chk is None or ev_rev_chk is None or ev_rev_chk >= cur_src_rev_chk)
+            )
+            tr_ok, tr_reject, cap = self._order.validate_translation(
+                ev.seg_id, ev.kind, ev.meta, has_final_dst=has_final_dst
+            )
+            if not tr_ok:
+                self._record_decision(ev, accepted=False, reject_reason=tr_reject)
                 return
             covered = ev.meta.get("cover_text")
-            current = self._src_raw[ev.seg_id][0]
+            current = seed_self_src if seed_self_src else ("" if seed_empty_src else self._src_raw[ev.seg_id][0])
             # Spoken captions retain the first reading even when ASR revises
             # cover_text. The revision ledger above and SpokenCaptions.accept
             # below still enforce event order and append-only translation.
-            if covered and "spoken_breaks" not in ev.meta and not self._translation_fits(covered, current):
+            if cap is None and covered and "spoken_breaks" not in ev.meta and not self._translation_fits(covered, current):
                 if (uses_local_mt(self.cfg) or self.cfg.asr.provider == "azure_translate"
                         or uses_live_caption_units(self.cfg)):
-                    # 本地 MT / Azure / 按句块送译（腾讯、DeepSeek）：主面板这几条
-                    # 链路同样不认"送译正文已不是当前正文前缀"的整行译文
-                    # （`_caption_blocks` 的 `covered_units` 直接置空），两个视图
-                    # 必须是同一判据。逐块句块译文不受影响，照常上屏。
+                    self._record_decision(ev, accepted=False, reject_reason="cover_mismatch")
                     return
-                # 其余云端 MT（百度等）**主面板没有这道闸**，`align_blocks` 会按当前
-                # 正文把整行译文摊开。屏上已有译文时不拿对不上的译文去顶它（同一
-                # ASR 定稿版本下 partial 可能已经回改，50→500，保留仍有效的旧译）；
-                # 屏上什么都没有就必须收下——否则整行只剩 `…` 而主面板有译文。
-                # Google 识别器改写正文（人名、数字补齐）之后译文才到，就是这一条：
-                # `_reflow` 里 `cover_ok=False` 本来就准备了"照常摊开"，可事件在
-                # 这一步就被丢掉，那段逻辑根本走不到。
                 if self._has_shown_translation(ev.seg_id):
+                    self._record_decision(ev, accepted=False, reject_reason="cover_mismatch")
                     return
-            # 拆不动的整行译文（模型合句 / 句数对不上）：**只有收下它会把屏上
-            # 已对齐的整行译文抹掉时才拦**——`caption_target` 只保得住句块译文
-            # （`_dst_parts`）和流式预览，保不住上一版整行译文拆出来的块。
-            # 屏上空着、或屏上只有句块译文时一律收下，缺的块由 `_reflow` 的整行
-            # 兜底块补上（主面板 `_caption_blocks` 就是这么兜的）。原来在这里
-            # 无条件按句数硬拦，Google + DeepSeek/腾讯 只要译文句数和原文对不上
-            # 就整条丢掉，字幕条一行 `…`、主面板却有译文。
-            if (covered and "spoken_breaks" not in ev.meta and self.cfg.mt.provider in ("tencent_mt", "deepseek")
+            if (cap is None and covered and "spoken_breaks" not in ev.meta and self.cfg.mt.provider in ("tencent_mt", "deepseek")
                     and self._dst_raw.get(ev.seg_id)
                     and not (
                         ev.kind == "translation"
@@ -1499,17 +1819,13 @@ class Overlay(QWidget):
                 source_units = (live_caption_units(covered, self.cfg) if uses_live_caption_units(self.cfg)
                                 else display_units(covered, self.cfg))
                 if len(source_units) > 1:
-                    # A single display block can own the whole translation. Across blocks,
-                    # still require sentence evidence before replacing readable captions.
                     evidence = (split_sentences(covered) if caption_unit_sentences(self.cfg) > 1
                                 else source_units)
                     if not align_sentences(evidence, ev.text, strict=True):
+                        self._record_decision(ev, accepted=False, reject_reason="sentence_align_mismatch")
                         return
             # 终译是终态：**原文没变**时，慢接口回来的草稿不许把它改回灰字。
-            # 原文又长了（`newer_than_shown`）则放行：草稿覆盖的是更长的那句，
-            # 不放行就再也没有"边说边译"（iTour 654 也是临时译文继续更新）。
-            prev = self._dst_raw.get(ev.seg_id)
-            if ev.kind == "draft_translation" and (
+            if cap is None and ev.kind == "draft_translation" and (
                 (
                     prev is not None
                     and not prev[1]
@@ -1517,22 +1833,80 @@ class Overlay(QWidget):
                 )
                 or ev.seg_id in self._sealed
             ):
+                self._record_decision(ev, accepted=False, reject_reason="sealed_or_final_locked")
                 return
-            # 草稿只是把上一版终译往后接（同一句继续翻）时，保留终译样式：
-            # 否则说话期间译文每秒黑→灰闪一次，比"稍旧"更难看。
+            if (cap is None and ev.kind == "draft_translation" and ev.seg_id in self._row_mt_error
+                    and prev and prev[0].strip()):
+                _err_kind, err_rev = self._row_mt_error[ev.seg_id]
+                ev_rev = meta_int(ev.meta, "rev")
+                if ev_rev is None:
+                    ev_rev = meta_int(ev.meta, "src_rev")
+                if err_rev is None or ev_rev is None or int(ev_rev) <= int(err_rev):
+                    self._record_decision(ev, accepted=False, reject_reason="blocked_by_mt_error")
+                    return
+            self._spoken.set_enabled(uses_spoken_reading_groups(self.cfg))
+            sp_ok, sp_reason = self._spoken.check_accept(
+                ev, prev[0] if prev else "", revision=cap, replace_draft=replace_draft
+            )
+            if not sp_ok:
+                self._record_decision(ev, accepted=False, reject_reason=sp_reason)
+                return
+            # ---- 所有校验已通过，开始提交状态 ----
+            if seed_self_src:
+                self.active_id = ev.seg_id
+                self._src_raw[ev.seg_id] = (seed_self_src, False)
+                seed_rev = meta_int(ev.meta, "attach_rev")
+                if seed_rev is None:
+                    seed_rev = meta_int(ev.meta, "src_rev")
+                if seed_rev is None:
+                    seed_rev = meta_int(ev.meta, "rev")
+                self._order.note_source(
+                    ev.seg_id,
+                    {"rev": seed_rev, "seg": ev.meta.get("seg", ev.seg_id)},
+                    prev_text="",
+                    new_text=seed_self_src,
+                )
+            elif seed_empty_src:
+                self.active_id = ev.seg_id
+                self._src_raw[ev.seg_id] = ("", False)
+            # 草稿只是把上一版终译往后接（同一句继续翻）时，保留终译样式；
+            # 全亮草稿本身（非续写已终译）绝不算终译！
             draft_flag = ev.kind == "draft_translation"
             if (
-                draft_flag
+                cap is None
+                and draft_flag
                 and prev is not None
                 and not prev[1]
                 and extends(prev[0], ev.text)
             ):
                 draft_flag = False
-            self._spoken.set_enabled(uses_spoken_reading_groups(self.cfg))
-            if not self._spoken.accept(ev, prev[0] if prev else "", source_fallback=self._src_raw[ev.seg_id][0]):
-                return
+            self._spoken.accept(
+                ev,
+                prev[0] if prev else "",
+                source_fallback=self._src_raw[ev.seg_id][0],
+                revision=cap,
+                replace_draft=replace_draft,
+            )
+            if ev.kind == "translation" or cap is not None:
+                self._row_mt_error.pop(ev.seg_id, None)
+                self._row_mt_error_reason.pop(ev.seg_id, None)
+            if cap is not None or replace_draft:
+                self._draft_handoff.drop(ev.seg_id)
             self._dst_raw[ev.seg_id] = (ev.text, draft_flag)
-            self._order.note_translation(ev.seg_id, ev.meta)
+            if "spoken_committed_len" in ev.meta:
+                try:
+                    committed = int(ev.meta["spoken_committed_len"])
+                except (TypeError, ValueError):
+                    committed = 0
+                self._dst_committed[ev.seg_id] = max(0, min(len(ev.text), committed))
+            else:
+                self._dst_committed.pop(ev.seg_id, None)
+            self._order.note_translation(ev.seg_id, ev.meta, is_final=(ev.kind == "translation"))
+            self._order.note_run_and_gen(ev.seg_id, ev.meta)
+            if cap is not None:
+                self._order.note_revision_consumed(
+                    ev.seg_id, cap, is_final=(ev.kind == "translation")
+                )
             if not covered:
                 rev = self._order.dst_src_rev.get(ev.seg_id)
                 current_rev = self._order.src_rev.get(ev.seg_id)
@@ -1546,22 +1920,81 @@ class Overlay(QWidget):
                 evidence = self._azure_evidence.setdefault(ev.seg_id, AzureSentenceEvidence())
                 if ev.kind == "draft_translation" and covered:
                     evidence.note(covered, ev.text, speech_pause_ms=ev.meta.get("speech_pause_ms", 0))
-            if self._show_first_mai_target(ev):
+            urgent = bool(ev.meta.get("urgent_paint")) or cap is not None
+            if not urgent and self._show_first_mai_target(ev):
+                self._record_decision(ev, accepted=True, revision_id=cap["id"] if cap else "")
                 return
-            if ev.kind == "draft_translation":
-                # 与主面板同一口径：中间译文攒 50ms 再重排
+            if ev.kind == "draft_translation" and not urgent:
+                # 与主面板同一口径：中间译文攒 24ms 再重排
                 self.queue_reflow(ev.seg_id)
+            elif urgent:
+                if self._wipe_busy:
+                    self._finish_wipe()
+                self._dirty.discard(ev.seg_id)
+                first_readable = not any(
+                    row.caption[2] not in ("", "…") for row in self._blocks.get(ev.seg_id, ())
+                )
+                self._reflow(ev.seg_id, urgent=True)
+                if first_readable:
+                    self._paint_first_translation_now(ev.seg_id)
             else:
                 self._dirty.discard(ev.seg_id)
                 self._reflow(ev.seg_id)
+            self._record_decision(ev, accepted=True, revision_id=cap["id"] if cap else "")
         elif ev.kind == "sealed":
+            run_err = self._order.check_run(ev.meta)
+            if run_err:
+                self._record_decision(ev, accepted=False, reject_reason=run_err)
+                return
             self._sealed.add(ev.seg_id)
             if len(self._sealed) > 2000:
                 self._sealed = set(sorted(self._sealed)[-1000:])
+            self._record_decision(ev, accepted=True)
+        elif ev.kind == "error":
+            if ev.meta.get("scope") == "mt" and ev.seg_id:
+                if ev.meta.get("caption_only"):
+                    keep_interrupted_caption(self._dst_parts, self.cfg, self._src_raw, self._order, self._stream_preview, ev)
+                    return
+                if ev.seg_id not in self._src_raw:
+                    self._record_decision(ev, accepted=False, reject_reason="unknown_row")
+                    return
+                prev_dst = self._dst_raw.get(ev.seg_id)
+                err_ok, err_reject = self._order.validate_error(
+                    ev.seg_id, ev.meta, has_final_dst=(prev_dst is not None and not prev_dst[1])
+                )
+                if not err_ok:
+                    self._record_decision(ev, accepted=False, reject_reason=err_reject)
+                    return
+                reason = str(ev.meta.get("reason") or "")
+                err_rev = meta_int(ev.meta, "rev")
+                if err_rev is None:
+                    err_rev = meta_int(ev.meta, "src_rev")
+                cur_dst_rev = self._order.dst_src_rev.get(ev.seg_id)
+                is_timeout = reason in ("deadline_exceeded", "timeout", "shutdown_cancelled")
+                status_kind = "timeout" if is_timeout else "unconfirmed"
+                # 翻译失败只记状态。保留当前行已收到的全文和亮灰分界，等有效终译原位覆盖。
+                self._row_mt_error[ev.seg_id] = (
+                    status_kind,
+                    int(err_rev) if err_rev is not None else cur_dst_rev,
+                )
+                self._row_mt_error_reason[ev.seg_id] = reason
+                self._order.note_run_and_gen(ev.seg_id, ev.meta)
+                self._dirty.discard(ev.seg_id)
+                self._reflow(ev.seg_id, urgent=True)
+                self._record_decision(ev, accepted=True)
         elif ev.kind == "retract":
+            run_err = self._order.check_run(ev.meta)
+            if run_err:
+                self._record_decision(ev, accepted=False, reject_reason=run_err)
+                return
             # 整行都不作数：真定稿证明它只是本段的错误预览。撤块 + 标退休，
             # 与主面板同一口径；迟到事件不再把这一行画回来。
             self._retract(ev.seg_id)
+            self._record_decision(ev, accepted=True)
+        elif ev.kind == "status" and ev.text == "started":
+            ev_run = meta_int(ev.meta, "run")
+            if ev_run is not None:
+                self._order.set_run_no(ev_run)
 
     def _apply_caption_translation(self, ev: Event) -> None:
         if ev.seg_id not in self._src_raw:
@@ -1664,6 +2097,7 @@ class Overlay(QWidget):
                 # 保持轨道、字号、行高与离场副本不动。完整文本在幕帘结束后正常重排。
                 first = self._wrap(ev.text, row.dst.fontMetrics().horizontalAdvance).partition("\n")[0]
                 row.caption = (source, draft_source, first, True)
+                row.target_committed = None
                 row.set_target(first, draft=True)
                 self.queue_reflow(ev.seg_id)
             else:
@@ -1682,6 +2116,7 @@ class Overlay(QWidget):
             source, draft_source, _, _ = row.caption
             first = self._wrap(ev.text, row.dst.fontMetrics().horizontalAdvance).partition("\n")[0]
             row.caption = (source, draft_source, first, True)
+            row.target_committed = None
             row.set_target(first, draft=True)
             self.queue_reflow(ev.seg_id)
         else:
@@ -1708,6 +2143,10 @@ class Overlay(QWidget):
         self._src_raw.pop(seg_id, None)
         self._spoken.pop(seg_id, None)
         self._dst_raw.pop(seg_id, None)
+        self._dst_committed.pop(seg_id, None)
+        self._row_mt_error.pop(seg_id, None)
+        self._row_mt_error_reason.pop(seg_id, None)
+        self._row_last_decision.pop(seg_id, None)
         self._dst_source.pop(seg_id, None)
         self._azure_evidence.pop(seg_id, None)
         self._dst_parts.pop(seg_id, None)
@@ -1723,13 +2162,33 @@ class Overlay(QWidget):
         else:
             self._relayout()
 
+    def render_perf_summary(self) -> dict[str, int]:
+        """返回悬浮窗折行/字体测量缓存与未变化块跳过统计。"""
+        return dict(self._render_stats)
+
     # ------------------------------------------------------------------ 分块
+    def _font_metrics(self, px: int, bold: bool) -> tuple[QFontMetrics, object]:
+        try:
+            dpr = round(float(self.devicePixelRatioF()), 2)
+        except Exception:
+            dpr = 1.0
+        key = (self.font().family(), int(px), bool(bold), dpr)
+        cached = self._measure_cache.get(key)
+        if cached is not None:
+            self._render_stats["measure_hits"] += 1
+            return cached
+        self._render_stats["measure_misses"] += 1
+        f = QFont(self.font())
+        f.setPixelSize(int(px))
+        f.setBold(bool(bold))
+        fm = QFontMetrics(f)
+        pair = (fm, fm.horizontalAdvance)
+        self._measure_cache[key] = pair
+        return pair
+
     def _measure(self, px: int, bold: bool):
         # 译文字号是粗体：不按粗体量，算出来的行宽会偏窄，Qt 会多折一行
-        f = QFont(self.font())
-        f.setPixelSize(px)
-        f.setBold(bold)
-        return QFontMetrics(f).horizontalAdvance
+        return self._font_metrics(px, bold)[1]
 
     def _wrap(self, text: str, measure, *, han_words: bool = False) -> str:
         """按宽度折好行再交给 QLabel。
@@ -1739,10 +2198,26 @@ class Overlay(QWidget):
         """
         if not text:
             return ""
-        return "\n".join(wrap_lines(text, measure, max(80, self._content_width - 6),
-                                    balance_tail=False, han_words=han_words))
+        width = max(80, self._content_width - 6)
+        try:
+            dpr = round(float(self.devicePixelRatioF()), 2)
+        except Exception:
+            dpr = 1.0
+        cache_key = (text, width, id(measure), bool(han_words), dpr)
+        cached = self._wrap_cache.get(cache_key)
+        if cached is not None:
+            self._render_stats["wrap_hits"] += 1
+            return cached
+        self._render_stats["wrap_misses"] += 1
+        safe = display_safe_text(text)
+        res = "\n".join(wrap_lines(safe, measure, width, balance_tail=False, han_words=han_words))
+        if len(self._wrap_cache) >= 512:
+            for k in list(self._wrap_cache)[:256]:
+                self._wrap_cache.pop(k, None)
+        self._wrap_cache[cache_key] = res
+        return res
 
-    def _reflow(self, seg_id: int) -> None:
+    def _reflow(self, seg_id: int, *, urgent: bool = False) -> None:
         if seg_id not in self._src_raw:
             return
         if self._wipe_busy:
@@ -1755,8 +2230,14 @@ class Overlay(QWidget):
                     waiting = not dst.strip() and self.cfg.mode == "interp"
                     caption = (src.strip(), src_draft, "…" if waiting else dst.strip(), waiting or dst_draft)
                     row = rows[0]
-                    if caption != row.caption:
+                    clen = None
+                    if not waiting:
+                        clen = chunk_committed_lengths(
+                            dst, [caption[2]], self._dst_committed.get(seg_id)
+                        )[0]
+                    if caption != row.caption or clen != row.target_committed:
                         row.caption = caption
+                        row.target_committed = clen
                         self._render_row(row)
                         row.fit_height(self._content_width)
                 self._dirty.add(seg_id)
@@ -1764,7 +2245,7 @@ class Overlay(QWidget):
             if uses_spoken_reading_groups(self.cfg) and self._is_spoken_row(seg_id):
                 # 动画期间同组原文/译文追加就地更新文本，新字无需等动画结束。
                 src, src_draft = self._src_raw[seg_id]
-                dst, _ = self._dst_raw.get(seg_id, ("", False))
+                dst, dst_draft = self._dst_raw.get(seg_id, ("", False))
                 group_ids, src_chunks, dst_chunks = self._spoken.groups_with_ids(seg_id, src, dst)
                 rows = self._blocks.get(seg_id, [])
                 if len(rows) == len(src_chunks) and rows:
@@ -1772,9 +2253,15 @@ class Overlay(QWidget):
                         s_txt = s_txt.strip()
                         d_txt = d_txt.strip()
                         waiting = not d_txt and self.cfg.mode == "interp"
-                        caption = (s_txt, src_draft, "…" if waiting else d_txt, waiting)
-                        if caption != row.caption:
+                        caption = (s_txt, src_draft, "…" if waiting else d_txt, waiting or dst_draft)
+                        clen = None
+                        if not waiting:
+                            clen = chunk_committed_lengths(
+                                dst, [caption[2]], self._dst_committed.get(seg_id)
+                            )[0]
+                        if caption != row.caption or clen != row.target_committed:
                             row.caption = caption
+                            row.target_committed = clen
                             self._render_row(row)
                             row.fit_height(self._content_width)
             self._dirty.add(seg_id)
@@ -1796,8 +2283,12 @@ class Overlay(QWidget):
         group_ids: list[tuple[int, int, int]] | None = None
         if direct:
             # 直通路径：1 seg_id = 1 块（原文 + 译文），稳定折行不回跳。
-            src_chunks = [src.strip()] if src.strip() else []
-            dst_chunks = [dst.strip()] if (src_chunks and dst.strip()) else ([""] if src_chunks else [])
+            # 原文为空但译文已到（首条 partial 被扣住 / urgent 首译先到）时仍建一块：
+            # 不能因为 `src.strip()` 为空就落到 `_resize_blocks(seg, 0)` 把译文吃掉；
+            # 原文随后到达时由下一次重排补齐。
+            clean_src, clean_dst = src.strip(), dst.strip()
+            src_chunks = [clean_src] if (clean_src or clean_dst) else []
+            dst_chunks = [clean_dst] if src_chunks else []
         elif spoken:
             group_ids, src_chunks, dst_chunks = self._spoken.groups_with_ids(seg_id, src, dst)
         elif self.cfg.mode == "interp" and self.cfg.asr.provider == "azure_translate" and dst:
@@ -1868,8 +2359,8 @@ class Overlay(QWidget):
                 # 秒）。"被改写就清译文"的闸门在行级 `note_source`，不靠这里重复把关。
                 if target and not direct and cover_ok and not self._translation_fits(covered_chunks[i].strip(), source):
                     target = ""
-            if spoken:
-                target_draft = False
+            if direct or spoken:
+                target_draft = dst_draft
             elif segment:
                 target_draft = dst_draft
             else:
@@ -1920,16 +2411,23 @@ class Overlay(QWidget):
             if other is not None:
                 self.queue_reflow(other)
         rows = self._resize_blocks(seg_id, len(captions), group_ids=group_ids)
-        for row, (source, src_draft, target, target_draft) in zip(rows, captions):
+        raw_dst = (self._dst_raw.get(seg_id) or ("", False))[0]
+        committed_offsets = chunk_committed_lengths(
+            raw_dst, [cell[2] for cell in captions], self._dst_committed.get(seg_id)
+        )
+        for i, (row, (source, src_draft, target, target_draft)) in enumerate(zip(rows, captions)):
             waiting = not target and self.cfg.mode == "interp"
             caption = (source, src_draft, "…" if waiting else target, waiting or target_draft)
-            if caption != row.caption:
+            clen = None if waiting or i >= len(committed_offsets) else committed_offsets[i]
+            if (caption != row.caption or clen != row.target_committed
+                    or row._mt_error_state != self._row_mt_error.get(seg_id, ("", None))[0]):
                 if (not target or not is_prefix_version(row.caption[0], source)
                     or row.caption[3] and not target_draft):
                     row.translation_shown_at = None
                 if row.caption[2:] != caption[2:]:
                     row.final_painted_at = None
                 row.caption = caption
+                row.target_committed = clen
                 self._render_row(row)
         if (segment and self.isVisible()) or len(self._visible_ids) < visible_before and (
             not self._visible_ids or self.cfg.asr.provider == "azure_translate"
@@ -1937,9 +2435,28 @@ class Overlay(QWidget):
                 and self.cfg.mt.source_lang == "zh")
         ):
             # 译文回改使块消失时，替补块要在同一次绘制前补上。
-            self._flush_layout()
+            self._flush_layout(urgent=urgent)
+        elif urgent:
+            # urgent_paint 不进 16ms 布局节拍：立即同步落位（且不播入场幕帘）。
+            self._flush_layout(urgent=True)
         else:
             self._relayout()
+
+    def _paint_first_translation_now(self, seg_id: int) -> None:
+        """urgent_paint 首译落位后立即把可见 dst 标签绘入后备缓冲。
+
+        普通的 `setText` 只排一次 update，要等下一次事件循环/平台帧节拍才真正
+        paint（Windows 真机实测 4–22ms 的抖动大多出自这一拍）；首条可读译文不等。
+        """
+        if not self.isVisible() or self._review_anchor is not None:
+            return
+        for row in self._blocks.get(seg_id, ()):
+            if (
+                id(row) in self._visible_ids
+                and row.dst.isVisible()
+                and row.caption[2] not in ("", "…")
+            ):
+                row.dst.repaint()
 
     def _translation_fits(self, covered: str, source: str) -> bool:
         return translation_fits(self.cfg, covered, source)
@@ -1977,7 +2494,37 @@ class Overlay(QWidget):
         return short_caption(self.cfg, text)
 
     def _render_row(self, row: SubtitleRow, target_px: int | None = None) -> None:
+        self._render_stats["render_calls"] += 1
         src, src_draft, dst, dst_draft = row.caption
+        err_state = self._row_mt_error.get(row.seg_id, ("", None))[0]
+        eff_px = self.font_px if target_px is None else target_px
+        try:
+            dpr = round(float(self.devicePixelRatioF()), 2)
+        except Exception:
+            dpr = 1.0
+        show_src = self.cfg.mode != "interp" or self.cfg.ui.show_source
+        render_key = (
+            self.cfg.mode,
+            eff_px,
+            self._source_base_px,
+            self._content_width,
+            self.height(),
+            bool(self.cfg.ui.overlay_dst_bold),
+            show_src,
+            src,
+            src_draft,
+            dst,
+            dst_draft,
+            row.target_committed,
+            row.elided_height,
+            row.compact_height,
+            err_state,
+            dpr,
+            self.font().family(),
+        )
+        if not row.stale and row._render_key == render_key and self.cfg.mode != "terms":
+            self._render_stats["render_skips"] += 1
+            return
         row.elided_height = None
         row.compact_height = None
         row.stale = False
@@ -2003,8 +2550,10 @@ class Overlay(QWidget):
                 row.src.setStyleSheet("")
             if row.dst.styleSheet():
                 row.dst.setStyleSheet("")
-        row.src.setFixedWidth(self._content_width)
-        row.dst.setFixedWidth(self._content_width)
+        if row.src.width() != self._content_width:
+            row.src.setFixedWidth(self._content_width)
+        if row.dst.width() != self._content_width:
+            row.dst.setFixedWidth(self._content_width)
         row.apply_font(target_px, src_px, dst_bold=dst_bold, src_bold=src_bold)
         row.set_source(
             self._wrap(src, self._measure(src_px, src_bold),
@@ -2012,7 +2561,15 @@ class Overlay(QWidget):
             draft=src_draft,
             visible=self.cfg.mode != "interp" or self.cfg.ui.show_source,
         )
-        row.set_target(self._wrap(dst, self._measure(target_px, dst_bold)), draft=dst_draft)
+        wrapped_dst = self._wrap(dst, self._measure(target_px, dst_bold))
+        committed = row.target_committed
+        if committed is not None and dst:
+            # 折行会插入换行/去空白：把未折行文本上的亮字偏移折算到折行后的文本。
+            committed = chunk_committed_lengths(dst, [wrapped_dst], committed)[0]
+        else:
+            committed = None
+        row.set_target(wrapped_dst, draft=dst_draft, committed_len=committed, error_state=err_state)
+        row._render_key = render_key
         self._apply_row_highlights(row)
 
     def _resize_blocks(
@@ -2081,11 +2638,29 @@ class Overlay(QWidget):
     def _apply_visible(self, rows: list[SubtitleRow]) -> None:
         for row in rows:
             self._ensure_rendered(row)
+        prev_ids = self._visible_ids
+        new_ids = {id(row) for row in rows}
         self._shown = len(rows)
-        self._visible_ids = {id(row) for row in rows}
+        self._visible_ids = new_ids
+        if prev_ids == new_ids:
+            for row in rows:
+                if not row.isVisible():
+                    row.setVisible(True)
+                if not row.line.isHidden():
+                    row.set_divider(False)
+            return
         for row in self._flat:
-            row.setVisible(id(row) in self._visible_ids)
-            row.set_divider(False)
+            rid = id(row)
+            want = rid in new_ids
+            if want:
+                if not row.isVisible():
+                    row.setVisible(True)
+                if not row.line.isHidden():
+                    row.set_divider(False)
+            elif rid in prev_ids or row.isVisible():
+                row.setVisible(False)
+                if not row.line.isHidden():
+                    row.set_divider(False)
 
     def _trim_history(self, shown: list[SubtitleRow]) -> None:
         # 等迟译时正在看的句子都保留；另外多留几段，供「把窗口拉高」时变出来，
@@ -2104,6 +2679,7 @@ class Overlay(QWidget):
             self._src_raw.pop(seg_id, None)
             self._spoken.pop(seg_id, None)
             self._dst_raw.pop(seg_id, None)
+            self._dst_committed.pop(seg_id, None)
             self._dst_source.pop(seg_id, None)
             self._azure_evidence.pop(seg_id, None)
             self._dst_parts.pop(seg_id, None)
@@ -2123,10 +2699,12 @@ class Overlay(QWidget):
         if not self._layout_timer.isActive():
             self._layout_timer.start()
 
-    def _flush_layout(self) -> None:
+    def _flush_layout(self, *, urgent: bool = False) -> None:
         self._layout_timer.stop()
         if self._wipe_busy:
             return
+        if urgent:
+            self._urgent_flush_count += 1
         self._place_btns()
         self._sync_metrics()
         # 段数只跟窗口几何走：`_flush_layout` 是拖动/换句的唯一入口，
@@ -2204,18 +2782,20 @@ class Overlay(QWidget):
                 target = before
             target = self._fitting_rows(target)
         animate = (
-            self.isVisible()
+            not urgent
+            and self.isVisible()
             and motion_enabled(self.cfg)
             and not (self._drag or self._resize_edge)
             and before and target
-            and (target[-1] not in before or before[0] not in target)
+            and (target[-1] not in before or (before[0] not in target and not (direct and target[-1] is before[-1])))
             and not self._continued_on_new_row(before[-1], target[-1])
         )
         old_view = self.view.geometry()
         old_positions = {row: row.y() + old_view.y() for row in before} if animate else {}
         previous_targets = self._target_positions.copy() if animate else {}
         clones = self._clone_rows([row for row in before if row not in target]) if animate else []
-        self._trim_history(target)
+        if not (urgent and before and target == before):
+            self._trim_history(target)
         self._apply_visible(target)
         self._place_rows()
         if animate:
@@ -2496,22 +3076,56 @@ class Overlay(QWidget):
             return None
         return [leaving, *tail]
 
+    def _estimate_row_height_for_size(self, row: SubtitleRow, target_px: int) -> int:
+        """纯内存字高估算：用于 _fit_full_final 二分预筛，避免每步改动真实 QLabel 触发 DirectWrite 全重排。"""
+        src, _src_draft, dst, _dst_draft = row.caption
+        src_px = max(1, round(self._source_base_px * target_px / self.font_px))
+        dst_bold = bool(self.cfg.ui.overlay_dst_bold)
+        src_visible = (self.cfg.mode != "interp" or self.cfg.ui.show_source) and bool(src)
+        dst_visible = bool(dst)
+        spacing = max(3, min(12, round(target_px * 0.16)))
+        total = 8  # top(4) + bottom(4)
+        if src_visible:
+            fm_src, m_src = self._font_metrics(src_px, False)
+            han_words = self._is_spoken_row(row.seg_id) and uses_gemini_zh_audit(self.cfg)
+            src_lines = self._wrap(src, m_src, han_words=han_words).count("\n") + 1
+            total += src_lines * max(1, fm_src.lineSpacing())
+        if dst_visible:
+            fm_dst, m_dst = self._font_metrics(target_px, dst_bold)
+            dst_lines = self._wrap(dst, m_dst).count("\n") + 1
+            total += dst_lines * max(1, fm_dst.lineSpacing())
+        if src_visible and dst_visible:
+            total += spacing
+        return total
+
     def _fit_full_final(self, row: SubtitleRow, avail: int) -> bool:
         """Use the largest bilingual type size that fits an oversized final on its own."""
         low, high = min(MIN_FONT_PX, self.font_px), self.font_px - 1
-        best = None
+        est_best = None
         while low <= high:
             size = (low + high) // 2
-            self._render_row(row, size)
-            if self._row_height(row) <= avail:
-                best = size
+            if self._estimate_row_height_for_size(row, size) <= avail:
+                est_best = size
                 low = size + 1
             else:
                 high = size - 1
-        self._render_row(row, best)
-        if best is not None:
-            row.compact_height = avail
-        return best is not None
+        # 用估算结果做至多 2 次真实 QLabel 校验（消除原 5–6 轮全量 Widget 重排的 537ms 热点）。
+        best = None
+        if est_best is not None:
+            cand = est_best
+            for _ in range(3):
+                if cand < MIN_FONT_PX:
+                    break
+                self._render_row(row, cand)
+                if self._row_height(row) <= avail:
+                    best = cand
+                    break
+                cand -= 1
+        if best is None:
+            self._render_row(row, None)
+            return False
+        row.compact_height = avail
+        return True
 
     def _elide_latest(self, row: SubtitleRow, avail: int) -> None:
         """单段也放不下时保留原译文的最新完整行，全文仍保存在 row.caption。"""
@@ -2574,9 +3188,13 @@ class Overlay(QWidget):
                 draft=row.src.objectName() == "srcDraft",
                 visible=not row.src.isHidden(),
             )
-            c.set_target(row.dst.text(), draft=row.dst.objectName() == "dstDraft")
-            c.src.set_highlights(row.src.highlights())
-            c.dst.set_highlights(row.dst.highlights())
+            c.set_target(
+                row.dst.text(), draft=row.dst.objectName() == "dstDraft",
+                committed_len=getattr(row, "_dst_committed_len", None),
+            )
+            c._term_spans = row._term_spans
+            c.src.set_highlights(row.src.draw_highlights())
+            c._apply_dst_highlights()
             c.dst.setVisible(not row.dst.isHidden())
             c.set_divider(row.line.isVisible())
             c.setGeometry(geo)

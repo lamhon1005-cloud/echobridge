@@ -222,8 +222,9 @@ def test_setup_frame_language_mapping_and_options(lang: str, expected: str):
     assert setup["realtimeInputConfig"] == {
         "automaticActivityDetection": {
             "disabled": False,
+            "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
             "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-            "silenceDurationMs": 500,
+            "silenceDurationMs": 380,
         }
     }
     tx = setup["inputAudioTranscription"]
@@ -237,8 +238,40 @@ def test_setup_frame_language_mapping_and_options(lang: str, expected: str):
     asr2 = build_asr(cfg)
     assert asr2.headers() == []
     tx2 = asr2.setup_frame()["setup"]["inputAudioTranscription"]
-    assert tx2["languageCodes"] == []
+    assert tx2["languageCodes"] == [expected, LOCALE["en" if lang == "zh" else "zh"]]
     assert tx2["mode"] == "SMART"
+
+
+def test_auto_language_bilingual_hint_uses_explicit_target_lang():
+    cfg = _cfg("zh")
+    cfg.gemini_transcribe.auto_language = True
+    asr = build_asr(cfg)
+    assert asr.setup_frame()["setup"]["inputAudioTranscription"]["languageCodes"] == [
+        "cmn-Hans-CN", "en-US",
+    ]
+    cfg_en = _cfg("en")
+    cfg_en.gemini_transcribe.auto_language = True
+    asr_en = build_asr(cfg_en)
+    assert asr_en.setup_frame()["setup"]["inputAudioTranscription"]["languageCodes"] == [
+        "en-US", "cmn-Hans-CN",
+    ]
+    # 未传 target_lang 或目标语不明确时保持留空，零破坏旧单测
+    bare = GeminiTranscribeAsr(cfg.asr, cfg.gemini_transcribe, source_lang="zh")
+    assert bare.setup_frame()["setup"]["inputAudioTranscription"]["languageCodes"] == []
+    for dst in ("", "auto", "自动", "autodetect"):
+        weak = GeminiTranscribeAsr(
+            cfg.asr, cfg.gemini_transcribe, source_lang="zh", target_lang=dst,
+        )
+        assert weak.setup_frame()["setup"]["inputAudioTranscription"]["languageCodes"] == []
+
+
+def test_auto_language_off_keeps_single_explicit_language_code():
+    cfg = _cfg("en")
+    cfg.gemini_transcribe.auto_language = False
+    asr = build_asr(cfg)
+    assert asr.setup_frame()["setup"]["inputAudioTranscription"]["languageCodes"] == ["en-US"]
+    # 关闭自动多语种时目标语不会混入提示
+    assert asr.target == "zh"
 
 
 def test_audio_and_stream_end_frame_shapes():
@@ -460,13 +493,15 @@ def test_notify_speech_end_skips_silence_and_flushes_voice_tail():
     asr.notify_speech_end()
     assert sent == []
 
-    # 有效语音先攒包，再在 notify_speech_end 刷出尾包 + audioStreamEnd
+    # 有效语音：320 样本 = 640B 不足一个 40ms 整包（1280B），先攒包；
+    # notify_speech_end 刷出尾包 + audioStreamEnd
+    asr._pcm_buf.clear()
     asr.accept(np.full(320, 0.2, dtype=np.float32))
-    assert sent == []  # 640B < 3200B，仍在攒包
+    assert sent == []  # 640B < 1280B，仍在攒包
     asr.notify_speech_end()
     assert len(sent) == 2
     assert "audio" in sent[0]["realtimeInput"]
-    assert len(base64.b64decode(sent[0]["realtimeInput"]["audio"]["data"])) == 1280
+    assert len(base64.b64decode(sent[0]["realtimeInput"]["audio"]["data"])) == 640
     assert sent[1] == {"realtimeInput": {"audioStreamEnd": True}}
 
     # 再次调用不重复发送
@@ -604,12 +639,12 @@ def test_mock_websocket_binary_setup_chunking_and_result(monkeypatch, end_during
         if not end_during_handshake:
             sock.may_open.set()
         asr.warmup()
-        # 喂入 5 帧 20ms 音频 = 1600 样本 = 3200 字节（恰好 1 个 100ms chunk）
-        for _ in range(5):
+        # 喂入 4 帧 20ms 音频 = 1280 样本 = 2560 字节（恰好 2 个 40ms chunk）
+        for _ in range(4):
             asr.accept(np.full(320, 0.25, dtype=np.float32))
         if end_during_handshake:
             asr.notify_speech_end()
-            asr.accept(np.full(1600, 0.5, dtype=np.float32))
+            asr.accept(np.full(1280, 0.5, dtype=np.float32))
             sock.may_open.set()
             assert sock.got_end.wait(2.0)
             assert sock.got_second_audio.wait(2.0)
@@ -617,14 +652,16 @@ def test_mock_websocket_binary_setup_chunking_and_result(monkeypatch, end_during
             assert asr.take_final(1) == ("各位同事上午好。", "")
         assert sock.got_audio.wait(2.0)
         audio_msgs = [m for m in sock.sent if "realtimeInput" in m and "audio" in m["realtimeInput"]]
-        assert len(audio_msgs) == (2 if end_during_handshake else 1)
+        assert len(audio_msgs) == (4 if end_during_handshake else 2)
         assert len(base64.b64decode(audio_msgs[0]["realtimeInput"]["audio"]["data"])) == PCM_CHUNK_BYTES
 
         out = asr.result()
         assert sock.got_end.wait(2.0)
         if end_during_handshake:
             frames = [m["realtimeInput"] for m in sock.sent if "realtimeInput" in m]
-            assert [next(iter(f)) for f in frames] == ["audio", "audioStreamEnd", "audio", "audioStreamEnd"]
+            assert [next(iter(f)) for f in frames] == [
+                "audio", "audio", "audioStreamEnd", "audio", "audio", "audioStreamEnd",
+            ]
         assert out == "各位同事上午好。"
         assert captured_kwargs["kwargs"]["header"] == [
             f"x-goog-api-key: {_cfg('zh').gemini_transcribe.api_key}"
@@ -939,7 +976,7 @@ def test_long_session_resumption_goaway_and_pending_audio_no_drop(monkeypatch):
     asr = build_asr(_cfg("zh"))
     try:
         # 1) 连接 1 建连并接收第一句 + sessionResumptionUpdate 句柄
-        asr.accept(np.full(1600, 0.2, dtype=np.float32))
+        asr.accept(np.full(1280, 0.2, dtype=np.float32))  # 2560B = 恰好 2 个 40ms chunk
         deadline = threading.Event()
         for _ in range(80):
             if sockets and asr._resume_handle == "handle-session-01" and not asr._flushing:
@@ -963,9 +1000,9 @@ def test_long_session_resumption_goaway_and_pending_audio_no_drop(monkeypatch):
             deadline.wait(0.02)
         assert asr.take_final(1) == ("第一段字幕。", "")
 
-        # 2) 在连接 1 残留半包音频（<3200B）时收到 goAway（持续讲话且已到强制续接窗口），
+        # 2) 在连接 1 残留半包音频（<1280B）时收到 goAway（持续讲话且已到强制续接窗口），
         #    残包 + 握手期间新音频必须全部保序补发到连接 2，不丢字节
-        asr.accept(np.full(800, 0.25, dtype=np.float32))  # 1600B 留在 _pcm_buf
+        asr.accept(np.full(320, 0.25, dtype=np.float32))  # 640B 留在 _pcm_buf
         sockets[0].events.put((2, json.dumps({"goAway": {"timeLeft": "1s"}}).encode("utf-8")))
         for _ in range(80):
             if len(sockets) >= 2 and sockets[1].setup_seen.is_set():
@@ -975,8 +1012,8 @@ def test_long_session_resumption_goaway_and_pending_audio_no_drop(monkeypatch):
         assert sockets[0].closed
         assert sockets[1].sent[0]["setup"]["sessionResumption"] == {"handle": "handle-session-01"}
 
-        # 连接 2 握手尚未 setupComplete 时持续喂入音频（1600B），放行后合并 3200B 完整送达
-        asr.accept(np.full(800, 0.3, dtype=np.float32))
+        # 连接 2 握手尚未 setupComplete 时持续喂入音频（640B），放行后合并 1280B 完整送达
+        asr.accept(np.full(320, 0.3, dtype=np.float32))
         sockets[1].may_open.set()
         assert sockets[1].got_audio.wait(2.0)
         for _ in range(50):
@@ -988,7 +1025,7 @@ def test_long_session_resumption_goaway_and_pending_audio_no_drop(monkeypatch):
             for m in sockets[1].sent
             if "realtimeInput" in m and "audio" in m["realtimeInput"]
         )
-        assert sent_bytes == 3200
+        assert sent_bytes == PCM_CHUNK_BYTES
         assert asr.dropped_ms == 0.0
         assert asr.take_final(2) == ("续接后的完整字幕。", "")
     finally:
@@ -1101,9 +1138,9 @@ def test_send_failure_requeues_unsent_audio_and_hard_rotate_triggers_during_cont
             deadline.wait(0.02)
         assert len(sockets) == 1
 
-        # 连接 1 推音频中途抛错，未发出的 3200B 音频必须回队并由连接 2 完整送出
+        # 连接 1 推音频中途抛错，未发出的 1280B（1 个 40ms chunk）必须回队并由连接 2 完整送出
         asr._backoff.ok()
-        asr.accept(np.full(1600, 0.3, dtype=np.float32))
+        asr.accept(np.full(640, 0.3, dtype=np.float32))
         for _ in range(100):
             if len(sockets) >= 2 and sockets[1].got_audio.is_set():
                 break
@@ -1120,7 +1157,7 @@ def test_send_failure_requeues_unsent_audio_and_hard_rotate_triggers_during_cont
         with asr._state_lock:
             asr._opened_at -= SESSION_HARD_ROTATE_S + 1.0
             asr._audio_since_end = True
-        asr.accept(np.full(800, 0.2, dtype=np.float32))
+        asr.accept(np.full(400, 0.2, dtype=np.float32))
         for _ in range(100):
             if len(sockets) >= 3 and sockets[2].got_audio.is_set():
                 break
@@ -1139,7 +1176,7 @@ def test_goaway_during_direct_send_preserves_pcm_order(monkeypatch, fail):
 
     class Socket:
         def send(self, raw):
-            # 发送 100ms 时收到强制续接，此时还有 20ms 在本地攒包。
+            # 发送第 1 个 40ms 包时收到强制续接，其余 80ms 尚未发出。
             asr._handle({"goAway": {"timeLeft": "1s"}}, ws=self)
             if fail:
                 raise OSError("send interrupted")
@@ -1434,6 +1471,18 @@ def test_draft_protection_skips_uncertain_evidence(case):
         asr._handle({"serverContent": {"turnComplete": True}})
     asr._handle({"serverContent": {"inputTranscription": {"text": body}}})
     turns = list(asr._turns)
+    if case == "repeated":
+        # 首句 body 已由软切交付；最终定稿再次给出同一句（整句已交付）时不再重发成第二行，
+        # 也不把未消费的重复尾巴（body+「和数」）兜底成新句（回放 final 去重）。
+        assert turns == [body + "。", intro.split("。", 1)[1]]
+        assert not asr._interim
+        return
+    if case == "reset":
+        # turnComplete 已把未消费尾巴（body+「和数」）收口成一个回合；随后权威 final 只是
+        # 该已交付尾巴的前缀（同一句已交付）→ 不再重复成新行，只保留已收口的回合。
+        assert turns == [intro, body + "和数"]
+        assert not asr._interim
+        return
     # VERBATIM 会把已稳定的句末软切成独立回合；最终定稿的正文必须以完整 body 落在队尾。
     assert turns and turns[-1] == body
 
@@ -1507,7 +1556,7 @@ def test_stall_reconnect_all_languages_commits_interim_and_replays_hot_tail(monk
     asr._ws = old = object()
     asr._alive = asr._opened = True
     asr._handle({"serverContent": {"interimInputTranscription": {"text": "已经识别出的半句"}}}, ws=old)
-    asr._recent_pcm.extend([_voiced() for _ in range(15)])  # 1.5s，只保留最近 1.0s
+    asr._recent_pcm.extend([_voiced() for _ in range(30)])  # 1.5s（50ms/帧），只保留最近 1.0s
     dialed = []
     monkeypatch.setattr(asr, "_kick_connect", lambda: dialed.append(True))
     monkeypatch.setattr(asr, "_trace", lambda kind, **fields: asr._events.append((kind, fields)) if hasattr(asr, "_events") else None)
@@ -1517,7 +1566,7 @@ def test_stall_reconnect_all_languages_commits_interim_and_replays_hot_tail(monk
     assert asr._ws is None and not asr._alive
     assert asr._resume_handle == ""
     assert list(asr._turns) == ["已经识别出的半句"]
-    assert len(asr._hot_tail) == 10  # <=1.0s 热尾
+    assert len(asr._hot_tail) == 25  # <=1.0s 热尾（25 帧 * 40ms）
     assert asr._current_text() == "已经识别出的半句"
 
 
@@ -1640,7 +1689,9 @@ def test_verbatim_auto_language_diagnostics_are_content_free_and_isolated(monkey
     asr = build_asr(cfg)
     events = []
     asr.bind_stream_audit(lambda kind, **kw: events.append((kind, kw)))
-    assert asr.setup_frame()["setup"]["inputAudioTranscription"]["languageCodes"] == []
+    assert asr.setup_frame()["setup"]["inputAudioTranscription"]["languageCodes"] == [
+        "cmn-Hans-CN", "en-US",
+    ]
     assert events[0][1]["auto_language"] and events[0][1]["mode"] == "VERBATIM"
     asr._handle({"voiceActivity": {"type": "ACTIVITY_START", "audioOffset": "1.320s"}})
     asr._handle({"serverContent": {"inputTranscription": {"text": "안녕하세요"}}})
@@ -1781,6 +1832,431 @@ def test_soft_cut_thresholds_switch_by_actual_text_content():
     pos, reason = _find_en_cut_candidate(long_sentence)
     assert reason == "sent1_long" and 120 <= pos <= 130
     assert _find_en_cut_candidate(("word " * 10).strip() + ". ") == (0, "")
+
+
+def test_soft_cut_en_six_char_tail_cuts_without_waiting_for_old_20_chars():
+    from echobridge.asr.gemini_transcribe import SOFT_EN_MIN_CHARS, SOFT_EN_TRAIL_CHARS
+
+    assert SOFT_EN_TRAIL_CHARS == 6
+    assert SOFT_EN_MIN_CHARS == 45
+    cfg = _cfg("en")
+    asr = build_asr(cfg)
+    head = "First sentence is complete. Second sentence is complete too."
+    tail = "We've had"
+    assert SOFT_EN_TRAIL_CHARS <= len(tail) < 20
+    # 第 1 包建立双包骨架基准（尚无尾巴，不切）
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": head}}})
+    assert list(asr._turns) == []
+    # 第 2 包尾巴仅 9 字符（旧 20 字符阈值下不会切）：候选骨架与上一包相同（只是续了尾巴），
+    # 先确认 1 次（让引擎先把带句点的可见文本展示出来），还差 1 次确认。
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": head + " " + tail}}})
+    assert list(asr._turns) == [] and asr._held_packets == 1
+    # 第 3 包（或一个音频节拍）再次确认同一骨架：>=6 字符的尾巴立即切出。
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": head + " " + tail}}})
+    assert list(asr._turns) == [head]
+    assert asr._interim[asr._soft_consumed:].strip() == tail
+    assert asr._held_packets == 0
+
+
+def test_soft_cut_short_tail_releases_after_two_stable_packets_without_deadlock():
+    from echobridge.asr.gemini_transcribe import SOFT_EN_TRAIL_CHARS, _find_en_cut_candidate
+
+    assert SOFT_EN_TRAIL_CHARS == 6
+    cfg = _cfg("en")
+    asr = build_asr(cfg)
+    head = "We have reviewed the report carefully. The results look solid."
+    tail = "So."
+    text = head + " " + tail
+    assert len(tail) < SOFT_EN_TRAIL_CHARS
+    # 第 1 包：建立双包骨架基准（prev_rest 为空，尚未确认）
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+    assert list(asr._turns) == []
+    assert asr._held_packets == 0
+    # 第 2 包：骨架稳定确认 1 次，但尾巴只有 3 字符 < 6 -> 继续等待不死锁
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+    assert list(asr._turns) == []
+    assert asr._held_packets == 1
+    # 第 3 包：骨架连续稳定 2 包 -> 即使尾巴 < 6 字符也强制放行
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+    assert list(asr._turns) == [head]
+    assert asr._interim[asr._soft_consumed:].strip() == tail
+    assert asr._held_packets == 0
+
+    # 原有缩写（Dr. / U.S. / 3.5）仍 100% 不误切
+    guarded = build_asr(_cfg("en"))
+    for draft in (
+        "Dr. Smith said the U.S. market grew 3.5% ",
+        "Dr. Smith said the U.S. market grew 3.5% this year. It",
+        "Dr. Smith said the U.S. market grew 3.5% this year. It is still growing",
+    ):
+        guarded._handle({"serverContent": {"interimInputTranscription": {"text": draft}}})
+        assert list(guarded._turns) == []
+    sample = (
+        "Dr. Smith said the U.S. market grew 3.5% this year. It is a good result for us. "
+        "Are we just not patient enough? Next question."
+    )
+    pos, reason = _find_en_cut_candidate(sample)
+    assert reason == "sent2" and sample[:pos].endswith("for us.")
+    assert "Dr. Smith" in sample[:pos] and "U.S." in sample[:pos] and "3.5%" in sample[:pos]
+
+
+def test_soft_cut_audio_tick_cuts_without_new_interim_and_produces_final():
+    """interim 出现完整句候选后不再有新 interim：节拍先让主循环展示可见文本，连续确认后再切并产 final。"""
+    from echobridge.asr.gemini_transcribe import PCM_CHUNK_BYTES
+
+    class FakeWs:
+        def __init__(self):
+            self.sent: list[str] = []
+
+        def send(self, raw: str) -> None:
+            self.sent.append(raw)
+
+        def close(self) -> None:
+            pass
+
+    def make_asr():
+        asr = build_asr(_cfg("en"))
+        ws = FakeWs()
+        asr._ws = ws
+        asr._alive = asr._opened = True
+        asr._watch_stall = lambda *a, **k: None
+        asr._maybe_rotate = lambda *a, **k: None
+        return asr, ws
+
+    def audio_tick(asr):
+        # 20ms 一帧，两帧凑一个 40ms（1280 字节）包才会触发一次发包节拍
+        asr.accept(np.zeros(320, dtype=np.float32))
+        asr.accept(np.zeros(320, dtype=np.float32))
+
+    # 1) 完整句候选 + 尾巴 >= 6 字符：新文本改写的第 1 拍只记录（留一帧给引擎展示），
+    #    之后每拍确认一次，累计第 2 次确认才切（共 3 拍 ≈120ms）。
+    asr, ws = make_asr()
+    head = "First sentence is complete. Second sentence is complete too."
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": head + " We have"}}})
+    assert list(asr._turns) == [] and not asr.take_sentence_flag()
+    audio_tick(asr)
+    assert not asr.take_sentence_flag()
+    # 引擎这一帧拿到的可见文本已经是句末锁定的候选句（→ 作为 partial 展示出来）
+    assert asr._current_text() == head
+    audio_tick(asr)
+    assert not asr.take_sentence_flag()
+    audio_tick(asr)
+    assert asr.take_sentence_flag()
+    assert asr.take_final(1)[0] == head
+    assert asr._interim[asr._soft_consumed:].strip() == "We have"
+    # 切完后 _prev_rest 不残留，续跑节拍不会重复切同一尾巴
+    audio_tick(asr)
+    audio_tick(asr)
+    assert not asr.take_sentence_flag()
+    assert list(asr._turns) == []
+    # 软切节拍只发音频，绝不发 audioStreamEnd
+    sent = [json.loads(x) for x in ws.sent]
+    assert sent and all("realtimeInput" in x and "audioStreamEnd" not in x["realtimeInput"] for x in sent)
+
+    # 2) 句末正好落在 interim 末尾（尾缓冲为空）：第 1 拍只记录新文本，随后连续 2 拍确认才切。
+    asr2, _ = make_asr()
+    text = "First sentence is complete. Second sentence is complete too."
+    asr2._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+    assert list(asr2._turns) == [] and not asr2.take_sentence_flag()
+    audio_tick(asr2)
+    assert not asr2.take_sentence_flag() and asr2._held_packets == 0
+    audio_tick(asr2)
+    assert not asr2.take_sentence_flag() and asr2._held_packets == 1
+    audio_tick(asr2)
+    assert asr2.take_sentence_flag()
+    assert asr2.take_final(1)[0] == text
+    assert asr2._interim[asr2._soft_consumed:].strip() == ""
+    assert asr2._soft_consumed == len(text)
+
+
+def test_audio_tick_does_not_force_release_fresh_short_tail_candidate():
+    """短尾候选刚出现时，音频节拍不累计强制放行（避免 80ms 内抢切临时标点/半截新句）。"""
+    from echobridge.asr.gemini_transcribe import PCM_CHUNK_BYTES
+
+    class FakeWs:
+        def send(self, raw: str) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    asr = build_asr(_cfg("en"))
+    ws = FakeWs()
+    asr._ws = ws
+    asr._alive = asr._opened = True
+    asr._watch_stall = lambda *a, **k: None
+    asr._maybe_rotate = lambda *a, **k: None
+    head = "We have reviewed the report carefully. The results look solid."
+    text = head + " So."
+    assert PCM_CHUNK_BYTES == 1280
+
+    def audio_tick():
+        asr.accept(np.zeros(320, dtype=np.float32))
+        asr.accept(np.zeros(320, dtype=np.float32))
+
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+    assert list(asr._turns) == [] and asr._held_packets == 0
+    audio_tick()
+    audio_tick()
+    audio_tick()
+    assert list(asr._turns) == [] and asr._held_packets == 0
+    # 真实 interim 包仍按原规则：连续 2 包稳定后强制放行
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+    assert list(asr._turns) == [] and asr._held_packets == 1
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+    assert list(asr._turns) == [head]
+    assert asr._interim[asr._soft_consumed:].strip() == "So."
+
+
+def test_soft_cut_short_tail_released_by_audio_ticks_when_server_stops_interim():
+    """服务端停发 interim 后，短尾候选只靠 40ms 音频节拍在合理时限内强制放行并产 final。
+
+    - 真实包仍是首选：第 2 个相同的真实包立刻放行（旧行为）；
+    - 真实包停发时，节拍连续累计 SOFT_EN_TICK_RELEASE 次（≈280ms）也放行，不再无限等服务端 final；
+    - 节拍确认不计入 `_held_packets`，临时标点/半截新句不会被前几个节拍抢切；
+    - 全程只发音频，绝不发 audioStreamEnd。
+    """
+    from echobridge.asr.gemini_transcribe import SOFT_EN_TICK_RELEASE
+
+    assert SOFT_EN_TICK_RELEASE == 7
+
+    class FakeWs:
+        def __init__(self):
+            self.sent: list[str] = []
+
+        def send(self, raw: str) -> None:
+            self.sent.append(raw)
+
+        def close(self) -> None:
+            pass
+
+    asr = build_asr(_cfg("en"))
+    ws = FakeWs()
+    asr._ws = ws
+    asr._alive = asr._opened = True
+    asr._watch_stall = lambda *a, **k: None
+    asr._maybe_rotate = lambda *a, **k: None
+    head = "We have reviewed the report carefully. The results look solid."
+    text = head + " So."
+
+    def audio_tick():
+        asr.accept(np.zeros(320, dtype=np.float32))
+        asr.accept(np.zeros(320, dtype=np.float32))
+
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+    assert list(asr._turns) == [] and asr._held_packets == 0
+    # 新文本改写的第 1 拍只记录；之后连续累计节拍：SOFT_EN_TICK_RELEASE-1 拍仍不切
+    audio_tick()
+    for _ in range(SOFT_EN_TICK_RELEASE - 1):
+        audio_tick()
+        assert list(asr._turns) == [] and asr._held_packets == 0
+    # 再 1 拍达到阈值 → 强制放行（真实 interim 包一个都没再来）
+    audio_tick()
+    assert asr.take_sentence_flag()
+    assert asr.take_final(1)[0] == head
+    assert asr._interim[asr._soft_consumed:].strip() == "So."
+    # 切完后续拍不会重复切同一尾巴
+    audio_tick()
+    audio_tick()
+    assert list(asr._turns) == []
+    sent = [json.loads(x) for x in ws.sent]
+    assert sent and all("realtimeInput" in x and "audioStreamEnd" not in x["realtimeInput"] for x in sent)
+
+
+def test_soft_cut_settled_end_repeat_and_dangling_guards():
+    """英文 interim 缺句末标点：只有服务端原样重发同一停稳文本才整段收口，悬空半句绝不切。"""
+    from echobridge.asr.gemini_transcribe import _en_settled_end_ok, _find_en_cut_candidate
+
+    # 悬空/待续半句：冠词+形容词、系动词/待续动词、从句引导词、缩写、缩略语
+    for bad in (
+        "Can I ask about China? It's, you know, this time last year, many people at the same conference said it was a good",
+        "uh the the name is Zepbound. The active ingredient is called",
+        "CAD happens when coronary",
+        "So we're about to celebrate next year we'll celebrate",
+        "So look, I think there's tremendous investment",
+        "Precisely. The the robotics, um, EV",
+    ):
+        assert not _en_settled_end_ok(bad), bad
+        assert _find_en_cut_candidate(bad)[0] == 0, bad
+    # 完整句尾（只是暂缺句号）才允许停稳兜底
+    assert _en_settled_end_ok("Now, to make sure everybody's on the same page")
+    assert _en_settled_end_ok("Cholesterol deposits or plaques")
+
+    # 批次 4：重复两次无标点临时包只做预览和预译，不再单独强切行把未完句劈成两半（等句末标点或 server_final）。
+    asr = build_asr(_cfg("en"))
+    page = "Now, to make sure everybody's on the same page"
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": page}}})
+    assert list(asr._turns) == []
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": page}}})
+    assert list(asr._turns) == []
+    assert asr._current_text() == page
+
+    # 同样重复两次，但结尾是悬空半句：不切，继续等
+    stalled = build_asr(_cfg("en"))
+    bad_text = "many people at the same conference said it was a good"
+    for _ in range(4):
+        stalled._handle({"serverContent": {"interimInputTranscription": {"text": bad_text}}})
+        assert list(stalled._turns) == []
+
+
+def test_soft_cut_does_not_chase_temporary_period_from_interim():
+    """interim 在停顿处临时补的句号（下一包就被改回/续写）不触发短句误切。"""
+    from echobridge.asr.gemini_transcribe import _find_en_cut_candidate
+
+    class FakeWs:
+        def send(self, raw: str) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    asr = build_asr(_cfg("en"))
+    ws = FakeWs()
+    asr._ws = ws
+    asr._alive = asr._opened = True
+    asr._watch_stall = lambda *a, **k: None
+    asr._maybe_rotate = lambda *a, **k: None
+
+    def audio_tick():
+        asr.accept(np.zeros(320, dtype=np.float32))
+        asr.accept(np.zeros(320, dtype=np.float32))
+
+    # 单句 59 字符 < SOFT_EN_SINGLE_CHARS：临时句号不构成候选，节拍再多也不切
+    temp = "Let's talk about these phenomenon that's changed the world."
+    assert _find_en_cut_candidate(temp) == (0, "")
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": temp}}})
+    for _ in range(8):
+        audio_tick()
+    assert list(asr._turns) == [] and not asr.take_sentence_flag()
+
+    # 下一包句号被收回/续写，句子继续长到真正的句末（>= SOFT_EN_SINGLE_CHARS）才整句切出
+    grown = "Let's talk about these phenomenon that's changed the world to some extent, which is the anti-obesity drug."
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": grown}}})
+    for _ in range(4):
+        audio_tick()
+    assert asr.take_sentence_flag()
+    assert asr.take_final(1)[0] == grown
+
+
+def test_soft_cut_replay_interim_suppressed_until_final():
+    """新回合 interim 若在复读本场已交付文本（Gemini 服务端回放），既不展示也不软切成第二行。"""
+    asr = build_asr(_cfg("en"))
+    asr._ws = object()
+    asr._alive = asr._opened = True
+    sink: list[tuple[int, str]] = []
+    asr.bind_final_sink(lambda seg, src, dst: sink.append((seg, src)))
+
+    def feed_interim(text: str) -> None:
+        asr._handle({"serverContent": {"interimInputTranscription": {"text": text}}})
+
+    def feed_final(text: str) -> None:
+        asr._handle({"serverContent": {"inputTranscription": {"text": text}}})
+
+    # 第 1 回合：正常软切交付（英文整句 ≥ SOFT_EN_SINGLE_CHARS；连续 3 个相同真实包 = 双包确认）
+    first = ("Let's talk about these phenomenon that's changed the world to some extent, "
+             "which is the anti-obesity drug.")
+    feed_interim(first)
+    feed_interim(first)
+    feed_interim(first)
+    assert list(asr._turns) == [first]
+    assert asr.take_final(1)[0] == first
+    feed_final(first)
+    assert list(asr._turns) == [] and sink == []
+
+    # 第 2 回合：服务端从头复读同一句（新回合 interim 与已交付文本开头完全一致）
+    feed_interim(" Let's talk")
+    feed_interim(" Let's talk about these phenomenon that's changed the world to some extent, which is the anti-obesity drug.")
+    assert asr._current_text() == ""
+    assert list(asr._turns) == [] and not asr.take_sentence_flag()
+    # 权威 final 给出真正的新内容 → 解除回放嫌疑并正常交付
+    feed_final(" Okay, so")
+    assert list(asr._turns) == ["Okay, so"]
+    assert asr.take_final(2)[0] == "Okay, so"
+    assert sink == []
+
+    # 中文回放（近似但不完全相同的历史句 + 大段历史重合）：同样不软切成第二行
+    zh = build_asr(_cfg("zh"))
+    zh._ws = object()
+    zh._alive = zh._opened = True
+    zh._remember_delivered((
+        "48 岁猝死了。那为什么呢?",
+        "因为大家知道医生也很忙, 2017 年呢, 中国有一半医生实际上每周工作是 60 个小时。",
+    ))
+    zh._handle({"serverContent": {"interimInputTranscription": {
+        "text": " 48 岁就猝死。那为什么呢? 因为大家知道医生也很忙, 2017 年呢, 中国有一半医生"}}})
+    assert zh._current_text() == ""
+    assert list(zh._turns) == []
+    # 该回合的权威 final 是真正说的话 → 直接交付（不是回放文本）
+    zh._handle({"serverContent": {"inputTranscription": {"text": "后来我就想,"}}})
+    assert zh.take_final(3)[0] == "后来我就想,"
+
+
+def test_late_authoritative_final_after_placeholder_strips_already_cut_prefix():
+    """收尾占位落句清空草稿后，服务端迟到的累计全文 final 仍按已软切前缀剥离，不从头重放成第二行。"""
+    asr = build_asr(_cfg("en"))
+    asr._ws = object()
+    asr._alive = asr._opened = True
+    sink: list[tuple[int, str]] = []
+    asr.bind_final_sink(lambda seg, src, dst: sink.append((seg, src)))
+
+    def audio_tick():
+        asr.accept(np.zeros(320, dtype=np.float32))
+        asr.accept(np.zeros(320, dtype=np.float32))
+
+    pieces = [
+        "We had a JV in China for over 20 years.",
+        "You know, the innovation that's happening in China is amazing.",
+        "The the robotics, EV battery, even the drug pipeline.",
+        "China used to not be part of that.",
+        "Now they're a significant part of the drug pipeline.",
+        "So look, I think there's tremendous investment opportunity and innovation going on.",
+        "I think people are a little bit bearish because the China consumer is not spending.",
+        "The US, 70% of the market is the consumer spending, and the consumer keeps spending.",
+        "And I think that's why there people are more bearish, but I think, you know, you go to",
+    ]
+    tail = "Shenzhen, which"
+    full = " ".join(pieces + [tail])
+    # 服务端在同一个回合里累计下发全文；客户端按句软切成多行（走真实包 + 节拍路径）
+    delivered: list[str] = []
+    for n in range(120, len(full) + 1, 40):
+        asr._handle({"serverContent": {"interimInputTranscription": {"text": full[:n]}}})
+        for _ in range(5):
+            audio_tick()
+        while asr.take_sentence_flag():
+            delivered.append(asr.take_final(len(delivered) + 1)[0])
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": full}}})
+    for _ in range(5):
+        audio_tick()
+    while asr.take_sentence_flag():
+        delivered.append(asr.take_final(len(delivered) + 1)[0])
+    assert delivered and delivered[0].startswith("We had a JV in China for over 20 years.")
+    assert len(delivered) >= 4
+    assert " ".join(delivered).count("We had a JV") == 1
+    # 末尾还剩未消费的草稿尾巴（服务端尚未 final）
+    rest = asr._interim[asr._soft_consumed:].strip()
+    assert rest and rest.endswith("you go to Shenzhen, which")
+
+    # 引擎收尾：先 take_final（占位落句）—— 清空草稿与软切状态
+    owner = len(delivered) + 1
+    assert asr.take_final(owner) is None
+    assert asr._interim == "" and asr._soft_consumed == 0
+    # 服务端迟到的权威 final（覆盖本回合全文）到达：只能交付未交付过的尾巴，不能重放开头
+    asr._handle({"serverContent": {"inputTranscription": {"text": full}}})
+    assert len(sink) == 1
+    seg, text = sink[0]
+    assert seg == owner
+    assert "We had a JV" not in text and text.endswith("Shenzhen, which")
+    assert list(asr._turns) == []
+    # 已交付各行 + 迟到 final 补的尾巴 = 服务端整回合全文：0 重复 0 漏字
+    assert " ".join(delivered + [text]) == full
+    # 若没有已软切前缀（普通迟到 final），仍整段交付
+    plain = build_asr(_cfg("en"))
+    plain._ws = object()
+    plain._alive = plain._opened = True
+    got: list[tuple[int, str]] = []
+    plain.bind_final_sink(lambda seg, src, dst: got.append((seg, src)))
+    plain._handle({"serverContent": {"inputTranscription": {"text": "A short late final."}}})
+    assert list(plain._turns) == ["A short late final."]
 
 
 def test_soft_cut_realign_anchor_prefers_nearest_occurrence():
@@ -2038,3 +2514,252 @@ def test_bypass_hybrid_vad_guards_and_triggers(monkeypatch):
     eng._seg.t_onset = 8.2 - 6.5
     step(8.2, 15.0)
     assert len(fake.ends) == 2
+
+
+# ---------------------------------------------------------------- Wave 8 收尾回归
+def test_soft_strip_final_one_char_edit_aligns_delivered_prefix():
+    """interim→final 个别错别字/增删字（展生→衍生、累死→给累死）仍剥离已交付前缀，不整句重发。"""
+    from echobridge.asr.gemini_transcribe import _alnum_skeleton, _soft_strip_final
+
+    prefix = ("在市场最低迷的时候, 就是断子最多的时候, 因为这个时候大家已经赚不了钱了, "
+              "那只能对吧, 使用阿Q的精神对自己自嘲而展生。")
+    skel = _alnum_skeleton(prefix)[0]
+    # 展生 → 衍生（1 字替换）：只交付未交付尾巴
+    final = ("在市场最低迷的时候, 就是断子最多的时候, 因为这个时候大家已经赚不了钱了, 那只能对吧, "
+             "使用阿Q的精神对自己自嘲而衍生一些所谓的心理的安慰, 所以呢我们")
+    assert _soft_strip_final(final, len(prefix), skel[-10:], prefix_skel=skel) == (
+        "一些所谓的心理的安慰, 所以呢我们")
+    # 只有尾锚点（占位落句后迟到 final）也能容错对齐到同一位置
+    assert _soft_strip_final(final, len(prefix), skel[-10:]) == "一些所谓的心理的安慰, 所以呢我们"
+
+    # 累死 → 给累死（增 1 字）：整句已交付则丢弃（返回空串，不再成新行）
+    prefix2 = ("我们怎样用一个手段, 或者我们怎样做哪些工作才能避免让更多的鱼来冲到沙滩上, "
+               "而避免呢把我们每个农夫或者渔夫都累死呢?")
+    skel2 = _alnum_skeleton(prefix2)[0]
+    final2 = (" 我们怎样用一个手段, 或者我们怎样做哪些工作才能避免让更多的鱼来冲到沙滩上, "
+              "而避免呢把我们每个农夫或者渔夫都给累死呢?")
+    assert _soft_strip_final(final2, len(prefix2), skel2[-10:], prefix_skel=skel2) == ""
+
+    # 锚点完全一致：保持原行为（剥到锚点末尾 / 空尾巴返回空串）
+    exact = "We saw a good opportunity today."
+    skel_e = _alnum_skeleton(exact)[0]
+    whole = exact + " Then we saw something new."
+    assert _soft_strip_final(whole, len(exact), skel_e[-16:], prefix_skel=skel_e) == (
+        "Then we saw something new.")
+    assert _soft_strip_final(whole, len(exact), skel_e[-16:]) == "Then we saw something new."
+    assert _soft_strip_final(exact, len(exact), skel_e[-16:]) == ""
+
+
+def test_late_final_after_interim_edit_does_not_duplicate_soft_cut_turn():
+    """软切交付后权威 final 改了一个字并补全后半句：只交付尾巴，已交付句不重发成第二行。"""
+    asr = build_asr(_cfg("zh"))
+    asr._ws = object()
+    asr._alive = asr._opened = True
+    interim = ("在市场最低迷的时候, 就是断子最多的时候, 因为这个时候大家已经赚不了钱了, "
+               "那只能对吧, 使用阿Q的精神对自己自嘲而展生。")
+    for _ in range(3):
+        asr._handle({"serverContent": {"interimInputTranscription": {"text": interim}}})
+    assert asr.take_sentence_flag()
+    piece = asr.take_final(1)[0]
+    assert "展生" in piece
+    final = ("在市场最低迷的时候, 就是断子最多的时候, 因为这个时候大家已经赚不了钱了, 那只能对吧, "
+             "使用阿Q的精神对自己自嘲而衍生一些所谓的心理的安慰, 所以呢我们")
+    asr._handle({"serverContent": {"inputTranscription": {"text": final}}})
+    assert asr.take_final(2)[0] == "一些所谓的心理的安慰, 所以呢我们"
+    assert not asr.take_sentence_flag() and not asr._turns
+    assert "在市场最低迷的时候" not in " ".join(asr._turns)
+
+
+def test_replayed_authoritative_final_is_dropped_or_stripped_to_fresh_tail():
+    """authoritative final 大段复读已交付文本：整段已交付则丢弃，带真实新内容则只交付尾巴。"""
+    r1 = ("Let's talk about these phenomenon that's changed the world to some extent, "
+          "which is the anti-obesity drug.")
+    r2 = ("Now, to make sure everybody's on the same page, what is the name of your "
+          "anti-obesity drug? Okay, so")
+    asr = build_asr(_cfg("en"))
+    asr._ws = object()
+    asr._alive = asr._opened = True
+    for i, text in enumerate((r1, r2), start=1):
+        asr._handle({"serverContent": {"inputTranscription": {"text": text}}})
+        assert asr.take_final(i)[0] == text
+    # 服务端把开场逐句重发为 final（已全部交付）→ 不产生新 turn/行
+    replay = " " + r1 + " " + r2 + " the the"
+    asr._handle({"serverContent": {"inputTranscription": {"text": replay}}})
+    assert not asr.take_sentence_flag() and list(asr._turns) == []
+    assert not asr._interim
+    # final 偏离后带真实新内容：只交付未交付的尾巴
+    fresh = r1 + " And that is exactly why we are here today to discuss the next question."
+    asr._handle({"serverContent": {"inputTranscription": {"text": fresh}}})
+    assert asr.take_final(3)[0] == (
+        "And that is exactly why we are here today to discuss the next question.")
+    # 普通 final 不被回放守卫误伤
+    plain = build_asr(_cfg("en"))
+    plain._ws = object()
+    plain._alive = plain._opened = True
+    plain._handle({"serverContent": {"inputTranscription": {"text": "Okay, so"}}})
+    assert plain.take_final(1)[0] == "Okay, so"
+
+
+def test_mid_turn_replayed_remainder_after_soft_cut_is_suppressed():
+    """本回合已软切交付后，未消费尾巴若是已交付句子的开头（服务端复读）→ 不展示不提交。"""
+    asr = build_asr(_cfg("en"))
+    asr._ws = object()
+    asr._alive = asr._opened = True
+    first = "Now, to make sure everybody's on the same page."
+    asr._handle({"serverContent": {"inputTranscription": {"text": first}}})
+    assert asr.take_final(1)[0] == first
+    head = ("So, we end up with these strange sounding names. Let's talk about these "
+            "phenomenon that's changed the world to some extent, which is the anti-obesity drug.")
+    mixed = head + " Now, to make sure everybody's"
+    for _ in range(3):
+        asr._handle({"serverContent": {"interimInputTranscription": {"text": mixed}}})
+    assert asr.take_sentence_flag()
+    assert asr.take_final(2)[0] == head
+    # 下一包到达：尾巴 "Now, to make sure everybody's" 是已交付句子的开头 → 压住
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": mixed}}})
+    assert asr._current_text() == ""
+    assert not asr.take_sentence_flag()
+    # 权威 final 给出真正的新内容 → 正常交付（不被误判成回放前缀）
+    final = ("Yeah. So, by the way, who comes up with these names? Where do you get these names?")
+    asr._handle({"serverContent": {"inputTranscription": {"text": final}}})
+    assert asr.take_final(3)[0] == final
+
+
+def test_formatted_list_interim_filter_covers_leading_space_and_bullets():
+    """formatted-list 过滤：覆盖前导空白 + *Option / **Step 等形态，不误杀正常含 * 文本。"""
+    from echobridge.asr.gemini_transcribe import _FORMATTED_LIST_RE
+
+    for glitch in (
+        '    *   *Option 1: The "Classic" (The "I\'m a student" approach).*',
+        '    *   **Step 1: Identify the "Target":** The target is the last 3 digits',
+        '*   **The "Big 4":** The undisputed kings.',
+        " *Option 2: second choice",
+        "**Note:** this is a generated heading",
+    ):
+        assert _FORMATTED_LIST_RE.match(glitch), glitch
+    for normal in (
+        "我们讨论了 2 * 3 = 6 这个例子。",
+        "*重要*的内容需要提前准备。",
+        "这一节讲的是 *emphasis* 的用法。",
+        "The *option* value is missing in this config.",
+    ):
+        assert not _FORMATTED_LIST_RE.match(normal), normal
+
+    asr = build_asr(_cfg("zh"))
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": "这部分叫 Release Notes"}}})
+    asr._handle({"serverContent": {"interimInputTranscription": {
+        "text": '    *   *Option 1: The "Classic" (The "I\'m a student" approach).*'}}})
+    assert asr._current_text() == "这部分叫 Release Notes"
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": "接下来讲 *重要* 的内容。"}}})
+    assert "*重要*" in asr._current_text()
+
+
+def test_formatted_list_interim_garbage_dropped_for_english_source():
+    """英文源同样丢弃 Gemini 偶发的 Markdown 列表 interim 垃圾，正常英文不受影响。"""
+    garbage = (
+        '        *   *Step 1: Identify the core problem.* The user wants to know '
+        'how to get a "good" score on the SAT.\n        '
+    )
+    asr = build_asr(_cfg("en"))
+    asr._handle({"serverContent": {"interimInputTranscription": {
+        "text": "We are talking about heart health today."}}})
+    assert "heart health" in asr._current_text()
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": garbage}}})
+    assert "SAT" not in asr._current_text()
+    # 正常英文句子（含句首普通单词与行内 *）不被当作格式化垃圾。
+    asr._handle({"serverContent": {"interimInputTranscription": {
+        "text": "Option two is also possible for this plan."}}})
+    assert "Option two" in asr._current_text()
+
+
+# ---------------------------------------------------------------------------
+# 返工整改 A2–A5：回放门槛、_en_settled_end_ok、CoT 垃圾 final、stream_end 审计
+# ---------------------------------------------------------------------------
+
+
+def test_common_english_opening_not_suppressed_as_replay():
+    asr = build_asr(_cfg("en"))
+    asr._ws = object()
+    asr._alive = asr._opened = True
+    asr._remember_delivered(("I think that we should start now.",))
+    assert len(asr._delivered_skels) == 1
+
+    asr._handle({"serverContent": {"interimInputTranscription": {"text": "I think that"}}})
+    assert asr._replay_turn is False
+    assert asr._current_text() == "I think that"
+
+    # 同开头但达到 16 alnum 的完整回放仍应被压住
+    asr2 = build_asr(_cfg("en"))
+    asr2._ws = object()
+    asr2._alive = asr2._opened = True
+    asr2._remember_delivered(("I think that we should start now.",))
+    asr2._handle({"serverContent": {"interimInputTranscription": {
+        "text": "I think that we should start now. Next part"
+    }}})
+    assert asr2._replay_turn is True
+    assert asr2._current_text() == ""
+
+
+def test_en_settled_end_ok_allows_determiner_plus_noun_blocks_adjective():
+    from echobridge.asr.gemini_transcribe import _en_settled_end_ok
+
+    assert _en_settled_end_ok("We need to visit the doctor") is True
+    assert _en_settled_end_ok("We need to go to the store") is True
+    assert _en_settled_end_ok("He told me that it was a good") is False
+    # 弯引号缩写必须与直引号同等拦截
+    assert _en_settled_end_ok("I want to know whether we’ll") is False
+    assert _en_settled_end_ok("I want to know whether we'll") is False
+
+
+def test_llm_cot_garbage_final_dropped_while_outline_final_kept():
+    asr = build_asr(_cfg("en"))
+    asr._ws = object()
+    asr._alive = asr._opened = True
+    events: list[tuple[str, dict]] = []
+    asr.bind_stream_audit(lambda kind, **kw: events.append((kind, kw)))
+
+    cot = (
+        '*   *Step 1: Identify the core problem.* The user wants to know how '
+        'to get a "good" score on the SAT.'
+    )
+    asr._handle({"serverContent": {"inputTranscription": {"text": cot}}})
+    assert list(asr._turns) == []
+    assert asr.take_final(1) is None
+    discarded = [f for k, f in events if k == "asr_discarded_final"]
+    assert discarded and discarded[0]["reason"] == "llm_cot_garbage"
+
+    # 普通 Markdown 列表 final 仍必须原样交付（既有契约不变）
+    outline = "*   **Outline**\n   * **Goals:** Follow up"
+    asr._handle({"serverContent": {"inputTranscription": {"text": outline}}})
+    assert asr.take_final(2)[0].startswith("*   **Outline**")
+
+
+def test_notify_speech_end_emits_stream_end_sent_audit():
+    sent: list[dict] = []
+    audits: list[tuple[str, dict]] = []
+
+    class FakeWs:
+        def send(self, text: str) -> None:
+            sent.append(json.loads(text))
+
+        def close(self) -> None:
+            pass
+
+    asr = build_asr(_cfg("zh"))
+    asr._ws = FakeWs()
+    asr._alive = True
+    asr.bind_stream_audit(lambda kind, **kw: audits.append((kind, kw)))
+
+    asr.accept(np.full(320, 0.2, dtype=np.float32))
+    asr.notify_speech_end()
+    ends = [f for k, f in audits if k == "asr_stream_end_sent"]
+    assert len(ends) == 1 and ends[0]["had_tail"] is True
+    assert len(sent) == 2 and sent[-1] == {"realtimeInput": {"audioStreamEnd": True}}
+
+    # 无尾包时（整包已发出）同样留痕 had_tail=False
+    sent.clear()
+    asr.accept(np.full(1280, 0.2, dtype=np.float32))
+    asr.notify_speech_end()
+    ends = [f for k, f in audits if k == "asr_stream_end_sent"]
+    assert len(ends) == 2 and ends[1]["had_tail"] is False
+    assert sent[-1] == {"realtimeInput": {"audioStreamEnd": True}}

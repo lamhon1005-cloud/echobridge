@@ -296,16 +296,18 @@ def _records(path):
 
 
 def test_legacy_mode_keeps_old_deque_behaviour(tmp_path) -> None:
-    """默认关闭：第 7 位是 None，出队时读旧 deque，条数与旧实现一致。"""
+    """批次 5B：保留 context_mode='legacy' 旧配置读取，但统一从同一有序书稿 ContextWindow 取数。"""
     path = tmp_path / "legacy.jsonl"
     bench.bind(path, probe="ctx_legacy")
     eng = _engine("legacy")
-    assert eng._ctxw is None
+    assert eng._ctxw is not None
+    assert eng.cfg.mt.context_mode == "legacy"
 
-    eng._context.append(("上一句", "previous line"))
+    _line(eng, 1, "上一句", "previous line")
     eng._enqueue_mt(2, "Current sentence.")
     item = eng._mtq.queue[0]
-    assert len(item) == 7 and item[6] is None, "legacy 不写快照"
+    assert len(item) == 7 and item[6] is not None
+    assert item[6].pairs == (("上一句", "previous line"),)
 
     with _Runner(eng):
         assert eng._mt.wait_calls(1)
@@ -314,7 +316,7 @@ def test_legacy_mode_keeps_old_deque_behaviour(tmp_path) -> None:
     assert eng._mt.calls[0]["context"] == [("上一句", "previous line")]
     rec = [r for r in _records(path) if r["kind"] == "mt"][0]
     assert rec["context_sent"] == 1
-    assert rec["context_state"] == "legacy"
+    assert rec["context_state"] == "ok"
 
 
 def test_first_final_becomes_context_for_second(tmp_path) -> None:

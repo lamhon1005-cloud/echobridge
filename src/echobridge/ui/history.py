@@ -14,6 +14,15 @@ from PySide6.QtWidgets import (QDialog, QListWidget, QListWidgetItem, QLabel, QS
 
 LOCAL_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 
+_STATUS_LABELS = {
+    "timeout": "[翻译超时]",
+    "unconfirmed": "[译文未确认]",
+    "pending": "[译文未确认]",
+    "fragment": "[未完片段]",
+    "failed": "[译文未确认]",
+    "error": "[译文未确认]",
+}
+
 
 def clock(seconds):
     minutes, seconds = divmod(int(seconds), 60)
@@ -127,8 +136,28 @@ class MeetingHistory(QDialog):
                 timestamp = row.get("timestamp")
                 label = (datetime.fromisoformat(timestamp).strftime(LOCAL_TIMESTAMP_FORMAT)
                          if timestamp else clock(second))
-                blocks.append(f'<p><a href="seek:{seek_ms}">{label}</a>　'
-                              f'{escape(row["source"])}<br><b>{escape(row["translation"])}</b></p>')
+                src_html = escape(row["source"])
+                raw_status = row.get("status")
+                if not raw_status:
+                    # 兼容缺少 status 字段的老 record.json：保持原样展示，不补造状态
+                    blocks.append(f'<p><a href="seek:{seek_ms}">{label}</a>　'
+                                  f'{src_html}<br><b>{escape(row.get("translation", ""))}</b></p>')
+                    continue
+                status = str(raw_status).strip().lower()
+                translation = str(row.get("translation") or "")
+                trusted_prefix = str(row.get("trusted_prefix") or "").strip()
+                if status == "confirmed":
+                    blocks.append(f'<p><a href="seek:{seek_ms}">{label}</a>　'
+                                  f'{src_html}<br><b>{escape(translation)}</b></p>')
+                elif status == "asr_only":
+                    blocks.append(f'<p><a href="seek:{seek_ms}">{label}</a>　{src_html}</p>')
+                else:
+                    tag = _STATUS_LABELS.get(status, "[译文未确认]")
+                    parts = [f"<i>{escape(tag)}</i>"]
+                    if trusted_prefix:
+                        parts.append(f"<span>已确认前缀（未完成）：{escape(trusted_prefix)}</span>")
+                    blocks.append(f'<p><a href="seek:{seek_ms}">{label}</a>　'
+                                  f'{src_html}<br>{"　".join(parts)}</p>')
             self.text.setHtml("".join(blocks) or "本场没有识别到字幕。")
             self.highlight(0)
             self.audio = path.with_name("audio.wav")

@@ -244,6 +244,10 @@ class DashScopeConfig:
     workspace_id: str = ""
     region: str = "beijing"          # beijing | singapore
     model: str = "qwen3.8-livetranslate-flash-realtime"
+    # 无已锁前缀时的极速专用翻译模型（实测 140ms 首字 / 210ms 整句）。
+    mt_model: str = "qwen-mt-flash"
+    # 已有亮字前缀时的顺句续写模型（partial=True，实测 200–270ms）。
+    mt_prefix_model: str = "qwen-flash"
     # 自定义端点（走代理/私有网关时填完整 URL，含 ?model=）。
     # 留空按 region + workspace_id 自动拼，正常情况不用管。
     url: str = ""
@@ -622,6 +626,12 @@ def resolved_glossary_path(cfg: "AppConfig") -> str:
 class DeepSeekConfig:
     api_key: str = field(default="", repr=False)
     interpreter: bool = True
+    #: 极速异步并发顺句管线总开关（False 一键回退旧 interpreting.py 路径）。
+    fast_pipeline: bool = True
+    #: 首译/定稿尾延迟对冲开关（实测 54 次云端对冲 0 次获胜且关闭后 P95 未退化，默认关闭；显式开启仍生效）。
+    hedge_enabled: bool = False
+    #: 预留 WP-7：可选本地 L0 极速增压（默认关闭）。
+    turbo_local_draft: bool = False
     asr_terms: bool = False
     glossary_path: str = ""
     glossary_domain: str = ""

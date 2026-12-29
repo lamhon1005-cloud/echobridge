@@ -881,12 +881,53 @@ class SettingsDialog(QDialog):
         fields.addWidget(choose)
         fields.addWidget(self.ed_domain)
         form.addRow("会议术语表", self.meeting_terms)
-        self.chk_interpreter.toggled.connect(self.meeting_terms.setEnabled)
         self.chk_asr_terms = QCheckBox("同时用会议术语辅助识别（Gemini / Azure Speech）")
         self.chk_asr_terms.setToolTip("开启后会向 Gemini Transcribe 或 Azure Speech 发送当前方向和领域的术语原文及别名。"
                                       "不发送译法或备注。其他识别模型仅在本机进行术语匹配。")
         form.addRow("", self.chk_asr_terms)
-        self.chk_interpreter.toggled.connect(self.chk_asr_terms.setEnabled)
+        self.chk_interpreter.toggled.connect(lambda _on: self._sync_mt_terms_state())
+
+        # ---- 阿里云百炼极速顺句翻译（dashscope_mt）：复用百炼 Key 与地域 ----
+        self.ed_dsmt_key = QLineEdit()
+        self.ed_dsmt_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_dsmt_key.setPlaceholderText("sk-…（与「阿里云百炼 Qwen」分节共用，可在此直填）")
+        self.ed_dsmt_key.textChanged.connect(
+            lambda text: self.ed_qw_key.setText(text) if self.ed_qw_key.text() != text else None
+        )
+        self.ed_qw_key.textChanged.connect(
+            lambda text: self.ed_dsmt_key.setText(text) if self.ed_dsmt_key.text() != text else None
+        )
+        self.cmb_dsmt_region = QComboBox()
+        self.cmb_dsmt_region.addItem("华北2（北京）", "beijing")
+        self.cmb_dsmt_region.addItem("新加坡（国际站）", "singapore")
+        self._syncing_dashscope_region = False
+        self.cmb_dsmt_region.currentIndexChanged.connect(
+            lambda _i: self._sync_dashscope_region(self.cmb_dsmt_region, self.cmb_qw_region)
+        )
+        self.cmb_qw_region.currentIndexChanged.connect(
+            lambda _i: self._sync_dashscope_region(self.cmb_qw_region, self.cmb_dsmt_region)
+        )
+        self.lab_dsmt = QLabel(
+            "阿里云百炼极速翻译复用「语音识别 → 阿里云百炼 Qwen」分节的 API Key 与地域，无需重复填密钥。"
+            "无已读前缀时走 qwen-mt-flash（~140ms 首字），有前缀时走 qwen-flash 续写（partial）；"
+            "模型名可在配置 dashscope.mt_model / mt_prefix_model 调整。"
+        )
+        self.lab_dsmt.setObjectName("sub")
+        self.lab_dsmt.setWordWrap(True)
+        form.addRow("百炼 API Key", self.ed_dsmt_key)
+        form.addRow("百炼地域", self.cmb_dsmt_region)
+        form.addRow("", self.lab_dsmt)
+        self.dsmt_rows = [self.ed_dsmt_key, self.cmb_dsmt_region, self.lab_dsmt]
+
+        self.chk_turbo_local = QCheckBox(
+            "启用本地 Hy-MT3 极速首译增压（~80ms 先出灰字，云端无缝接管）"
+        )
+        self.chk_turbo_local.setToolTip(
+            "利用本机 Hy-MT3-1.8B-Q4 在首字到达时抢先铺灰字草稿，云端译文到达后无缝接管；"
+            "本机模型缺失或不可用时自动静默降级。"
+        )
+        form.addRow("", self.chk_turbo_local)
+        self.turbo_local_rows = [self.chk_turbo_local]
 
         row = QHBoxLayout()
         self.lab_mt = QLabel("")
@@ -1745,6 +1786,36 @@ class SettingsDialog(QDialog):
         if idx >= 0:
             cmb.setCurrentIndex(idx)
 
+    def _sync_dashscope_region(self, source: QComboBox, target: QComboBox) -> None:
+        """两处百炼地域下拉框双向同步（防递归，不串写其他配置）。"""
+        if getattr(self, "_syncing_dashscope_region", False):
+            return
+        val = source.currentData() or "beijing"
+        if target.currentData() == val:
+            return
+        self._syncing_dashscope_region = True
+        prev = target.blockSignals(True)
+        try:
+            self._select(target, val)
+        finally:
+            target.blockSignals(prev)
+            self._syncing_dashscope_region = False
+
+    def _sync_mt_terms_state(self) -> None:
+        """统一刷新翻译页术语/ASR 辅助控件的可见性与启用状态（加载/切页/切换开关共用）。"""
+        mt = self._mt_editor
+        supports_terms = mt in ("deepseek", "dashscope_mt")
+        self.chk_interpreter.setVisible(mt == "deepseek")
+        self.chk_asr_terms.setVisible(supports_terms)
+        self.meeting_terms.setVisible(supports_terms)
+        lab_terms = self.form_mt.labelForField(self.meeting_terms)
+        if lab_terms is not None:
+            lab_terms.setVisible(supports_terms)
+        # 百炼极速翻译始终可用；DeepSeek 严格按当前 chk_interpreter 勾选状态决定启用/禁用。
+        terms_enabled = True if mt == "dashscope_mt" else bool(self.chk_interpreter.isChecked())
+        self.meeting_terms.setEnabled(supports_terms and terms_enabled)
+        self.chk_asr_terms.setEnabled(supports_terms and terms_enabled)
+
     def _on_google_model_changed(self, _index: int | None = None) -> None:
         model = self.cmb_g_model.currentData()
         area = self.cmb_g_area.currentData()
@@ -1883,9 +1954,11 @@ class SettingsDialog(QDialog):
         self.ed_gem_url.setText(gem.url)
 
         self.ed_qw_key.setText(self.cfg.dashscope.api_key)
+        self.ed_dsmt_key.setText(self.cfg.dashscope.api_key)
         self.ed_qw_ws.setText(self.cfg.dashscope.workspace_id)
         self.ed_qw_url.setText(self.cfg.dashscope.url)
         self._select(self.cmb_qw_region, self.cfg.dashscope.region or "beijing")
+        self._select(self.cmb_dsmt_region, self.cfg.dashscope.region or "beijing")
         self._select(self.cmb_qw_td, self.cfg.dashscope.turn_detection or "server_vad")
         self.ed_qw_phr.setText(
             "，".join(f"{k}={v}" for k, v in (self.cfg.dashscope.phrases or {}).items())
@@ -1897,11 +1970,11 @@ class SettingsDialog(QDialog):
         self.chk_tc_stream.setChecked(self.cfg.tencent.streaming)
         self.ed_deepseek_key.setText(self.cfg.deepseek.api_key)
         self.chk_interpreter.setChecked(self.cfg.deepseek.interpreter)
-        self.meeting_terms.setEnabled(self.cfg.deepseek.interpreter)
-        self.chk_asr_terms.setEnabled(self.cfg.deepseek.interpreter)
+        self.chk_turbo_local.setChecked(bool(getattr(self.cfg.deepseek, "turbo_local_draft", False)))
         self.chk_asr_terms.setChecked(self.cfg.deepseek.asr_terms)
         self.ed_terms.setText(self.cfg.deepseek.glossary_path)
         self.ed_domain.setText(self.cfg.deepseek.glossary_domain)
+        self._sync_mt_terms_state()
         local = self.cfg.local_inference
         self.ed_local_root.setText(self.cfg.asr.local_model_root)
         self.local_parallel.setCurrentIndex(int(local.parallel))
@@ -1989,12 +2062,20 @@ class SettingsDialog(QDialog):
             lab = self.form_mt.labelForField(w)
             if lab is not None:
                 lab.setVisible(mt == "baidu")
-        self.chk_interpreter.setVisible(mt == "deepseek")
-        self.chk_asr_terms.setVisible(mt == "deepseek")
-        self.meeting_terms.setVisible(mt == "deepseek")
-        self.form_mt.labelForField(self.meeting_terms).setVisible(mt == "deepseek")
+        self._sync_mt_terms_state()
         self.ed_deepseek_key.setVisible(mt == "deepseek")
         self.form_mt.labelForField(self.ed_deepseek_key).setVisible(mt == "deepseek")
+        for w in self.dsmt_rows:
+            w.setVisible(mt == "dashscope_mt")
+            lab = self.form_mt.labelForField(w)
+            if lab is not None:
+                lab.setVisible(mt == "dashscope_mt")
+        for w in self.turbo_local_rows:
+            want = mt in ("deepseek", "dashscope_mt")
+            w.setVisible(want)
+            lab = self.form_mt.labelForField(w)
+            if lab is not None:
+                lab.setVisible(want)
 
     def _run_service_check(
         self, button: QPushButton, label: QLabel, check: Callable[[], str],
@@ -2177,6 +2258,9 @@ class SettingsDialog(QDialog):
         if provider == "baidu":
             label.setText("百度翻译使用独立的翻译 AppID 和密钥。")
             return
+        if provider == "dashscope_mt" and not self.ed_dsmt_key.text().strip():
+            label.setText("先填写阿里云百炼 API Key（sk- 开头）。")
+            return
 
         cfg = deepcopy(self.cfg)
         self._collect(cfg)
@@ -2191,7 +2275,7 @@ class SettingsDialog(QDialog):
             translator = get_mt(provider)(cfg)
             try:
                 sample = "会议上午九点开始。"
-                if provider == "deepseek" or (provider == "tencent_mt" and cfg.tencent.streaming):
+                if provider in ("deepseek", "dashscope_mt") or (provider == "tencent_mt" and cfg.tencent.streaming):
                     result = translator.translate_stream(sample)
                 else:
                     result = translator.translate(sample)
@@ -2272,6 +2356,7 @@ class SettingsDialog(QDialog):
 
         cfg.deepseek.api_key = self.ed_deepseek_key.text().strip()
         cfg.deepseek.interpreter = self.chk_interpreter.isChecked()
+        cfg.deepseek.turbo_local_draft = self.chk_turbo_local.isChecked()
         cfg.deepseek.asr_terms = self.chk_asr_terms.isChecked()
         cfg.deepseek.glossary_path = self.ed_terms.text().strip()
         cfg.deepseek.glossary_domain = self.ed_domain.text().strip()
@@ -2364,6 +2449,14 @@ class SettingsDialog(QDialog):
             return
         if external_mt and cfg.mt.provider == "deepseek" and not cfg.deepseek.resolved_key():
             QMessageBox.warning(self, "DeepSeek 配置不完整", "请填写 DeepSeek API Key。")
+            return
+        if external_mt and cfg.mt.provider == "dashscope_mt" and not cfg.dashscope.ready():
+            QMessageBox.warning(
+                self,
+                "阿里云百炼配置不完整",
+                "阿里云极速翻译复用阿里云百炼 API Key（sk- 开头）。\n\n"
+                "请在「阿里云百炼 Qwen」分节或当前页填入百炼 API Key。",
+            )
             return
         if external_mt and cfg.mt.provider == "tencent_mt" and not cfg.tencent.ready():
             QMessageBox.warning(

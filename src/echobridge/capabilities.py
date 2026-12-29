@@ -602,6 +602,13 @@ MT_CAPS: dict[str, MtCap] = {
     "deepseek": MtCap(key="deepseek", short="DeepSeek-V4.1-Flash-1017", badge="推荐",
                       pricing="按每百万 Token 计费。闲时输入缓存命中 0.02 元、未命中 1 元，输出 4 元。高峰期三项单价均翻倍。",
                       targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru")),
+    "dashscope_mt": MtCap(
+        key="dashscope_mt",
+        short="Qwen-MT-Flash / Qwen-Flash",
+        badge="极速",
+        pricing="阿里云百炼北京直连按 Token 计费，复用百炼 API Key。首译走 qwen-mt-flash、续译走 qwen-flash。",
+        targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru"),
+    ),
     "llamacpp": MtCap(key="llamacpp", short="本地翻译（llama.cpp）", badge="免费",
                       pricing="模型在本机运行，翻译无 API 调用费。",
                       targets=("zh", "en", "ja", "ko", "fr", "de", "es", "ru")),

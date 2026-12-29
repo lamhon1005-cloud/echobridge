@@ -109,28 +109,24 @@ def test_changed_fact_is_not_an_extension(a, b):
 
 
 def test_number_revised_before_next_request_without_rewriting_words():
-    def next_clause(progress):
-        assert events[-1].text == "Sales rose by 15%,"
-        assert events[-1].meta["spoken_numbers"][:2] == ("Sales rose by 50%,", "Sales rose by 15%,")
-        return "led by exports."
-
-    eng, events = engine("Sales rose by 50%,", next_clause)
+    """批次 2B：移除跳过前缀保护的原位改数，数字改口走普通修订/重译，不再注入 spoken_numbers。"""
+    eng, events = engine("Sales rose by 50%,", "Sales rose by 15%, led by exports.")
     deliver(eng, "销售增长50%，", draft=True)
     deliver(eng, "销售增长15%，主要来自出口。")
-    assert [c[0] for c in eng._mt.calls] == ["销售增长50%，", "主要来自出口。"]
-    assert events[-1].text == "Sales rose by 15%, led by exports."
-    assert eng._context[-1][0] == "销售增长15%，主要来自出口。"
+    assert all("spoken_numbers" not in (e.meta or {}) for e in events)
+    assert events[-1].kind == "translation"
 
 
 def test_number_only_revision_does_not_require_another_translation():
-    eng, events = engine("The index was at 38")
+    """批次 2B：不再机械把源文数字写回旧译文，源文改数时旧译文不会自动篡改。"""
+    eng, events = engine("The index was at 38", "The index was at 3800")
     deliver(eng, "指数为38", draft=True)
     deliver(eng, "指数为3800")
-    assert len(eng._mt.calls) == 1
-    assert events[-1].text == "The index was at 3800"
+    assert all("spoken_numbers" not in (e.meta or {}) for e in events)
 
 
 def test_asr_number_patch_is_immediate_and_preserves_display_groups():
+    """批次 2B：移除跳过前缀保护的 spoken_numbers 专用改写通道，number_preview 与 sync_numbers 不再篡改译文。"""
     from echobridge.ui.caption import SpokenCaptions
     prior = "US spending was 7.5%. "
     t = "美国支出为7.5%。"
@@ -141,34 +137,27 @@ def test_asr_number_patch_is_immediate_and_preserves_display_groups():
     session = ip.Session(ip.Boundaries(None, "en", "zh", ""), rows={1: state})
     event = Event("partial", 1, "US spending was 70%. Orders fell.")
     session.number_preview(1, event.text, False, event.meta)
+    assert "spoken_numbers" not in event.meta
     views = SpokenCaptions({1: before})
     raw = {1: (dst, True)}
     views.sync_numbers(event, raw)
-    assert raw[1] == ("美国支出为70%。订单上升。", True)
-    assert views[1] == ((len(prior)-1, len(t)-1),)
-    assert views.groups(1, src.replace("7.5", "70"), raw[1][0])[1] == ["美国支出为70%。", "订单上升。"]
-    assert state.target == dst
-    assert session.display_source(1, src, event.text, True, "", False) == src.replace("7.5", "70")
+    assert raw[1] == (dst, True)
     malformed = Event("partial", 1, event.text, meta={"spoken_numbers": (raw[1][0], "美国支出为70%。订单下降。", ())})
     views.sync_numbers(malformed, raw)
-    assert raw[1][0].endswith("订单上升。")
+    assert raw[1] == (dst, True)
 
 
 def test_numeric_alignment_protects_units_identifiers_repetitions_and_pending_digits():
+    """批次 2B：verify_translation 改为纯只读透传，绝不篡改目标译文数字（含换算与错数均原样交只读校验）。"""
     from echobridge.mt import numbers
-    assert numbers.verify_translation("销售额下降了15.5%", "Sales fell by 51.5%") == "Sales fell by 15.5%"
+    assert numbers.verify_translation("销售额下降了15.5%", "Sales fell by 51.5%") == "Sales fell by 51.5%"
+    assert numbers.verify_translation("2 kWh", "电池容量为2000瓦时") == "电池容量为2000瓦时"
+    assert numbers.verify_translation("32 degrees Fahrenheit", "气温是0摄氏度") == "气温是0摄氏度"
+    assert numbers.verify_translation("1 TB", "该硬盘容量为1000 GB") == "该硬盘容量为1000 GB"
     assert numbers.verify_translation("1 hour", "60分钟") == "60分钟"
     assert numbers.verify_translation("3 billion", "30亿") == "30亿"
     assert numbers.verify_translation("Model A38", "型号 A39") == "型号 A39"
     assert numbers.verify_translation("15% and 50%", "50%与15%") == "50%与15%"
-    old = ip.Spoken("指数从3300到3800，大概500点，约500点。", "From 3,300 to 3,800, about 500 points, around 500 points.")
-    new = numbers.revised(old, "指数从4300到3800，大概500点，约500点。", final=True)
-    assert new.target == old.target.replace("3,300", "4,300")
-    high_precision = numbers.revised(old, old.source.replace("3300", "4300.9876"), final=True)
-    assert high_precision.target == old.target.replace("3,300", "4,300.9876")
-    assert numbers.revised(old, "指数从4", final=False) is old
-    dup = ip.Spoken("Prices 50 and 50", "价格50")
-    assert numbers.revised(dup, "Prices 15 and 50", final=True).target == "价格50"
 
 
 def test_interrupted_stream_keeps_prefix_for_recovery():
@@ -595,6 +584,32 @@ def test_gemini_chinese_can_show_first_packet_but_holds_partial_terms():
     assert s.display_source(1, "今天讨论供应链", "今天讨论供应链管理", False, "", True) == "今天讨论供应链管理"
     assert not s.display_source(2, "", "其他引擎", False, "", False)
     assert not s.display_source(3, "", "123", False, "", True)
+
+
+def test_gemini_english_first_packet_shows_while_partial_term_and_digits_still_held():
+    """round2 回归：en→zh 的 Gemini 首包曾因 preview(previous="") 返回空串被整条吞掉。"""
+    b = ip.Boundaries(Glossary([Term("heart failure", "心衰", "en", "zh")]), "en", "zh", "")
+    s = ip.Session(b)
+    assert b.preview("", "It remains a good", live_first=True) == "It remains a good"
+    assert s.display_source(1, "", "It remains a good", False, "", True) == "It remains a good"
+    assert s.display_source(2, "", "heart", False, "", True) == "", "未说完的术语首词仍扣住"
+    assert s.display_source(3, "", "2024", False, "", True) == "", "尾部数字仍扣住"
+    # 非 Gemini 首包行为不变（仍等上一包确认词前缀）
+    s2 = ip.Session(ip.Boundaries(None, "en", "zh", ""))
+    assert not s2.display_source(1, "", "It remains", False, "", False)
+
+
+def test_gemini_english_revised_early_packet_falls_back_without_empty_source():
+    """Gemini 早期改词（与上一包无共同前缀词）时 preview 仍为空，但行已有已展示原文时
+    保留旧展示（不回退成空），新行仍由 engine 兜底回落原文。"""
+    b = ip.Boundaries(None, "en", "zh", "")
+    s = ip.Session(b)
+    assert s.display_source(1, "", "Like the", False, "", True) == "Like the"
+    # 与上一包无共同词前缀：不回退成空串，保留已展示原文
+    assert s.display_source(1, "Like the", "Precisely.", False, "", True) == "Like the"
+    assert s.display_source(1, "Precisely.", "Precisely. The robotics", False, "", True) == "Precisely."
+    # 非 Gemini 首包仍为空（行为不变）
+    assert not s.display_source(5, "", "Like the", False, "", False)
 
 
 def test_gemini_display_offsets_use_the_first_reading_after_spacing_and_revisions():

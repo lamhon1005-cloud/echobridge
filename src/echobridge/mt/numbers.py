@@ -155,21 +155,13 @@ def revised(state, text, *, final):
 
 
 def verify_translation(source, result):
-    """Repair a single changed literal, never a unit conversion or reordered list."""
-    a = list(_LITERAL.finditer(source))
-    b = list(_LITERAL.finditer(result))
-    if not a or len(a) != len(b):
-        return result
-    mismatches = [i for i in range(len(a)) if _key(a[i]) != _key(b[i])]
-    if len(mismatches) != 1:
-        return result
-    i = mismatches[0]
-    if _scale(a[i]) != _scale(b[i]):
-        return result
-    # Never overwrite a formatted equivalent or a timestamp conversion.
-    if _value(a[i]) == _value(b[i]) or re.search(r"\d:\d|\d/\d", source + " " + result):
-        return result
-    return _put(result, b, {i: a[i].group()})[0]
+    """Read-only pass-through: never overwrite translated digits with source literals.
+
+    Numerical comparison is handled read-only by ``facts.check_facts``; unknown
+    units or unit conversions (e.g. 2 kWh -> 2000 瓦时, 32°F -> 0°C, 1 TB -> 1000 GB)
+    must never be mutated in place.
+    """
+    return result
 
 
 def numeric_only(before, after):

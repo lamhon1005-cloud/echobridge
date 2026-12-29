@@ -1,5 +1,9 @@
-"""Record the first actual Qt paints of audited translations in each window."""
-from PySide6.QtCore import QEvent, QObject, QTimer
+"""Record the first actual Qt paints of audited translations in each window.
+
+Hot-path paint callbacks only enqueue timestamps and ids to MtAudit (zero disk I/O
+and zero text duplication). Background flushing is owned by MtAudit.
+"""
+from PySide6.QtCore import QEvent, QObject
 from PySide6.QtWidgets import QLabel
 
 from .overlay import SubtitleRow
@@ -17,18 +21,26 @@ class MtPaintAudit(QObject):
         self.part_finals = {}
         self.seen = set()
         self.seen_parts = set()
-        self.flush_timer = QTimer(self)
-        self.flush_timer.setSingleShot(True)
-        self.flush_timer.timeout.connect(ledger.flush)
+        self._run_no = None
         application.installEventFilter(self)
 
     def close(self):
         self.parent().removeEventFilter(self)
-        self.flush_timer.stop()
         self.ledger.flush()
         self.deleteLater()
 
     def observe(self, event):
+        meta = event.meta or {}
+        if meta.get("run") is not None:
+            try:
+                self._run_no = int(meta["run"])
+            except (TypeError, ValueError):
+                pass
+        if event.kind == "retract" and event.seg_id:
+            self.active_rows.discard(event.seg_id)
+            self.finals.pop(event.seg_id, None)
+            self.part_finals = {k: v for k, v in self.part_finals.items() if k[0] != event.seg_id}
+            return
         if event.kind not in ("translation", "draft_translation") or not event.text:
             return
         if len(self.active_rows) >= 512 and event.seg_id not in self.active_rows:
@@ -41,11 +53,22 @@ class MtPaintAudit(QObject):
             self.part_finals = {k: v for k, v in self.part_finals.items() if k[0] in retained}
         self.active_rows.add(event.seg_id)
         if event.kind == "translation":
-            self.finals[event.seg_id] = (event.meta.get("cover_rev", event.meta.get("rev")),
-                                         " ".join(event.text.split()))
-        elif event.meta.get("caption_only") and event.meta.get("caption_committed"):
-            idx = event.meta.get("caption_index", 0)
-            rev = event.meta.get("cover_rev", event.meta.get("rev"))
+            rev = meta.get("cover_rev", meta.get("rev"))
+            prev = self.finals.get(event.seg_id)
+            if prev is None or rev is None or prev[0] is None or int(rev) >= int(prev[0]):
+                self.finals[event.seg_id] = (rev, " ".join(event.text.split()))
+            self.ledger.note(
+                "paint_observed",
+                run=self._run_no,
+                row=event.seg_id,
+                rev=rev,
+                final=True,
+                panel_hidden=not self.windows[0].isVisible(),
+                overlay_hidden=not self.windows[1].isVisible(),
+            )
+        elif meta.get("caption_only") and meta.get("caption_committed"):
+            idx = meta.get("caption_index", 0)
+            rev = meta.get("cover_rev", meta.get("rev"))
             self.part_finals[(event.seg_id, idx)] = (rev, " ".join(event.text.split()))
 
     def eventFilter(self, obj, event):
@@ -61,11 +84,9 @@ class MtPaintAudit(QObject):
             return False
         view = "panel" if isinstance(row, SegmentItem) else "overlay"
         key = (view, row.seg_id)
-        wrote = False
         if key not in self.first:
             self.first.add(key)
-            self.ledger.note("first_paint", view=view, row=row.seg_id)
-            wrote = True
+            self.ledger.note("first_paint", run=self._run_no, view=view, row=row.seg_id)
         final_style = (row._dst_color == row._DST_FINAL_COLOR if view == "panel"
                        else obj.objectName() == "dst")
         if final_style:
@@ -80,8 +101,9 @@ class MtPaintAudit(QObject):
                 pkey = (*key, bidx, p_rev)
                 if text == p_expected and pkey not in self.seen_parts:
                     self.seen_parts.add(pkey)
-                    self.ledger.note("part_final_paint", view=view, row=row.seg_id, idx=bidx, rev=p_rev)
-                    wrote = True
+                    self.ledger.note(
+                        "part_final_paint", run=self._run_no, view=view, row=row.seg_id, idx=bidx, rev=p_rev
+                    )
             rev, expected = self.finals.get(row.seg_id, (None, None))
             if expected is not None and (*key, rev) not in self.seen:
                 matched = text == expected
@@ -92,12 +114,13 @@ class MtPaintAudit(QObject):
                         for b in blocks
                     )
                     if all_final:
-                        joined = " ".join(" ".join(b.dst.text().split()) for b in blocks)
-                        matched = joined == expected
+                        joined_sp = " ".join(" ".join(b.dst.text().split()) for b in blocks)
+                        joined_tight = "".join("".join(b.dst.text().split()) for b in blocks)
+                        expected_tight = "".join(expected.split())
+                        matched = (joined_sp == expected) or (joined_tight == expected_tight)
                 if matched:
                     self.seen.add((*key, rev))
-                    self.ledger.note("final_paint", view=view, row=row.seg_id, rev=rev)
-                    wrote = True
-        if wrote and not self.flush_timer.isActive():
-            self.flush_timer.start(250)
+                    self.ledger.note(
+                        "final_paint", run=self._run_no, view=view, row=row.seg_id, rev=rev
+                    )
         return False

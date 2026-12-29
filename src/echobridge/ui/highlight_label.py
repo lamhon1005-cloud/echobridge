@@ -21,13 +21,17 @@ class HighlightLabel(QLabel):
         super().__init__(text, parent)
         self.setTextFormat(Qt.TextFormat.PlainText)
         self._spans: tuple[Span, ...] = ()
+        self._draw_spans: tuple[Span, ...] = ()
         self._layouts_cache: dict = {}
 
     # --- spans ---------------------------------------------------------
     def setText(self, text: str) -> None:  # noqa: N802
+        if text == self.text():
+            return
         # 文本变化后旧 spans 的下标不再可信，统一失效。
-        if getattr(self, "_spans", ()):
+        if getattr(self, "_spans", ()) or getattr(self, "_draw_spans", ()):
             self._spans = ()
+            self._draw_spans = ()
             self._layouts_cache.clear()
             self.updateGeometry()
         super().setText(text)
@@ -51,17 +55,23 @@ class HighlightLabel(QLabel):
                     continue
                 length = min(length, text_len - start)
             normalized.append((start, length, color, bold, scale, tint))
-        normalized.sort(key=lambda s: (s[0], -s[1]))
-        new = tuple(normalized)
-        if new == self._spans:
+        # 绘制保留调用方层叠顺序（尾区灰字在前、术语高亮在后），避免跨边界术语后半截被灰字覆盖；
+        # highlights() 仍返回按 (start, -length) 归一化的有序元组。
+        new_draw = tuple(normalized)
+        new_sorted = tuple(sorted(normalized, key=lambda s: (s[0], -s[1])))
+        if new_draw == self._draw_spans and new_sorted == self._spans:
             return
-        self._spans = new
+        self._draw_spans = new_draw
+        self._spans = new_sorted
         self._layouts_cache.clear()
         self.updateGeometry()
         self.update()
 
     def highlights(self) -> tuple[Span, ...]:
         return self._spans
+
+    def draw_highlights(self) -> tuple[Span, ...]:
+        return self._draw_spans
 
     # --- layout --------------------------------------------------------
     def _char_format(self, _, color: str, bold: bool, scale: int, tint: bool) -> QTextCharFormat:
@@ -113,12 +123,12 @@ class HighlightLabel(QLabel):
         available = self._available_width(width)
         font = QFont(self.font())
         align = self.alignment()
-        key = (available, font.key(), text, int(align), self._spans)
+        key = (available, font.key(), text, int(align), self._draw_spans)
         cached = self._layouts_cache.get(key)
         if cached is not None:
             return cached
 
-        spans = self._spans
+        spans = self._draw_spans
         opt = QTextOption()
         opt.setWrapMode(QTextOption.WrapMode.WordWrap)
         layouts = []

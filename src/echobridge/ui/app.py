@@ -24,6 +24,7 @@ from ..drain import stop_and_wait, timeout_note
 from ..events import Event
 from ..usage import UsageTracker
 from .background import run_background
+from .event_order import SessionEventFilter
 from .fonts import apply_ui_font
 from .mt_paint_audit import MtPaintAudit
 from .overlay import Overlay
@@ -49,10 +50,11 @@ class Bridge(QObject):
 class Application:
     def __init__(self, cfg: AppConfig) -> None:
         self._mt_paint_audit = None
+        self._event_filter = SessionEventFilter()
         self.cfg = cfg
         # 仅用于判断「这次保存是否需要重建引擎」：ui/terms 都是运行中热更新项。
         self._engine_cfg_snapshot = self._engine_cfg_view()
-        self.app = QApplication(sys.argv)
+        self.app = QApplication.instance() or QApplication(sys.argv)
         # 全局装上：滚轮别把下拉/数字框的值滚歪了
         install_wheel_guard(self.app)
         self.app.setApplicationName("EchoBridge")
@@ -86,6 +88,10 @@ class Application:
         self._restart_pending = False
         # 关窗状态：idle（正常）/ draining（已拦截，后台等收尾）/ authorized（已授权退出）
         self._close_state = "idle"
+        #: 关窗收尾分类："" / "draining" / "stopped_incomplete" / "completed"
+        self._close_outcome = ""
+        #: 防止 _flush_bridge_events 重入导致递归派发
+        self._flushing_events = False
         #: 本次关窗的排空结果；aboutToQuit 复用它，不重新发起停止
         self._quit_result: dict | None = None
         # 宿主总预算：从发起停止起算，覆盖 close/排空/收尾（见 P4-07-C）
@@ -200,12 +206,29 @@ class Application:
         except OSError as exc:
             QMessageBox.warning(self.panel,"保存开关失败",str(exc))
 
+    def _flush_bridge_events(self) -> None:
+        if self._flushing_events:
+            return
+        if threading.current_thread() is not threading.main_thread():
+            return
+        self._flushing_events = True
+        try:
+            QCoreApplication.sendPostedEvents(self.bridge, QEvent.Type.MetaCall)
+        finally:
+            self._flushing_events = False
+
     def _end_meeting(self, discard=False):
-        if self.meeting is not None:
-            if self._engine is not None:
-                self._engine.audio_observer = None
-            self.meeting.finish(discard)
-            self.meeting = None
+        if self.meeting is None:
+            return
+        if not discard:
+            self._flush_bridge_events()
+        meeting = self.meeting
+        if meeting is None:
+            return
+        self.meeting = None
+        if self._engine is not None:
+            self._engine.audio_observer = None
+        meeting.finish(discard)
 
     def _meeting_finished(self, error):
         if error:
@@ -248,13 +271,31 @@ class Application:
         from ..capabilities import has_builtin_translation
 
         target = None
-        if (self.cfg.mt.provider == "llamacpp" and self.cfg.mode == "interp"
+        local_light = (
+            self.cfg.mt.provider == "llamacpp"
+            or (
+                bool(getattr(self.cfg.deepseek, "turbo_local_draft", False))
+                and self.cfg.mt.provider in ("deepseek", "dashscope_mt")
+            )
+        )
+        if (local_light and self.cfg.mode == "interp"
                 and not has_builtin_translation(self.cfg.asr.provider)):
             local = self.cfg.local_mt
-            params = local.parameters()
-            gguf = str(local.files.get(local.model, ""))
-            target = (gguf, local.model.strip(), params.threads, params.ctx,
-                      params.num_predict, self.cfg.local_inference.parallel)
+            if self.cfg.mt.provider in ("deepseek", "dashscope_mt"):
+                # 与运行时 AsyncLocalTurboClient 共用同一个解析入口：优先 q4，
+                # 找不到 GGUF 直接不亮灯/不预热，绝不用错模型双开 llama-server。
+                from ..mt.local_turbo_async import resolve_turbo_spec
+
+                spec, tag = resolve_turbo_spec(self.cfg)
+                if spec is not None and not spec.missing():
+                    params = local.parameters(tag)
+                    target = (str(spec.model), tag, params.threads, params.ctx,
+                              params.num_predict, self.cfg.local_inference.parallel)
+            else:
+                params = local.parameters()
+                gguf = str(local.files.get(local.model, ""))
+                target = (gguf, local.model.strip(), params.threads, params.ctx,
+                          params.num_predict, self.cfg.local_inference.parallel)
         if target == self._local_mt_target:
             return
         self._local_mt_target = target
@@ -268,20 +309,44 @@ class Application:
         self._local_mt_needs_preload = True
         self._check_local_mt()
 
+    def _invalidate_local_mt(self) -> None:
+        """切换模型或关窗时递增代号并停表，确保飞行中的旧预热结果被拒接。"""
+        self._local_mt_generation += 1
+        self._local_mt_target = None
+        self._local_mt_warm = False
+        timer = getattr(self, "_local_mt_timer", None)
+        if timer is not None:
+            timer.stop()
+
     def _check_local_mt(self) -> None:
         from ..mt.llama import build
 
-        if self._local_mt_target is None:
+        if (
+            self._local_mt_target is None
+            or getattr(self, "_close_state", "idle") != "idle"
+            or getattr(self.panel, "_closing", False)
+        ):
             return
         cfg = deepcopy(self.cfg)
+        # 预热必须用与 L0 客户端逐字段相同的模型标签（deepseek/dashscope 走 q4 档），
+        # 否则 LlamaTranslator 的 ServerSpec.key() 不同会再拉起第二个 llama-server。
+        cfg.local_mt.model = self._local_mt_target[1]
         generation = self._local_mt_generation
         preload = self._local_mt_needs_preload
 
         def check() -> bool:
+            if (
+                generation != self._local_mt_generation
+                or getattr(self, "_close_state", "idle") != "idle"
+                or getattr(self.panel, "_closing", False)
+            ):
+                return False
             try:
                 translator = build(cfg)
                 try:
                     if preload:
+                        if generation != self._local_mt_generation:
+                            return False
                         return translator.warmup()
                     # 进程被闲置回收 ≠ 不可用：下一次请求会自动拉起（约 1.5 s）。
                     # 只要这轮已经成功预热过，就不再把它翻成"未就绪"吓人。
@@ -292,8 +357,13 @@ class Application:
                 return False
 
         def done(ready: bool) -> None:
-            # The user can change model or mode while a cold load is running.
-            if generation != self._local_mt_generation:
+            # The user can change model/mode or close the window while a cold load is running.
+            if (
+                generation != self._local_mt_generation
+                or self._local_mt_target is None
+                or getattr(self, "_close_state", "idle") != "idle"
+                or getattr(self.panel, "_closing", False)
+            ):
                 return
             self._local_mt_warm = self._local_mt_warm or ready
             self.panel.set_local_mt_light("已就绪" if ready else "未就绪", cfg.local_mt.model)
@@ -332,6 +402,8 @@ class Application:
                 return
         continuing = self.paused
         self.paused = False
+        self._quit_result = None
+        self._close_outcome = ""
         if continuing and self.meeting is not None:
             self.meeting.resume()
         if self.cfg.ui.retain_meetings and not continuing:
@@ -663,53 +735,68 @@ class Application:
 
     # ------------------------------------------------------------------ 事件
     def _on_event(self, ev: Event) -> None:
-        # 旧场的 draining / stopped 可能迟到：场次号对不上就整条忽略，
-        # 不能让它把新场的按钮/字幕状态覆盖回“排空中/已停止”。
-        if ev.kind == "status" and ev.text in ("draining", "stopped"):
-            run = (ev.meta or {}).get("run")
-            if run is not None and int(run) != self.engine.run_no:
-                return
-        # 旧场设备错误同样要按场过滤：否则新场会被上一场拔设备的报错打断
-        if ev.kind == "error" and (ev.meta or {}).get("scope") == "capture":
-            run = (ev.meta or {}).get("run")
-            if run is not None and int(run) != self.engine.run_no:
-                return
+        meta = ev.meta or {}
+        active_run = self._engine.run_no if self._engine is not None else 0
+        # 桌面分发前统一做场次隔离、已撤回行拦截和完全重复事件去重，双窗与会议记录消费同一份事件流。
+        if not self._event_filter.allow(ev, active_run=active_run):
+            return
         if ev.kind == "status" and ev.text == "started":
             if self._mt_paint_audit is not None:
                 self._mt_paint_audit.close()
                 self._mt_paint_audit = None
             ledger = getattr(self.engine, "mt_audit", None)
             if ledger is not None:
+                ledger.note("meeting_state", run=active_run, recording_enabled=bool(self.meeting is not None))
                 self._mt_paint_audit = MtPaintAudit(self.app, ledger, self.panel, self.overlay)
         if self._mt_paint_audit is not None:
             self._mt_paint_audit.observe(ev)
         self.panel.apply_event(ev)
         self.term_overlay.apply_event(ev)
-        if self.meeting and ev.kind in ("partial","final","translation","draft_translation","sealed","retract"):
-            self.meeting.caption(ev,*self.panel.transcript_row(ev.seg_id))
+        if self.meeting and (
+            ev.kind in ("partial", "final", "translation", "draft_translation", "sealed", "retract")
+            or (ev.kind == "error" and meta.get("scope") == "mt")
+        ):
+            rec_ok = self.meeting.consume_event(ev, run_no=active_run, asr_only=(self.cfg.mode == "asr"))
+            if self._mt_paint_audit is not None and ev.kind in ("final", "translation", "retract", "error"):
+                rec_rev = meta.get("cover_rev", meta.get("src_rev", meta.get("rev")))
+                self._mt_paint_audit.ledger.note(
+                    "meeting_write",
+                    run=active_run,
+                    row=ev.seg_id,
+                    rev=rec_rev,
+                    event_kind=ev.kind,
+                    final=(ev.kind == "translation"),
+                    ok=bool(rec_ok),
+                    recording_enabled=True,
+                )
         # 隐藏时也照常更新：切到字幕条的那一刻要能看到刚才说的内容，不能是空的
         self.overlay.apply_event(ev)
-        if ev.kind == "error" and ev.meta.get("scope") == "capture":
+        if ev.kind == "error" and meta.get("scope") == "capture":
             self._fatal_capture(ev.text)
         if ev.kind == "status" and ev.text == "started":
-            dev = ev.meta.get("device") or ""
+            dev = meta.get("device") or ""
             if dev:
                 self.panel.setWindowTitle(f"{PANEL_TITLE} — {dev}")
         if ev.kind == "status" and ev.text == "draining":
-            q = int(ev.meta.get("queued") or 0)
-            fin = int(ev.meta.get("queued_finals") or 0)
+            q = int(meta.get("queued") or 0)
+            fin = int(meta.get("queued_finals") or 0)
             self.panel.set_busy(f"排空中… 剩余 {q}" if q else "排空中…")
             self.overlay.set_busy(True, f"排空中… 剩余 {q}" if q else "排空中…")
             if fin:
                 self.panel.empty.setText(f"仍在排空：{fin} 条定稿待译，请稍候…")
                 self.panel.empty.show()
         if ev.kind == "status" and ev.text == "stopped":
-            s = ev.meta.get("summary") or {}
+            s = meta.get("summary") or {}
+            incomplete = meta.get("delivery_complete_ok") is False
             if s:
+                prefix = "已停止，部分字幕未收到终译。" if incomplete else "已停止。"
                 self.panel.empty.setText(
-                    f"已停止。译文可见 p50 {s.get('可见_ms_p50', '—')} ms"
+                    f"{prefix}译文可见 p50 {s.get('可见_ms_p50', '—')} ms"
                     f"（首字 {s.get('首字_ms_p50', '—')} / 落句 {s.get('落句_ms_p50', '—')} / 翻译 {s.get('翻译_ms_p50', '—')}）"
                 )
+                self.panel.empty.show()
+            elif incomplete:
+                self.panel.empty.setText("已停止，部分字幕未收到终译。")
                 self.panel.empty.show()
             self._on_stopped()
 
@@ -792,10 +879,12 @@ class Application:
             return
         active = self._engine is not None and (self._engine.running or self._engine.draining)
         if not self._starting and not active:
+            self._invalidate_local_mt()
             event.accept()
             return
         event.ignore()
         self._close_state = "draining"
+        self._invalidate_local_mt()
         if not self._starting:
             self._begin_quit_drain()
 
@@ -808,15 +897,31 @@ class Application:
 
     def _drain_then_quit(self) -> None:
         res = stop_and_wait(self.engine, self._quit_budget_s)
-        self._quit_result = res
-        if res["drain_ok"]:
-            self.bridge.quitReady.emit()
-        else:
+        if not res["drain_ok"]:
+            res["close_outcome"] = "draining"
+            self._close_outcome = "draining"
+            self._quit_result = res
             print(f"[quit] {timeout_note(res)}", flush=True)
             self.bridge.drainTimeout.emit(int(res.get("queued_finals") or 0))
+            return
+        if res.get("delivery_complete_ok", True):
+            res["close_outcome"] = "completed"
+            self._close_outcome = "completed"
+        else:
+            res["close_outcome"] = "stopped_incomplete"
+            self._close_outcome = "stopped_incomplete"
+            unconfirmed = res.get("unconfirmed_rows") or {}
+            unfinished = res.get("unfinished_tasks") or []
+            print(
+                f"[quit] stopped_incomplete: unfinished={len(unfinished)} unconfirmed={len(unconfirmed)}",
+                flush=True,
+            )
+        self._quit_result = res
+        self.bridge.quitReady.emit()
 
     def _finish_quit(self) -> None:
         """授权退出：先放行关窗，再退事件循环。"""
+        self._invalidate_local_mt()
         self._end_meeting()
         self._close_state = "authorized"
         self.panel.close()      # closeEvent 看到 authorized 会 accept
@@ -847,6 +952,7 @@ class Application:
     def _on_quit(self) -> None:
         # 兜底：不是通过窗口 closeEvent 退出的（脚本/信号）。
         # 已经等过就复用结果，不重复发起停止；没等过才补一次有界等待。
+        self._invalidate_local_mt()
         try:
             engine = self._engine
             current = engine.run_no if engine is not None else None
@@ -870,7 +976,6 @@ class Application:
             # During an externally triggered quit the GUI may have been waiting
             # synchronously for the engine. Consume its queued final captions first.
             self._close_state = "authorized"
-            QCoreApplication.sendPostedEvents(self.bridge, QEvent.Type.MetaCall)
             self._end_meeting()
         try:
             self.cfg.save()

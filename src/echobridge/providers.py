@@ -116,6 +116,8 @@ def _bootstrap() -> None:
     # 腾讯云 TokenHub 的 HY-MT3 专用翻译模型（OpenAI 兼容，复用 llm 的实现）
     register_mt("tencent_mt", "echobridge.mt.tencent", "build")
     register_mt("deepseek", "echobridge.mt.deepseek", "build")
+    # 阿里云百炼极速顺句翻译（qwen-mt-flash 首译 + qwen-flash 前缀续写）
+    register_mt("dashscope_mt", "echobridge.mt.dashscope_mt", "build")
     # 本地 Hy-MT3：llama.cpp 的 OpenAI 兼容端点（GGUF 由本进程拉起）
     register_mt("llamacpp", "echobridge.mt.llama", "build")
     register_mt("baidu", "echobridge.mt.baidu", "build")

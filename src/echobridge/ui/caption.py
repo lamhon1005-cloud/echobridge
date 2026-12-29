@@ -24,6 +24,64 @@ from .textflow import align_sentences, split_sentences
 _SPOKEN_UNIT = re.compile(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*|[\u3400-\u9fff]")
 
 
+def display_safe_text(text: str) -> str:
+    """把缺字形的罕见连字符换成等形 ASCII 连字符，避免 Windows 字体回退一次性卡顿。
+
+    U+2011（non-breaking hyphen）在默认界面字体（Microsoft YaHei UI）里没有字形：
+    Windows 平台插件第一次对它做 shaping / horizontalAdvance 会在 UI 线程做一次
+    DirectWrite 字体回退枚举，实测 ~0.75–0.95s（round2 S3-zhfin：
+    `panel._reflow(seg12)` 同步阻塞 954.6ms 就发生在 "so‑called" 上；之后同进程再测
+    0.04ms）。我们自己折行，窄空格连字符与普通连字符同形，直接归一为 "-"；
+    一对一替换不改变字符数，已锁亮字偏移等按长度折算的逻辑不受影响。
+    """
+    text = text or ""
+    return text.replace("\u2011", "-") if "\u2011" in text else text
+
+
+def chunk_committed_lengths(total: str, chunks: list[str], committed_len: int | None) -> list[int | None]:
+    """把整行已锁亮字数折算成每个展示块前部应保持亮字的字符数。
+
+    只有展示块拼接后与整行正文（忽略空白与折行）一致时才换算；
+    对不上（或拿不到 committed_len）时全部返回 None，调用方退回旧样式。
+    """
+    if committed_len is None or not chunks:
+        return [None] * len(chunks)
+    total = total or ""
+    try:
+        committed = max(0, min(len(total), int(committed_len)))
+    except (TypeError, ValueError):
+        committed = 0
+    # 展示文本经 display_safe_text 归一（字符数不变）；比对与计数口径要同步归一，
+    # 否则含 U+2011 等罕见连字符的行会永远对不上而丢掉锁区亮字。
+    flat_total = "".join(ch for ch in display_safe_text(total) if not ch.isspace())
+    flat_chunks = "".join(ch for chunk in chunks for ch in display_safe_text(chunk) if not ch.isspace())
+    if flat_total != flat_chunks:
+        return [None] * len(chunks)
+    need = sum(1 for ch in total[:committed] if not ch.isspace())
+    out: list[int | None] = []
+    seen = 0
+    for chunk in chunks:
+        remaining = need - seen
+        count = sum(1 for ch in chunk if not ch.isspace())
+        if remaining <= 0:
+            out.append(0)
+        elif remaining >= count:
+            out.append(len(chunk))
+        else:
+            got = 0
+            pos = len(chunk)
+            for index, ch in enumerate(chunk):
+                if ch.isspace():
+                    continue
+                got += 1
+                if got == remaining:
+                    pos = index + 1
+                    break
+            out.append(pos)
+        seen += count
+    return out
+
+
 class SpokenCaptions(dict):
     """Both windows share reading groups from the first source event; MT breaks only align translations."""
 
@@ -31,6 +89,7 @@ class SpokenCaptions(dict):
         super().__init__(*args, **kwargs)
         self._enabled: bool = enabled
         self._store = ReadingGroupStore()
+        self._committed_len: dict[int, int] = {}
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
@@ -38,9 +97,11 @@ class SpokenCaptions(dict):
     def clear(self) -> None:
         super().clear()
         self._store.clear()
+        self._committed_len.clear()
 
     def pop(self, key, *args):
         self._store.drop(key)
+        self._committed_len.pop(key, None)
         return super().pop(key, *args)
 
     def handles(self, row: int) -> bool:
@@ -56,36 +117,101 @@ class SpokenCaptions(dict):
         if not self._store.has_row(row):
             if not active or "spoken_source" not in event.meta:
                 return False
-        shown = event.meta.get("spoken_source", event.text)
+        shown = event.meta.get("spoken_source") or event.text
         if not (shown or "").strip():
             return self._store.has_row(row)
         self._store.note_source(row, shown, event.text, final=event.kind == "final")
         return True
 
     def sync_numbers(self, event, targets):
-        patch = event.meta.get("spoken_numbers")
-        row = event.seg_id
-        if patch and (row in self or self._store.has_row(row)) and row in targets:
-            old, new, breaks = patch
-            text, draft = targets[row]
-            if text == old and numeric_only(old, new):
-                targets[row] = (new, draft)
-                if row in self or breaks is not None:
-                    self[row] = breaks
-                self._store.sync_numbers(row, old, new, breaks)
+        # 清理跳过前缀保护的数字专用改写通道：数字改口走普通原文修订重译。
+        return
 
-    def accept(self, event, previous, *, source_fallback: str = ""):
+    def revoke_for_revision(self, row: int, keep_target_len: int = 0) -> None:
+        """合法事实修订到达时撤销 keep_target_len 之后的旧亮字锁与旧分组。"""
+        keep = max(0, int(keep_target_len or 0))
+        if keep <= 0:
+            self._committed_len.pop(row, None)
+            self._store.drop(row)
+            super().pop(row, None)
+        else:
+            prev_len = self._committed_len.get(row, 0)
+            self._committed_len[row] = min(prev_len, keep)
+            self._store.drop(row)
+
+    def check_accept(
+        self, event, previous, *, revision: dict | None = None, replace_draft: bool = False
+    ) -> tuple[bool, str]:
+        """纯校验译文/草稿是否允许被 SpokenCaptions 受理（绝不修改任何状态）。"""
         breaks = event.meta.get("spoken_breaks")
         row = event.seg_id
+        has_committed = "spoken_committed_len" in event.meta
+        new_len = 0
+        numeric_ok = False
+        has_revision = revision is not None
+        reset_draft = bool(replace_draft and not has_revision)
+        keep_len = max(0, int(revision.get("keep_target_len") or 0)) if has_revision else 0
+        if has_committed and not reset_draft:
+            # 亮字锁 + 灰字尾：已锁亮字永不被改写，亮字区只增不减（合法事实修订或普通草稿替换除外）。
+            prev_len = self._committed_len.get(row, 0)
+            eff_prev_len = min(prev_len, keep_len) if has_revision else prev_len
+            prev_locked = (previous or "")[:eff_prev_len]
+            try:
+                new_len = min(len(event.text), max(0, int(event.meta["spoken_committed_len"])))
+            except (TypeError, ValueError):
+                new_len = 0
+            if prev_locked and not event.text.startswith(prev_locked):
+                return False, "revision_keep_prefix_violation" if has_revision else "locked_prefix_violation"
+            if new_len < eff_prev_len:
+                return False, "revision_committed_len_shrunk" if has_revision else "committed_len_shrunk"
+            # 草稿流式防缩回兜底：未推进落锁且非合法修订时，拒收把已显译文截短成真前缀的中间草稿。
+            if (
+                event.kind == "draft_translation"
+                and not has_revision
+                and new_len <= prev_len
+                and previous
+                and len(event.text) < len(previous)
+                and previous.startswith(event.text)
+            ):
+                return False, "draft_truncation"
         managed = row in self or self._store.has_row(row)
-        if managed:
+        if managed and not has_revision and not reset_draft:
             if row in self and breaks is None:
-                return False
-            if previous and not event.text.startswith(previous):
-                patch = event.meta.get("spoken_numbers")
-                if (not patch or patch != (previous, event.text, breaks)
-                        or not numeric_only(previous, event.text)):
-                    return False
+                return False, "missing_spoken_breaks"
+            # 带 spoken_committed_len 时已由上面的前缀/单调校验替代整串 startswith。
+            if not has_committed and previous and not event.text.startswith(previous):
+                return False, "managed_prefix_violation"
+        return True, ""
+
+    def accept(
+        self,
+        event,
+        previous,
+        *,
+        source_fallback: str = "",
+        revision: dict | None = None,
+        replace_draft: bool = False,
+    ):
+        ok, _ = self.check_accept(event, previous, revision=revision, replace_draft=replace_draft)
+        if not ok:
+            return False
+        breaks = event.meta.get("spoken_breaks")
+        row = event.seg_id
+        has_committed = "spoken_committed_len" in event.meta
+        has_revision = revision is not None
+        reset_draft = bool(replace_draft and not has_revision)
+        if reset_draft:
+            self._store.drop(row)
+            super().pop(row, None)
+        if has_committed:
+            try:
+                new_len = min(len(event.text), max(0, int(event.meta["spoken_committed_len"])))
+            except (TypeError, ValueError):
+                new_len = 0
+            if has_revision or reset_draft:
+                self._committed_len[row] = new_len
+            else:
+                self._committed_len[row] = max(new_len, self._committed_len.get(row, 0))
         if breaks is not None:
             self[row] = breaks
             if self._enabled and not self._store.has_row(row):
@@ -425,6 +551,20 @@ def translation_fits(cfg: AppConfig, covered: str, source: str) -> bool:
     if cfg.asr.provider == "volc" and cfg.mt.source_lang == "en" and short_caption(cfg, covered):
         return is_prefix_version(source, covered)
     return True
+
+
+def keep_interrupted_caption(parts_by_row, cfg, sources, order, preview: Event | None, error: Event) -> None:
+    """句块流异常结束前，保留仍属于当前正文的预览。只写显示用的草稿槽。"""
+    row = error.seg_id
+    if (preview is None or preview.seg_id != row or row not in sources
+            or "caption_index" not in preview.meta or not preview.text.strip()
+            or not order.validate_error(row, error.meta)[0]
+            or not order.validate_translation(row, preview.kind, preview.meta)[0]):
+        return
+    part = parts_by_row.get(row, {}).get(preview.meta["caption_index"])
+    if part and (not part.draft or not is_prefix_version(part.text, preview.text)):
+        return
+    store_caption(parts_by_row, cfg, sources[row][0], preview)
 
 
 def store_caption(parts_by_row: dict[int, dict[int, CaptionPart]], cfg: AppConfig,

@@ -353,6 +353,10 @@ class QwenCloudAsr(AliyunNlsAsr):
         self._last_final = 0
         #: 已经定稿、还没被 `take_final` 取走的回合（一段一行）。
         self._turns: deque[str] = deque()
+        self._turn_metas: deque[dict] = deque()
+        self._delivery_seq: int = 0
+        self._open_soft_cuts: list[dict] = []
+        self._final_meta_sink = None
         #: 正在说的那一句：`sentence_id` / 当前整句全量 / 已交付出去的字数。
         self._open_sid = 0
         self._open_text = ""
@@ -361,6 +365,7 @@ class QwenCloudAsr(AliyunNlsAsr):
         self._prev_rest = ""
         self._shown_open = ""
         self._turn_held = False
+        self._interim_sink = None
         self._cond = _SpeechConditioner() if self._zh_soft_cut else None
 
     # ------------------------------------------------------------------ 端点
@@ -431,6 +436,8 @@ class QwenCloudAsr(AliyunNlsAsr):
                     # 新连接的服务端句号从 1 重新算，旧账必须作废
                     self._last_final = 0
                     self._turns.clear()
+                    self._turn_metas.clear()
+                    self._open_soft_cuts.clear()
                     self._open_sid = 0
                     self._open_text = ""
                     self._consumed = 0
@@ -534,17 +541,22 @@ class QwenCloudAsr(AliyunNlsAsr):
             return
         text = str(sentence.get("text") or "").strip()
         final = bool(sentence.get("sentence_end"))
+        interim_cb = None
+        live_text = ""
         with self._final_lock:
+            prev_open = self._open_text
+            prev_consumed = self._consumed
             if sid != self._open_sid:
                 if sid <= self._last_final:
                     return                      # 迟到重发的旧句，已经交付过
-                # 换句了：上一句没等到 sentence_end 就被服务端丢了，先把尾巴交出去
-                self._flush_open_locked()
+                # 换句了：上一句没等到 sentence_end 就被服务端丢了，标明未确认尾巴交出
+                self._flush_open_locked(server_final=False)
                 self._open_sid, self._open_text, self._consumed = sid, "", 0
                 self._cut_anchor = ""
                 self._prev_rest = ""
                 self._shown_open = ""
                 self._turn_held = False
+                self._open_soft_cuts.clear()
             if text:
                 if self._zh_soft_cut and self._consumed > 0:
                     self._consumed = _realign_consumed(text, self._consumed, self._cut_anchor)
@@ -552,21 +564,87 @@ class QwenCloudAsr(AliyunNlsAsr):
                     self._consumed = _realign_en_consumed(text, self._consumed, self._cut_anchor)
                 self._open_text = text          # 整句全量覆盖，顺带纠正上一版
             if final:
-                self._flush_open_locked(split_long=self._zh_soft_cut or self._en_soft_cut)
+                # 服务端真定稿到达：先核对本句已软切边界是否被缩短或改写，必要时发出修订元信息
+                rev_callback_args = self._reconcile_soft_cuts_on_final_locked(sid, text)
+                self._flush_open_locked(
+                    split_long=self._zh_soft_cut or self._en_soft_cut, server_final=True
+                )
                 self._last_final = max(self._last_final, sid)
                 self._open_sid = 0
                 self._cut_anchor = ""
                 self._prev_rest = ""
                 self._shown_open = ""
                 self._turn_held = False
-            elif self._zh_soft_cut and self._soft_cut_zh_locked():
-                pass
-            elif self._en_soft_cut and self._soft_cut_en_locked():
-                pass
-            elif len(self._open_text) - self._consumed >= HARD_CAP_CHARS:
-                self._cut_at_gap_locked()
+                self._open_soft_cuts.clear()
+            else:
+                rev_callback_args = None
+                if self._zh_soft_cut and self._soft_cut_zh_locked():
+                    pass
+                elif self._en_soft_cut and self._soft_cut_en_locked():
+                    pass
+                elif len(self._open_text) - self._consumed >= HARD_CAP_CHARS:
+                    self._cut_at_gap_locked()
             if not final and (self._zh_soft_cut or self._en_soft_cut):
                 self._prev_rest = self._open_text[self._consumed :]
+            if (
+                not final
+                and self._interim_sink is not None
+                and not self._turns
+                and (self._open_text != prev_open or self._consumed != prev_consumed)
+            ):
+                interim_cb = self._interim_sink
+                live_text = self._visible_text_locked()
+        if rev_callback_args is not None and self._final_meta_sink is not None:
+            try:
+                self._final_meta_sink(*rev_callback_args)
+            except Exception:
+                pass
+        if interim_cb is not None and live_text:
+            try:
+                interim_cb(live_text)
+            except Exception:
+                pass
+
+    def _enqueue_turn_locked(self, piece: str, *, origin: str, sid: int, span: tuple[int, int] | None = None, is_server_final: bool = False, truncated: bool = False) -> dict:
+        self._delivery_seq += 1
+        did = self._delivery_seq
+        meta = {
+            "turn_id": int(sid),
+            "delivery_id": did,
+            "parent_delivery_id": None,
+            "origin": origin,
+            "is_revision": False,
+            "is_true_server_final": bool(is_server_final),
+            "truncated": bool(truncated),
+            "source_span": list(span) if span is not None else [0, len(piece)],
+        }
+        self._turns.append(piece)
+        self._turn_metas.append(meta)
+        return meta
+
+    def _reconcile_soft_cuts_on_final_locked(self, sid: int, final_text: str):
+        """若权威 sentence_end 定稿把最近一次软切缩短或实质改写，发出归属修正而非静默错位。"""
+        if not self._open_soft_cuts or not final_text:
+            return None
+        last = self._open_soft_cuts[-1]
+        if last.get("taken") and len(final_text.strip()) < len(last["text"].strip()):
+            self._delivery_seq += 1
+            rev_meta = {
+                "turn_id": int(sid),
+                "delivery_id": self._delivery_seq,
+                "parent_delivery_id": last["meta"]["delivery_id"],
+                "origin": "server_final",
+                "is_revision": True,
+                "is_true_server_final": True,
+                "truncated": False,
+                "previous_text": last["text"],
+                "prev_source_span": list(last["meta"].get("source_span") or [0, len(last["text"])]),
+                "new_source_span": [0, len(final_text.strip())],
+                "source_span": [0, len(final_text.strip())],
+            }
+            self._consumed = len(final_text)
+            return (last["seg_id"], final_text.strip(), "", rev_meta)
+        return None
 
     def _soft_cut_zh_locked(self) -> bool:
         """中文中译英均匀安全软切：仅在已稳定（前包骨架未改写且尾缓冲充足）的边界提前成行。"""
@@ -584,7 +662,9 @@ class QwenCloudAsr(AliyunNlsAsr):
             piece_sk = _zh_skeleton(piece)
             if not piece_sk or not _zh_skeleton(prev_rest).startswith(piece_sk):
                 break
-            self._turns.append(piece)
+            span = (self._consumed, self._consumed + cut_pos)
+            meta = self._enqueue_turn_locked(piece, origin="soft_cut", sid=self._open_sid, span=span, is_server_final=False)
+            self._open_soft_cuts.append({"text": piece, "meta": meta, "taken": False, "seg_id": 0})
             self._cut_anchor = piece_sk[-10:]
             cut_any = True
             self._consumed += cut_pos
@@ -611,7 +691,9 @@ class QwenCloudAsr(AliyunNlsAsr):
             piece_sk = _en_skeleton(piece)
             if not piece_sk or not _en_skeleton(prev_rest).startswith(piece_sk):
                 break
-            self._turns.append(piece)
+            span = (self._consumed, self._consumed + cut_pos)
+            meta = self._enqueue_turn_locked(piece, origin="soft_cut", sid=self._open_sid, span=span, is_server_final=False)
+            self._open_soft_cuts.append({"text": piece, "meta": meta, "taken": False, "seg_id": 0})
             self._cut_anchor = piece_sk[-16:]
             cut_any = True
             self._consumed += cut_pos
@@ -623,8 +705,10 @@ class QwenCloudAsr(AliyunNlsAsr):
         self._prev_rest = prev_rest
         return cut_any
 
-    def _flush_open_locked(self, *, split_long: bool = False) -> None:
+    def _flush_open_locked(self, *, split_long: bool = False, server_final: bool = True) -> None:
         """把这一句还没交付的部分整段交出去（调用方持 `_final_lock`）。"""
+        origin = "server_final" if server_final else "open_unconfirmed"
+        trunc = not server_final
         tail = self._open_text[self._consumed :].strip()
         if split_long and self._zh_soft_cut:
             while len(tail) >= _ZH_UNPUNCT_TRIGGER_LEN:
@@ -632,7 +716,7 @@ class QwenCloudAsr(AliyunNlsAsr):
                 if cut_pos and len(tail) - cut_pos >= 14:
                     head = tail[:cut_pos].strip()
                     if head:
-                        self._turns.append(head)
+                        self._enqueue_turn_locked(head, origin=origin, sid=self._open_sid, is_server_final=server_final, truncated=trunc)
                     tail = tail[cut_pos:].strip()
                 else:
                     break
@@ -642,12 +726,12 @@ class QwenCloudAsr(AliyunNlsAsr):
                 if cut_pos and len(tail) - cut_pos >= 35:
                     head = tail[:cut_pos].strip()
                     if head:
-                        self._turns.append(head)
+                        self._enqueue_turn_locked(head, origin=origin, sid=self._open_sid, is_server_final=server_final, truncated=trunc)
                     tail = tail[cut_pos:].strip()
                 else:
                     break
         if tail:
-            self._turns.append(tail)
+            self._enqueue_turn_locked(tail, origin=origin, sid=self._open_sid, is_server_final=server_final, truncated=trunc)
         self._consumed = len(self._open_text)
 
     def _cut_at_gap_locked(self) -> None:
@@ -658,7 +742,8 @@ class QwenCloudAsr(AliyunNlsAsr):
             cut = len(rest)
         piece = rest[:cut].strip()
         if piece:
-            self._turns.append(piece)
+            meta = self._enqueue_turn_locked(piece, origin="soft_cut", sid=self._open_sid, span=(self._consumed, self._consumed + cut), is_server_final=False)
+            self._open_soft_cuts.append({"text": piece, "meta": meta, "taken": False, "seg_id": 0})
         self._consumed += cut
 
     # ------------------------------------------------------------------ 接口
@@ -679,31 +764,39 @@ class QwenCloudAsr(AliyunNlsAsr):
         with self._final_lock:
             return self._turn_held
 
-    def _current_text(self) -> str:
+    def bind_interim_sink(self, cb) -> None:
         with self._final_lock:
-            if self._turns:
-                self._turn_held = False
-                return self._turns[0]
-            # 交出去的截点落在词间时这里会带一个前导空格，去掉再给引擎
-            rest = self._open_text[self._consumed :].strip()
-            if not (self._zh_soft_cut or self._en_soft_cut) or not rest:
-                self._turn_held = False
-                return rest
-            if self._zh_soft_cut:
-                min_pos = max(0, len(self._shown_open) - 2)
-                cand_pos, _ = _find_zh_cut_candidate(rest, min_pos=min_pos)
-            else:
-                min_pos = max(0, len(self._shown_open) - 4)
-                cand_pos, _ = _find_en_cut_candidate(rest, min_pos=min_pos)
-            if cand_pos and cand_pos < len(rest):
-                held = rest[:cand_pos].strip()
-                if not self._shown_open or len(held) >= len(self._shown_open):
-                    self._shown_open = held
-                    self._turn_held = True
-                    return held
-            self._shown_open = rest
+            self._interim_sink = cb
+
+    def _visible_text_locked(self) -> str:
+        """锁内构造当前可见文本快照；调用方必须已持有 `_final_lock`。"""
+        if self._turns:
+            self._turn_held = False
+            return self._turns[0]
+        # 交出去的截点落在词间时这里会带一个前导空格，去掉再给引擎
+        rest = self._open_text[self._consumed :].strip()
+        if not (self._zh_soft_cut or self._en_soft_cut) or not rest:
             self._turn_held = False
             return rest
+        if self._zh_soft_cut:
+            min_pos = max(0, len(self._shown_open) - 2)
+            cand_pos, _ = _find_zh_cut_candidate(rest, min_pos=min_pos)
+        else:
+            min_pos = max(0, len(self._shown_open) - 4)
+            cand_pos, _ = _find_en_cut_candidate(rest, min_pos=min_pos)
+        if cand_pos and cand_pos < len(rest):
+            held = rest[:cand_pos].strip()
+            if not self._shown_open or len(held) >= len(self._shown_open):
+                self._shown_open = held
+                self._turn_held = True
+                return held
+        self._shown_open = rest
+        self._turn_held = False
+        return rest
+
+    def _current_text(self) -> str:
+        with self._final_lock:
+            return self._visible_text_locked()
 
     def accept(self, samples):
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -739,34 +832,59 @@ class QwenCloudAsr(AliyunNlsAsr):
         with self._final_lock:
             return bool(self._turns)
 
-    def take_final(self, seg_id: int, *, with_audio: bool = False):
-        """非阻塞取件：一次交一个回合。
+    def set_final_meta_callback(self, cb) -> None:
+        with self._final_lock:
+            self._final_meta_sink = cb
 
-        没有待取回合时，把「正在说的这一句」当前这一截交出去（并记下已交付到哪），
-        免得引擎发一条空占位。服务端随后把这一句说完整时，剩下的部分会作为下一个
-        回合交出去——不丢字、不重复。
-        """
+    def take_final_with_meta(self, seg_id: int, *, with_audio: bool = False):
+        """非阻塞取件并附带真实来源元信息（区分 server_final / soft_cut / 未确认尾巴）。"""
         t0 = time.perf_counter()
+        meta: dict | None = None
         with self._final_lock:
             if self._turns:
                 text = self._turns.popleft()
+                meta = self._turn_metas.popleft() if self._turn_metas else None
+                if meta is not None:
+                    for rec in self._open_soft_cuts:
+                        if rec["meta"]["delivery_id"] == meta["delivery_id"]:
+                            rec["taken"] = True
+                            rec["seg_id"] = int(seg_id)
+                            break
             else:
                 text = self._open_text[self._consumed :].strip()
                 self._consumed = len(self._open_text)
-                if text and self._zh_soft_cut:
-                    self._cut_anchor = _zh_skeleton(text)[-10:]
-                    self._prev_rest = ""
-                    self._shown_open = ""
-                    self._turn_held = False
-                elif text and self._en_soft_cut:
-                    self._cut_anchor = _en_skeleton(text)[-16:]
-                    self._prev_rest = ""
-                    self._shown_open = ""
-                    self._turn_held = False
+                if text:
+                    self._delivery_seq += 1
+                    meta = {
+                        "turn_id": int(self._open_sid),
+                        "delivery_id": self._delivery_seq,
+                        "parent_delivery_id": None,
+                        "origin": "open_unconfirmed",
+                        "is_revision": False,
+                        "is_true_server_final": False,
+                        "truncated": True,
+                        "source_span": [0, len(text)],
+                    }
+                    if self._zh_soft_cut:
+                        self._cut_anchor = _zh_skeleton(text)[-10:]
+                        self._prev_rest = ""
+                        self._shown_open = ""
+                        self._turn_held = False
+                    elif self._en_soft_cut:
+                        self._cut_anchor = _en_skeleton(text)[-16:]
+                        self._prev_rest = ""
+                        self._shown_open = ""
+                        self._turn_held = False
         self._decode_ms = (time.perf_counter() - t0) * 1000
         if not text:
-            return None
-        return (text, "", None) if with_audio else (text, "")
+            return None, None
+        got = (text, "", None) if with_audio else (text, "")
+        return got, meta
+
+    def take_final(self, seg_id: int, *, with_audio: bool = False):
+        """非阻塞取件：一次交一个回合。"""
+        got, _meta = self.take_final_with_meta(seg_id, with_audio=with_audio)
+        return got
 
     def result(self) -> str:
         got = self.take_final(self._cur_seg)

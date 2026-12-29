@@ -11,6 +11,7 @@ P4-07-A 只保证 `Engine.stop()` 内部不丢定稿、超时只报 `draining`�
 
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 
@@ -26,19 +27,50 @@ def stop_and_wait(eng, budget_s: float = 12.0) -> dict:
     started = time.monotonic()
     deadline = started + budget
     run = getattr(eng, "run_no", None)
+    stop_kwargs: dict = {"run": run}
+    try:
+        sig = inspect.signature(eng.stop)
+        if "deadline" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            stop_kwargs["deadline"] = deadline
+    except (TypeError, ValueError):
+        pass
     # **stop() 必须在后台跑**：`asr.close()` 可能阻塞，同步调用会把宿主的
     # 总预算变成“等 close 的超时”，到期也拿不回控制权。
     # 绑定场次：等待线程可能先超时返回、用户又开了新一场，这个后台 stop
     # 才真正被调度到——不带 run 就会把第 2 场停掉。
     threading.Thread(
-        target=eng.stop, kwargs={"run": run}, name="host-stop", daemon=True
+        target=eng.stop, kwargs=stop_kwargs, name="host-stop", daemon=True
     ).start()
     ok = bool(eng.wait_drained(deadline, run=run))
     elapsed = (time.monotonic() - started) * 1000
     pending = dict(eng.pending)
+    report_fn = getattr(eng, "last_stop_report", None)
+    stop_rep = dict(report_fn(run)) if callable(report_fn) else {}
+    mt_drain_ok = stop_rep.get("mt_drain_ok")
+    if mt_drain_ok is None:
+        mt_drain_ok = bool(ok and pending.get("queued_finals", 0) == 0)
+    unfinished = list(stop_rep.get("unfinished_tasks") or ())
+    unconfirmed_rows = dict(stop_rep.get("unconfirmed_rows") or {})
+    all_latest_settled = stop_rep.get("all_latest_settled")
+    if all_latest_settled is None:
+        all_latest_settled = bool(ok and mt_drain_ok and not unfinished)
+    delivery_complete_ok = stop_rep.get("delivery_complete_ok")
+    if delivery_complete_ok is None:
+        delivery_complete_ok = bool(
+            ok and mt_drain_ok and all_latest_settled and not unfinished and not unconfirmed_rows
+        )
     return {
         "run": run,
         "drain_ok": ok,
+        "thread_exited": ok,
+        "mt_drain_ok": bool(mt_drain_ok),
+        "delivery_complete_ok": bool(delivery_complete_ok),
+        "all_latest_settled": bool(all_latest_settled),
+        "unfinished_tasks": unfinished,
+        "unconfirmed_rows": unconfirmed_rows,
+        "ui_caption_confirmed": bool(stop_rep.get("ui_caption_confirmed", False)),
         "drain_ms": round(elapsed, 1),
         "budget_ms": round(budget * 1000, 1),
         **pending,

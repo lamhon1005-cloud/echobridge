@@ -355,7 +355,7 @@ class Boundaries:
                     if len(words) > 1:
                         self.starts.setdefault(words[0], []).append(words)
 
-    def preview(self, previous, text, *, live_han=False):
+    def preview(self, previous, text, *, live_han=False, live_first=False):
         """Show confirmed whole words, withholding an unfinished glossary entry."""
         tokens = list(_TOKEN.finditer(text))
         before = keys(previous)
@@ -368,6 +368,15 @@ class Boundaries:
         # not need another network packet just to reveal its last characters.
         # Keep the existing protection for a number or incomplete Latin token.
         if live_han and tokens and re.fullmatch(r"[\u3400-\u9fff]", tokens[-1].group()):
+            count = len(tokens)
+        # A brand-new row has no previous packet to confirm against: an empty
+        # `previous` means "first packet", not "nothing confirmed".  Gemini
+        # rolling English interims (en->zh) otherwise came back as "" for the
+        # whole first packet (and for every early revision), which reached the
+        # views as `spoken_source=""` and ate the first urgent translation.
+        # Only the first packet takes this path; the glossary-prefix and
+        # trailing-number guards below still apply.
+        if live_first and not before and tokens:
             count = len(tokens)
         if count and re.search(r"\d", tokens[count-1].group()):
             count -= 1
@@ -697,6 +706,10 @@ class Spoken:
     # Right-hand ASR evidence visible when this prefix was spoken, never
     # translated or displayed on its own.
     following: tuple[str, ...] = ()
+    # R8: provenance metadata for locked prefix ownership checks.
+    source_span: tuple[int, int] = (0, 0)
+    committed_rev: int = 0
+    generation: int = 0
 
     def repaired_span(self, text):
         """Resume at the same offset after ASR changes the last one/two Hanzi.
@@ -976,6 +989,16 @@ class Session:
     onset: dict[int, float] = field(default_factory=dict)
     tried: dict[int, tuple[float, str]] = field(default_factory=dict)
 
+    def revoke_row(self, row: int) -> None:
+        """Revoke locked prefix and cached previews for a revised row."""
+        self.rows.pop(row, None)
+        self.latest.pop(row, None)
+        self.sent.pop(row, None)
+        self.previews.pop(row, None)
+        self.number_views.pop(row, None)
+        self.onset.pop(row, None)
+        self.tried.pop(row, None)
+
     def offer(self, row, previous, text, now, cfg):
         b = self.boundaries
         state = self.rows.get(row) or Spoken()
@@ -1023,24 +1046,9 @@ class Session:
         return Offer(state.source, options, lookahead[:48], "fast" if fast else "normal", paused)
 
     def number_preview(self, row, text, final, meta):
-        # The UI can update on the ASR event itself even while the MT writer
-        # is blocked in a network request. Its authoritative state stays local.
-        state = self.rows.get(row)
-        if not state:
-            return
-        owner, before = self.number_views.get(row, (state, state))
-        if owner is not state or (before is not state and before.pending != state.pending
-                                  and not numbers.numeric_only(before.pending, state.pending)):
-            self.number_views.pop(row, None)
-            before = state
-        updated = numbers.revised(before, text, final=final)
-        if updated is not before:
-            old = join(before.target, before.fragment)
-            new = join(updated.target, updated.fragment)
-            meta["spoken_numbers"] = (old, new, updated.breaks)
-            self.number_views[row] = state, updated
-        if final and updated is state:
-            self.number_views.pop(row, None)
+        # Spoken numeric changes follow normal source revision instead of mutating
+        # locked translations in place. Clear any obsolete preview view only.
+        self.number_views.pop(row, None)
 
     def replay_prefix(self, row, text):
         last, word = self.short_replay
@@ -1076,7 +1084,10 @@ class Session:
         if final:
             shown = text
         else:
-            shown = self.boundaries.preview(previous, text, live_han=gemini and self.boundaries.fast_zh)
+            shown = self.boundaries.preview(
+                previous, text, live_han=gemini and self.boundaries.fast_zh,
+                live_first=gemini and not self.boundaries.fast_zh,
+            )
             if candidate and len(candidate) > len(shown):
                 shown = candidate
         if not state or not state.source:
@@ -1114,6 +1125,13 @@ class Session:
                     if unfrozen:
                         return join_reading(locked, unfrozen, shown)
                 return locked
+            if final and not anchored_extension(state.source, shown):
+                # Final dropped the unowned old head completely (disjoint tokens):
+                # do not glue the deleted old prefix back in front of the new sentence.
+                src_k = keys(state.source)
+                shown_k = keys(shown)
+                if src_k and shown_k and src_k[0] != shown_k[0] and not (set(src_k) & set(shown_k)):
+                    return shown
             tail = unspoken_tail(state.source, shown)
         return join_reading(locked, tail, shown) if reading_zh else join(locked, tail)
 
