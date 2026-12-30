@@ -136,6 +136,27 @@ target: "美联储的量化宽松推高了10年期美债久期，而反垄断法
 输出格式：
 {{"terms":[{{"src":"...","dst":"...","alt_dst":["..."],"category":"term","explain":""}}]}}"""
 
+_AZURE_TRANSLATION_PROMPT = """
+当前原文与译文来自 Azure 实时语音翻译。同一个回合可能包含多个句子。逐句扫描原文，检查后半段以及并列的多个完整术语。短定稿也可能是单独说出的专业概念、机构名称或产品代号。
+译文可以提示领域、词义和标准写法。即使译文省略了某个术语或把它译成口语，只要原文存在明确的术语，仍须输出标准译名。使用原文里的完整连续写法作为 src，不从译文反推原文没有的词，也不补写语音识别未交付的词。
+犹豫、应答、接话和日常用词本身不算术语。符合条件的词条按原文顺序输出。"""
+
+
+def _azure_short_final(text: str) -> bool:
+    """Azure 对同一回合给出终译时，允许完整的短术语进入现有质量门禁。"""
+    if not ends_with_sentence(text):
+        return False
+    if _CJK_RE.search(text):
+        spoken = "".join(ch for ch in text if ch.isalnum())
+        return len(spoken) >= 2 and not set(spoken) <= set("嗯啊哦呃唔欸额是对好哈呀嗨哎的")
+    words = _LATIN_WORD_RE.findall(text)
+    if not words:
+        return False
+    phrase = " ".join(words).casefold()
+    return sum(ch.isalpha() for ch in phrase) >= 4 and phrase not in {
+        "okay", "yeah", "right", "well", "sure", "hello", "thank you", "that's right",
+    }
+
 
 def watch_enabled(cfg: Any) -> bool:
     terms = cfg.terms
@@ -1058,7 +1079,7 @@ class TermWatcher:
                 if old.get("provisional") and old.get("row_id") == row_id:
                     del self._q[i]
 
-    def submit_final(self, row_id: int, text: str, rev: int) -> None:
+    def submit_final(self, row_id: int, text: str, rev: int, *, paired_target: str | None = None) -> None:
         if not self._active or not (text or "").strip():
             return
         text = text.strip()
@@ -1109,7 +1130,8 @@ class TermWatcher:
         self._drop_provisional_jobs(row_id)
         # L2 入队
         if self.cfg.terms.source_mode in ("ai", "hybrid"):
-            if not self._should_ai(text):
+            azure_pair = self._uses_azure_terms() and paired_target is not None
+            if not self._should_ai(text) and not (azure_pair and paired_target and _azure_short_final(text)):
                 return
             with self._lock:
                 if self._clock() < self._backoff_until:
@@ -1117,9 +1139,12 @@ class TermWatcher:
                 if rev < self._latest_rev.get(row_id, rev):
                     return
             job = self._build_job(row_id, text, rev, l1_keys, cache_hits)
+            if azure_pair:
+                # 绑定这一版原文和 SDK 同次回包的译文，避免后台线程抢先读取空译文或上一版。
+                job["paired_target"] = paired_target.strip()
             self._enqueue_job(job)
 
-    def submit_partial(self, row_id: int, text: str) -> None:
+    def submit_partial(self, row_id: int, text: str, *, paired_target: str | None = None) -> None:
         """句中说出的稳定前缀：L1/缓存同步出词，L2 节流提前抽取，不等整句定稿。"""
         if not self._active or not (text or "").strip():
             return
@@ -1249,6 +1274,8 @@ class TermWatcher:
                 seq=seq,
                 final_seq=self._final_seq.get(row_id, 0),
             )
+            if paired_target is not None and self._uses_azure_terms():
+                job["paired_target"] = paired_target.strip()
         self._enqueue_job(job)
 
     def submit_translation(self, row_id: int, text: str) -> None:
@@ -1262,6 +1289,9 @@ class TermWatcher:
                     self._translations.pop(k, None)
 
     # ------------------------------------------------------------------ helpers
+    def _uses_azure_terms(self) -> bool:
+        return self.cfg.mode == "interp" and self.cfg.asr.provider == "azure_translate"
+
     def _should_ai(self, text: str) -> bool:
         cjk = bool(_CJK_RE.search(text))
         plain = re.sub(r"[\s\W_]+", "", text, flags=re.UNICODE)
@@ -1334,6 +1364,8 @@ class TermWatcher:
         system += f"\n\n当前开关：专有名词={proper}，专业术语/缩略词={domain}。"
         system += f"\n目标语言：{_lang_name(dst_lang)}。"
         system += f"\n需要简释：{'true' if terms.panel_show_explain else 'false'}。"
+        if self._uses_azure_terms():
+            system += "\n" + _AZURE_TRANSLATION_PROMPT
         payload = {
             "source": text,
             "target": dst_text or "",
@@ -1527,7 +1559,7 @@ class TermWatcher:
 
         if stale():
             return
-        dst_text = self._current_translation(row_id)
+        dst_text = job["paired_target"] if "paired_target" in job else self._current_translation(row_id)
         provider = self._provider()
         if provider is None:
             return

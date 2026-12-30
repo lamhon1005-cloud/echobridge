@@ -52,6 +52,132 @@ def _cfg(mode: str = "terms", source_mode: str = "hybrid") -> AppConfig:
     return cfg
 
 
+def test_azure_term_job_uses_the_matching_translation_and_only_returns_grounded_terms():
+    calls = []
+    cfg = _cfg(mode="interp", source_mode="ai")
+    cfg.asr.provider = "azure_translate"
+    cfg.mt.source_lang, cfg.mt.target_lang = "zh", "en"
+    got = []
+    payload = json.dumps({"terms": [
+        {"src": "量化宽松", "dst": "quantitative easing", "category": "term"},
+        {"src": "通胀目标", "dst": "inflation target", "category": "term"},
+    ]})
+    watcher = TermWatcher(cfg, lambda row, meta, mode: got.extend(meta["items"]),
+                          client_factory=lambda **_: _FakeClient([payload], calls=calls))
+    watcher.submit_translation(1, "A preceding translation.")
+    watcher.submit_final(1, "量化宽松。", 2, paired_target="Quantitative easing.")
+    watcher.submit_translation(1, "An unrelated later translation.")
+    watcher._process_job(watcher._q.popleft())
+
+    messages = calls[0][1]["messages"]
+    assert "逐句扫描原文" in messages[0]["content"]
+    assert json.loads(messages[1]["content"])["target"] == "Quantitative easing."
+    assert [(item["source"], item["target"]) for item in got] == [("量化宽松", "quantitative easing")]
+
+
+def test_azure_short_final_gate_respects_provider_mode_and_missing_pair():
+    cfg = _cfg(mode="interp", source_mode="ai")
+    cfg.asr.provider = "azure_translate"
+    watcher = TermWatcher(cfg, lambda *_: None)
+    watcher.submit_partial(1, "港股。")
+    watcher.submit_final(2, "港股。", 1, paired_target="")
+    watcher.submit_final(3, "嗯嗯。", 1, paired_target="Mm-hmm.")
+    watcher.submit_final(4, "Liquidity", 1, paired_target="流动性")
+    assert not watcher._q
+    watcher.submit_final(5, "Liquidity.", 1, paired_target="流动性。")
+    assert watcher._q.popleft()["paired_target"] == "流动性。"
+
+    cfg.asr.provider = "azure_speech"
+    watcher.submit_final(6, "港股。", 1, paired_target="Hong Kong equities.")
+    assert not watcher._q
+    assert "逐句扫描原文" not in watcher._messages("港股。", "", [])[0]["content"]
+
+    cfg.asr.provider = "azure_translate"
+    cfg.terms.source_mode = "glossary"
+    watcher.submit_final(7, "港股。", 1, paired_target="Hong Kong equities.")
+    assert not watcher._q
+
+
+def test_engine_delivers_azure_term_context_on_queued_and_late_finals():
+    from echobridge.engine import Engine, _Segment
+
+    class Azure:
+        name = "azure_translate"
+        provides_translation = uses_server_turns = True
+
+        def take_final(self, seg_id):
+            return "量化宽松。", "Quantitative easing."
+
+        def reset(self):
+            pass
+
+    cfg = _cfg(mode="interp", source_mode="ai")
+    cfg.asr.provider = "azure_translate"
+    cfg.mt.source_lang, cfg.mt.target_lang, cfg.mt.provider = "zh", "en", "passthrough"
+    event_log = []
+    engine = Engine(cfg, event_log.append)
+    engine._asr = Azure()
+
+    engine._take_and_publish(_Segment(id=1, t_onset=1.0, t_last_audio=2.0), 2.0, keep_vad=False, cut=False)
+    watcher = engine._term_watch
+    first_job = watcher._q.popleft()
+    assert (first_job["row_id"], first_job["text"], first_job["paired_target"]) == (
+        1, "量化宽松。", "Quantitative easing."
+    )
+    engine._on_asr_final(1, "量化宽松。流动性。", "Quantitative easing. Liquidity.")
+    late_job = watcher._q.popleft()
+    assert (late_job["row_id"], late_job["text"], late_job["paired_target"]) == (
+        1, "量化宽松。流动性。", "Quantitative easing. Liquidity."
+    )
+    assert [(ev.kind, ev.text) for ev in event_log if ev.kind == "translation"] == [
+        ("translation", "Quantitative easing."),
+        ("translation", "Quantitative easing. Liquidity."),
+    ]
+
+
+def test_engine_only_pairs_azure_term_drafts_with_the_matching_source_snapshot():
+    import numpy as np
+
+    from echobridge.engine import Engine, _Segment
+
+    source = "市场流动性和长期资本配置都受影响。"
+    target = "Market liquidity and long-term capital allocation are both affected."
+
+    class Azure:
+        name = "azure_translate"
+        provides_translation = uses_server_turns = True
+        snapshot_reads = 0
+        coverage = source
+
+        def accept(self, block):
+            return source
+
+        def take_aligned_partial(self):
+            self.snapshot_reads += 1
+            return self.coverage, target
+
+        def take_partial_translation(self):
+            return target
+
+    cfg = _cfg(mode="interp", source_mode="ai")
+    cfg.asr.provider = "azure_translate"
+    cfg.mt.source_lang, cfg.mt.target_lang, cfg.mt.provider = "zh", "en", "passthrough"
+    engine = Engine(cfg, lambda _: None)
+    asr = engine._asr = Azure()
+    block = np.zeros(320, dtype=np.float32)
+
+    engine._seg = _Segment(id=1, t_onset=1.0, t_last_audio=1.0)
+    engine._feed(block, 0.0, 1.02)
+    assert engine._term_watch._q.popleft()["paired_target"] == target
+    assert asr.snapshot_reads == 1
+
+    engine._seg = _Segment(id=2, t_onset=2.0, t_last_audio=2.0)
+    asr.coverage = "另一版原文。"
+    engine._feed(block, 0.0, 2.02)
+    assert engine._term_watch._q.popleft()["paired_target"] == ""
+    assert asr.snapshot_reads == 2
+
+
 def test_l1_glossary_sync_alias_and_boundary(tmp_path):
     path = tmp_path / "terms.csv"
     path.write_text(

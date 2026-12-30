@@ -3153,6 +3153,7 @@ class Engine:
         # 缓释引擎的刷新间隔压到 60ms：它本来就是"我们自己在控节奏"，
         # 120ms 一刷等于一次蹦四五个字，逐字的感觉就没了。
         gap = 0.06 if self._pol.reveal_cps else 0.12
+        azure_snapshot = None
         # 首字不节流：这一帧的延迟就是用户感知的"开口延迟"
         if view != seg.last_shown and (is_first or now - seg.last_emit_t >= gap):
             if is_first:
@@ -3163,28 +3164,36 @@ class Engine:
             if row_id not in self._retired_rows:
                 if not server_turns and self._fast_mt is not None:
                     self._push_fast_mt_interim_by_id(row_id, seg.id, row_text)
-                self._emit(
-                    Event(
-                        "partial",
-                        row_id,
-                        row_text,
-                        meta={
-                            "run": self._run_no,
-                            "seg": seg.id,
-                            "decode_ms": round(getattr(self._asr, "last_decode_ms", 0.0), 1),
-                            "backlog_ms": round(backlog_ms),
-                            # 原文这一版的输出序号：绘制端按同一个 vid 配对
-                            "vid": self._src_vid_for(row_id, row_text),
-                        },
-                    )
+                event = Event(
+                    "partial",
+                    row_id,
+                    row_text,
+                    meta={
+                        "run": self._run_no,
+                        "seg": seg.id,
+                        "decode_ms": round(getattr(self._asr, "last_decode_ms", 0.0), 1),
+                        "backlog_ms": round(backlog_ms),
+                        # 原文这一版的输出序号：绘制端按同一个 vid 配对
+                        "vid": self._src_vid_for(row_id, row_text),
+                    },
                 )
+                if (self.cfg.mode == "interp" and getattr(self._asr, "name", "") == "azure_translate"
+                        and self._term_watch is not None and self._term_watch.active
+                        and self.cfg.terms.source_mode in ("ai", "hybrid")):
+                    azure_snapshot = self._asr.take_aligned_partial()
+                    covered, target = azure_snapshot
+                    self._emit(event, paired_term_target=target if covered == row_text else "")
+                else:
+                    self._emit(event)
         # 识别器自带流式译文时（TranslationRecognizer），原文和译文同步刷新，
         # 不需要额外调翻译接口——这是同传体验最好的一条路。
         if getattr(self._asr, "provides_translation", False) and hasattr(
             self._asr, "take_partial_translation"
         ):
             aligned = getattr(self._asr, "take_aligned_partial", None)
-            coverage, mt = aligned() if aligned else (None, self._asr.take_partial_translation())
+            coverage, mt = azure_snapshot if azure_snapshot is not None else (
+                aligned() if aligned else (None, self._asr.take_partial_translation())
+            )
             if aligned and coverage != seg.last_shown:
                 mt = ""  # 对应的原文仍在 120 ms 节流窗口内，下一帧再一起显示。
             if mt and mt != seg.last_draft_mt:
@@ -3462,11 +3471,13 @@ class Engine:
         source_asr: object | None = None,
         link: int | None = None,
         meta: dict | None = None,
+        paired_target: str = "",
     ) -> tuple[int, str, bool] | None:
         """统一处理带回合/交付元数据的终稿与同回合修订（非 Gemini meta=None 时走原路径）。"""
         if meta is None:
             return self._publish_final(
                 seg, text, end_t, now, cut=cut, audio=audio, source_asr=source_asr, link=link,
+                paired_target=paired_target,
             )
         origin = str(meta.get("origin") or "")
         did = meta.get("delivery_id")
@@ -3905,6 +3916,7 @@ class Engine:
                 audio=audio,
                 source_asr=asr,
                 meta=final_meta,
+                paired_target=dst or "",
             )
             # 只给 `_punct_end` 用：下次判断"新长出来的那截有没有句号"。
             # **只有真的交付了才推进**：迟到旧段的空增量/被撤行短包不能把
@@ -4112,6 +4124,7 @@ class Engine:
                 source_asr=source_asr,
                 link=link,
                 meta=meta,
+                paired_target=dst or "",
             )
         if dst and getattr(source_asr or self._asr, "uses_server_turns", False):
             target_row = pub[0] if pub else seg_id
@@ -4142,6 +4155,7 @@ class Engine:
         source_asr: object | None = None,
         link: int | None = None,
         delivery_meta: dict | None = None,
+        paired_target: str = "",
     ) -> tuple[int, str, bool] | None:
         """落句。**中文走「按标点切行」，英文走原来的「行 = 连续句子流」。**
 
@@ -4160,9 +4174,10 @@ class Engine:
         if getattr(owner, "uses_server_turns", False) or getattr(owner, "independent_segments", False):
             if not placeholder and getattr(seg, "joined_zh", ""):
                 text = seg.joined_zh + text
+                paired_target = ""  # SDK 的本次译文不覆盖附加的前文。
             return self._publish_final_one(
                 seg, text, end_t, now, placeholder, cut, seg.id, independent=True,
-                source_asr=source_asr, link=link, delivery_meta=delivery_meta,
+                source_asr=source_asr, link=link, delivery_meta=delivery_meta, paired_target=paired_target,
             )
         if placeholder:
             return self._publish_final_one(
@@ -4398,6 +4413,7 @@ class Engine:
         link: int | None = None,
         preapplied_revision: tuple[int, int, dict] | None = None,
         delivery_meta: dict | None = None,
+        paired_target: str = "",
     ) -> tuple[int, str, bool] | None:
         # **同段确认检查、拼行、原文受理、确认登记放进同一个短临界区。**
         # 分开做的话，占位可以在"检查通过"之后、"拼行提交"之前被真定稿超车：
@@ -4614,7 +4630,10 @@ class Engine:
             )
         self._emit(Event("final", row_id, text, meta=meta))
         if not placeholder and self._term_watch is not None:
-            self._term_watch.submit_final(row_id, text, rev)
+            if self.cfg.mode == "interp" and getattr(provider_asr, "name", "") == "azure_translate":
+                self._term_watch.submit_final(row_id, text, rev, paired_target=paired_target)
+            else:
+                self._term_watch.submit_final(row_id, text, rev)
         # 一段一译：每行自己的译文贴自己的块。自带译文的引擎
         # （Azure/Qwen 一体）不走翻译线程，否则同一句会译两遍。
         # **按产出这段定稿的识别器判**：降级后旧识别器的迟到回调仍自带终译，
@@ -7163,7 +7182,7 @@ class Engine:
             ev.meta["caption_previous"] = previous
             return None
 
-    def _emit(self, ev: Event) -> None:
+    def _emit(self, ev: Event, *, paired_term_target: str | None = None) -> None:
         if (ev.kind in ("partial", "final") and ev.seg_id >= self._mai_display[0]
                 and self._fast_mt is None
                 and caps.uses_reading_first_mai_zh(self.cfg)):
@@ -7270,7 +7289,10 @@ class Engine:
         if self._term_watch is not None and ev.kind == "partial" and ev.text:
             # 术语旁路不等整句定稿：句中稳定前缀先同步匹配/节流抽取，定稿再收口。
             try:
-                self._term_watch.submit_partial(ev.seg_id, ev.text)
+                if paired_term_target is None:
+                    self._term_watch.submit_partial(ev.seg_id, ev.text)
+                else:
+                    self._term_watch.submit_partial(ev.seg_id, ev.text, paired_target=paired_term_target)
             except Exception:
                 pass
         if candidate:
