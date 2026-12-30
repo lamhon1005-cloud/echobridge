@@ -1025,8 +1025,15 @@ class AppConfig:
                 old_text = p.read_text(encoding="utf-8")
             except Exception:
                 old_text = ""
-        text = json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
-        if old_text and old_text != text:
+        data = self.to_dict()
+        # 旧配置缺省即关闭。不要只为补一个默认值而覆盖原文件、轮换用户的备份。
+        if (old_text and self.terms.azure_translate_hotwords is False
+                and '"azure_translate_hotwords"' not in old_text):
+            data["terms"].pop("azure_translate_hotwords", None)
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+        if text == old_text:
+            return p
+        if old_text:
             dropped = _credentials_wiped(old_text, text)
             if dropped:
                 raise RuntimeError(

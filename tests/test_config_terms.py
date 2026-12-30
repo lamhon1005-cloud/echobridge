@@ -2,7 +2,35 @@
 
 from __future__ import annotations
 
+import json
+
 from echobridge.config import AppConfig, TermsConfig, resolved_glossary_path
+
+
+def test_disabled_azure_hint_preserves_existing_profile_and_backup(tmp_path):
+    path = tmp_path / "config.json"
+    backup = tmp_path / "config.json.bak"
+    cfg = AppConfig()
+    cfg.asr.provider = "gemini_transcribe"
+    cfg.mt.provider = "deepseek"
+    legacy = cfg.to_dict()
+    legacy["terms"].pop("azure_translate_hotwords")
+    path.write_text(json.dumps(legacy, ensure_ascii=False, indent=2), encoding="utf-8")
+    backup.write_text('{"mode":"asr"}', encoding="utf-8")
+    before = path.read_bytes(), backup.read_bytes()
+    loaded = AppConfig.load(path)
+    assert not loaded.terms.azure_translate_hotwords
+    loaded.save(path)
+    assert (path.read_bytes(), backup.read_bytes()) == before
+
+    loaded.terms.azure_translate_hotwords = True
+    loaded.save(path)
+    assert backup.read_bytes() == before[0]
+    assert AppConfig.load(path).terms.azure_translate_hotwords is True
+    loaded.terms.azure_translate_hotwords = False
+    loaded.save(path)
+    assert AppConfig.load(path).terms.azure_translate_hotwords is False
+    assert AppConfig.load(backup).terms.azure_translate_hotwords is True
 
 
 def test_mode_three_states_roundtrip(tmp_path):
