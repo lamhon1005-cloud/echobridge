@@ -43,6 +43,11 @@ LANG_SHORT: dict[str, str] = {
 
 
 def label(code: str) -> str:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.cap_label(str(code))
     return LANG_NAME.get(code, code)
 
 
@@ -52,6 +57,11 @@ def short_summary(langs: tuple[str, ...]) -> str:
     超过 5 种就不再逐个列了：把「中/英/日/韩/粤/法/德/西/俄」全塞进去，
     Qt 会直接截断成半句话；完整清单在下面那行「本引擎可听：…」里。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.cap_short_summary(list(langs))
     if not langs:
         return "—"
     names = [LANG_SHORT.get(c, c) for c in langs]
@@ -630,8 +640,66 @@ LOCAL_MT_NAMES = {
 }
 
 
+_POLICY_SINGLETONS: dict[str, SubtitlePolicy] = {
+    "gemini_transcribe": GEMINI_TRANSCRIBE_SENTENCE,
+    "azure_mai_sdk": AZURE_MAI_SDK_SENTENCE,
+    "qwen_cloud_asr": QWEN_CLOUD_SENTENCE,
+    "google": GOOGLE_CHUNK,
+    "azure_translate": AZURE_TRANSLATE_SENTENCE,
+    "azure_speech": AZURE_SENTENCE,
+    "qwen_translate": SERVER_SENTENCE,
+    "volc": VOLC_SENTENCE,
+    "aliyun": ALIYUN_SENTENCE,
+    "baidu": LOCAL_SENTENCE,
+    "rumble2_flash": RUMBLE_SENTENCE,
+    "qwen3_asr": QWEN_ASR_SENTENCE,
+}
+
+
+def _policy_from_dict(provider: str, pol_dict: dict[str, Any]) -> SubtitlePolicy:
+    candidate = _POLICY_SINGLETONS.get(provider, CLOUD_SENTENCE)
+    if all(getattr(candidate, k) == v for k, v in pol_dict.items()):
+        return candidate
+    return SubtitlePolicy(**pol_dict)
+
+
+def _asr_cap_from_dict(d: dict[str, Any]) -> AsrCap:
+    return AsrCap(
+        key=d["key"],
+        short=d["short"],
+        langs=tuple(d["langs"]),
+        translation=d["translation"],
+        streaming=bool(d["streaming"]),
+        ui=bool(d["ui"]),
+        auto_source=bool(d["auto_source"]),
+        needs=tuple(d["needs"]),
+        subtitle=_policy_from_dict(d["key"], d["subtitle"]),
+        badge=d["badge"],
+        pricing=d["pricing"],
+    )
+
+
+def _mt_cap_from_dict(d: dict[str, Any]) -> MtCap:
+    return MtCap(
+        key=d["key"],
+        short=d["short"],
+        targets=tuple(d["targets"]),
+        ui=bool(d["ui"]),
+        badge=d["badge"],
+        pricing=d["pricing"],
+    )
+
+
 def mt_choice(key: str, cfg) -> MtCap:
     """按所选本地档案、请求端点和百度鉴权方式显示实际模型的价格。"""
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        got = core.cap_mt_choice(key, extract_route_config(cfg, core))
+        if got is None:
+            raise KeyError(key)
+        return _mt_cap_from_dict(got)
     if key.startswith("local/"):
         tag = key.removeprefix("local/")
         return replace(MT_CAPS["llamacpp"], short=LOCAL_MT_NAMES.get(tag, tag),
@@ -653,30 +721,61 @@ def mt_choice(key: str, cfg) -> MtCap:
 
 
 def cap_of(provider: str) -> AsrCap | None:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        got = core.cap_of(provider)
+        return None if got is None else _asr_cap_from_dict(got)
     return ASR_CAPS.get(provider)
 
 
 def label_of(provider: str) -> str:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.cap_label_of(provider)
     cap = ASR_CAPS.get(provider)
     return cap.short if cap else provider
 
 
 def langs_of(provider: str) -> tuple[str, ...]:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return tuple(core.cap_langs_of(provider))
     cap = ASR_CAPS.get(provider)
     return cap.langs if cap else ("zh", "en")
 
 
 def supports(provider: str, lang: str) -> bool:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.cap_supports(provider, lang))
     cap = ASR_CAPS.get(provider)
     return (not cap) or lang in cap.langs
 
 
 def default_lang(provider: str) -> str:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.cap_default_lang(provider)
     cap = ASR_CAPS.get(provider)
     return cap.default_lang() if cap else "zh"
 
 
 def has_builtin_translation(provider: str) -> bool:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.cap_has_builtin_translation(provider))
     cap = ASR_CAPS.get(provider)
     return bool(cap and cap.builtin_translation)
 
@@ -687,6 +786,11 @@ def targets_of(provider: str, mt_provider: str) -> tuple[str, ...]:
     这两种情况的语种表不是一回事（Azure 70+，大模型/百度 8 种），
     合成一个全局列表正是原来最混乱的地方。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return tuple(core.cap_targets_of(provider, mt_provider))
     cap = ASR_CAPS.get(provider)
     if cap and cap.builtin_translation:
         return tuple(c for c in LANG_ORDER if c in cap.langs)
@@ -696,11 +800,21 @@ def targets_of(provider: str, mt_provider: str) -> tuple[str, ...]:
 
 def can_reverse_direction(provider: str, mt_provider: str, src: str, dst: str) -> bool:
     """反向后，识别引擎必须能听原目标语言，翻译引擎必须能输出原源语言。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.cap_can_reverse_direction(provider, mt_provider, src, dst))
     return src != dst and dst in langs_of(provider) and src in targets_of(provider, mt_provider)
 
 
 def can_interp(provider: str, mt_provider: str) -> bool:
     """同传能不能真的产出译文。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.cap_can_interp(provider, mt_provider))
     if has_builtin_translation(provider):
         return True
     return bool(targets_of(provider, mt_provider))
@@ -708,6 +822,11 @@ def can_interp(provider: str, mt_provider: str) -> bool:
 
 def subtitle_policy(provider: str) -> SubtitlePolicy:
     """这个引擎的字幕策略。未知引擎按云端断句那套（最保守）。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return _policy_from_dict(provider, core.cap_subtitle_policy(provider))
     cap = ASR_CAPS.get(provider)
     return cap.subtitle if cap else CLOUD_SENTENCE
 
@@ -719,7 +838,14 @@ def uses_direct_turn_interp(cfg: Any) -> bool:
     UI 仍维持 1 个 ASR 回合 = 1 块（不做旧式阅读分组/句块送译/双行审计配对）；
     DeepSeek 顺句解释器（保留已读译文、只译新增尾巴）在该路径上继续启用。
     """
-    if cfg is None or getattr(cfg, "mode", "") != "interp":
+    if cfg is None:
+        return False
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.uses_direct_turn_interp(extract_route_config(cfg, core)))
+    if getattr(cfg, "mode", "") != "interp":
         return False
     asr = getattr(cfg, "asr", None)
     if getattr(asr, "provider", "") != "gemini_transcribe":
@@ -735,6 +861,11 @@ def uses_direct_turn_interp(cfg: Any) -> bool:
 
 def uses_live_caption_units(cfg: Any) -> bool:
     """字幕条按可见句块送译，并按句块归属接收流式译文。"""
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.uses_live_caption_units(extract_route_config(cfg, core)))
     if uses_direct_turn_interp(cfg):
         return False
     if cfg.mode != "interp" or cfg.mt.provider not in ("tencent_mt", "deepseek"):
@@ -757,6 +888,11 @@ def uses_live_caption_units(cfg: Any) -> bool:
 
 def uses_reading_first_mai_zh(cfg: Any) -> bool:
     """Azure MAI 中文同传路径：上游遵循原生话轮（仅极保守短碎片合并），下游保留草稿节流、终译优先与双窗整块防闪回。"""
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.uses_reading_first_mai_zh(extract_route_config(cfg, core)))
     if getattr(cfg, "mode", "") != "interp" or cfg.asr.provider != "azure_mai_sdk":
         return False
     source = (cfg.azure.language or cfg.mt.source_lang or "zh").strip()
@@ -765,6 +901,11 @@ def uses_reading_first_mai_zh(cfg: Any) -> bool:
 
 def uses_gemini_zh_audit(cfg: Any) -> bool:
     """Gemini Transcribe Live 1 中译英路径：开启逐版本对账、块级版本保护与悬浮绘制优化。"""
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.uses_gemini_zh_audit(extract_route_config(cfg, core)))
     if getattr(cfg, "mode", "") != "interp" or cfg.asr.provider != "gemini_transcribe":
         return False
     source = (cfg.mt.source_lang or cfg.azure.language or "zh").strip().lower()
@@ -773,6 +914,11 @@ def uses_gemini_zh_audit(cfg: Any) -> bool:
 
 def uses_google_zh_audit(cfg: Any) -> bool:
     """Google Cloud Speech 中译英（句块云端同传）路径：开启逐版本对账、块级版本保护与悬浮绘制优化。"""
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.uses_google_zh_audit(extract_route_config(cfg, core)))
     if not uses_live_caption_units(cfg) or cfg.asr.provider != "google":
         return False
     source = (cfg.mt.source_lang or cfg.google.language or "zh").strip().lower()
@@ -781,6 +927,11 @@ def uses_google_zh_audit(cfg: Any) -> bool:
 
 def uses_qwen_zh_audit(cfg: Any) -> bool:
     """千问 3.1 流式识别中译英（句块云端同传）路径：开启逐版本对账、块级版本保护与悬浮绘制优化。"""
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.uses_qwen_zh_audit(extract_route_config(cfg, core)))
     if not uses_live_caption_units(cfg) or cfg.asr.provider != "qwen_cloud_asr":
         return False
     source = (cfg.mt.source_lang or cfg.azure.language or "zh").strip().lower()
@@ -789,11 +940,21 @@ def uses_qwen_zh_audit(cfg: Any) -> bool:
 
 def uses_caption_zh_audit(cfg: Any) -> bool:
     """句块送译中文中译英审计与绘制优化路径（Gemini / Google / Qwen 3.1）。"""
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.uses_caption_zh_audit(extract_route_config(cfg, core)))
     return uses_gemini_zh_audit(cfg) or uses_google_zh_audit(cfg) or uses_qwen_zh_audit(cfg)
 
 
 def uses_caption_en_audit(cfg: Any) -> bool:
     """句块送译英文英译中审计与绘制优化路径（Gemini / Azure MAI / Qwen 3.1 / Google）。"""
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.uses_caption_en_audit(extract_route_config(cfg, core)))
     if uses_direct_turn_interp(cfg):
         return False
     if not uses_live_caption_units(cfg):
@@ -813,10 +974,18 @@ def uses_spoken_reading_groups(cfg: Any) -> bool:
     注意：直通路径仍启用 DeepSeek 顺句解释器做增量翻译；这里只控制界面是否按
     SpokenCaptions 阅读分组拆块，返回 False 不代表关闭顺句口译。
     """
-    if cfg is None or uses_direct_turn_interp(cfg):
+    if cfg is None:
         return False
     import os
-    if os.environ.get("ECHOBRIDGE_SPOKEN_READING_GROUPS", "1").strip().lower() in ("0", "false", "off"):
+    env_enabled = os.environ.get("ECHOBRIDGE_SPOKEN_READING_GROUPS", "1").strip().lower() not in ("0", "false", "off")
+    from ._rust_core import extract_route_config, get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.uses_spoken_reading_groups(extract_route_config(cfg, core), env_enabled))
+    if uses_direct_turn_interp(cfg):
+        return False
+    if not env_enabled:
         return False
     asr = getattr(cfg, "asr", None)
     mt = getattr(cfg, "mt", None)
@@ -831,14 +1000,29 @@ def uses_spoken_reading_groups(cfg: Any) -> bool:
 
 def engine_choices() -> list[tuple[str, str]]:
     """界面下拉：(显示文案, provider)。只列 ui=True 的。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return list(core.cap_engine_choices())
     return [(c.choice_label(), c.key) for c in ASR_CAPS.values() if c.ui]
 
 
 def mt_choices() -> list[tuple[str, str]]:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return list(core.cap_mt_choices())
     return [(c.choice_label(), c.key) for c in MT_CAPS.values() if c.ui]
 
 
 def streaming_providers() -> set[str]:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return set(core.cap_streaming_providers())
     return {c.key for c in ASR_CAPS.values() if c.streaming}
 
 
@@ -849,6 +1033,11 @@ def resolve(provider: str, src: str, dst: str | None = None) -> dict[str, Any]:
     返回的是「分节.字段 → 值」，由 apply_to() 一次性写回。这样加一家引擎只要在
     这里加一行，不会再出现「改了 panel 忘了 cli」那种漏一处的情况。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return dict(core.cap_resolve(provider, src, dst))
     cap = ASR_CAPS.get(provider)
     if cap and src not in cap.langs:
         # 兜底：传进来的语言这台引擎听不了，落回它的默认语言。

@@ -67,12 +67,22 @@ _TAIL = "\"'”’」』）)]】》"
 
 def is_meaningful(text: str) -> bool:
     """有实际内容（不是纯标点/空白）。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.is_meaningful(text or ""))
     t = (text or "").strip()
     return bool(t) and not _PUNCT_ONLY.match(t)
 
 
 def stable_prefix(text: str) -> str:
     """取「已稳定」的前缀：末尾 1–2 个字符还可能被模型改写，暂时不送翻译。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.stable_prefix(text or "")
     t = (text or "").strip()
     if len(t) <= 2:
         return ""
@@ -97,6 +107,14 @@ def caption_unit_sentences(cfg=None) -> int:
     中文不给 2 句：中文句子短、句界本来就可靠，两句一块会白吃掉一行高度，
     而且 `align_blocks` 的句数对齐更难凑。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        if cfg is None:
+            return 1
+        src = str(getattr(getattr(cfg, "mt", None), "source_lang", "") or "")
+        return int(core.caption_unit_sentences(src))
     if cfg is None:
         return 1
     return 2 if getattr(getattr(cfg, "mt", None), "source_lang", "") == "en" else 1
@@ -112,6 +130,12 @@ def group_pairs(sources: list[str], targets: list[str], n: int) -> tuple[list[st
     `targets` 可以更短甚至为空（还没有译文）：原文照样按组排，
     译文按序号取，缺的由调用方留空。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        out_s, out_t = core.group_pairs(list(sources), list(targets), max(0, int(n)))
+        return list(out_s), list(out_t)
     if n <= 1 or len(sources) <= 1:
         return list(sources), list(targets)
     out_s: list[str] = []
@@ -148,6 +172,25 @@ def live_caption_units(text: str, cfg=None) -> list[str]:
     **英文本函数按 `caption_unit_sentences()` 两句一组**：这里既是送译单元，
     也是字幕条与字幕流的显示块（`caption_index` 也按它编号），改一处两边同步。
     """
+    from ._rust_core import extract_live_caption_options, get_core
+
+    core = get_core()
+    if core is not None:
+        asr_provider, google_model, source_lang = extract_live_caption_options(cfg)
+        qwen_bounds = None
+        if asr_provider == "qwen_cloud_asr" and source_lang == "zh" and len(text) > 48:
+            from .asr.zh_boundary import word_boundaries
+            wb = word_boundaries(text)
+            qwen_bounds = sorted(wb) if wb else None
+        return list(
+            core.live_caption_units(
+                text or "",
+                asr_provider=asr_provider,
+                google_model=google_model,
+                source_lang=source_lang,
+                qwen_word_boundaries=qwen_bounds,
+            )
+        )
     units: list[str] = []
     short_zh = (cfg is not None and cfg.asr.provider == "google"
                 and cfg.google.model == "short" and cfg.mt.source_lang == "zh")
@@ -214,7 +257,7 @@ def live_caption_units(text: str, cfg=None) -> list[str]:
     return group_sentences(units, groups) if groups > 1 else units
 
 
-def _live_sentences(text: str):
+def _py_live_sentences(text: str):
     start = 0
     for mark in _LIVE_SENTENCE_END.finditer(text):
         clause = text[start:mark.end()]
@@ -231,7 +274,21 @@ def _live_sentences(text: str):
         yield text[start:]
 
 
+def _live_sentences(text: str):
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return iter(core.live_sentences(text or ""))
+    return _py_live_sentences(text)
+
+
 def single_caption_sentence(text: str) -> bool:
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.single_caption_sentence(text or ""))
     return bool(text.strip()) and sum(1 for _ in _live_sentences(text)) == 1
 
 
@@ -257,6 +314,11 @@ def _dot_is_sentence(text: str, i: int) -> bool:
 
 def punct_end_index(text: str) -> int:
     """文本里最后一个**真正的**句末标点的位置（含标点）。没有返回 0。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return int(core.punct_end_index(text or ""))
     t = (text or "").rstrip()
     for i in range(len(t) - 1, -1, -1):
         ch = t[i]
@@ -271,6 +333,11 @@ def punct_end_index(text: str) -> int:
 
 def ends_with_sentence(text: str) -> bool:
     """这句话是不是刚收口（末尾就是句末标点，允许后面跟引号括号）。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.ends_with_sentence(text or ""))
     t = (text or "").rstrip().rstrip(_TAIL)
     if not t:
         return False
@@ -284,6 +351,11 @@ def cut_at_sentence(text: str) -> str:
 
     本身就以标点结尾的（正常情况）原样返回，一个字都不切。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.cut_at_sentence(text or "")
     t = (text or "").rstrip()
     if not t or ends_with_sentence(t):
         return t
@@ -310,6 +382,11 @@ def phrase_breaks(text: str) -> list[str]:
     用在落句：**一段一行、一段一译**。段一旦切出来就不再改，
     观众看到的是"确定的字定下来，接着长下一个字"。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return list(core.phrase_breaks(text or ""))
     out: list[str] = []
     start = 0
     for i, ch in enumerate(text or ""):
@@ -331,6 +408,11 @@ _IGNORE = set(" \t\r\n\u3000.,!?;:'\"()[]{}<>，。！？；：、…—–-·�
 
 def _skeleton(text: str) -> str:
     """去掉标点与空白后的文本（只用于比较，不用于显示）。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.skeleton(text or "")
     return "".join(ch.lower() for ch in (text or "") if ch not in _IGNORE)
 
 
@@ -341,6 +423,11 @@ def chain_text(prefix: str, inc: str) -> str:
     文字"，历史用例与基准都按它取前缀。真正的**逐段前缀**用
     `cumulative_text()`——那个才要求"确实剥掉了前缀"。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.chain_text(prefix or "", inc or "")
     if not prefix:
         return inc
     if not inc:
@@ -360,6 +447,11 @@ def cumulative_text(prefix: str, inc: str, text: str) -> str:
     又粘一遍——这个假水位下一段永远对不上，于是每段都把整段话重新发一遍，
     屏幕上同一句出现三到四遍（阿里中文实测：45 秒 13 行变 18 行、多 287 字）。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.cumulative_text(prefix or "", inc or "", text or "")
     if not prefix or not inc or inc == text:
         return text
     if prefix[-1].isspace() or inc[0].isspace():
@@ -375,6 +467,11 @@ def same_phrase(a: str, b: str) -> bool:
     只用于"这句刚刚已经交付过"的判重：云端在下一段里会把上一句再带一遍，
     按字面比会因为句号/逗号改写而漏判，屏幕上就是同一句出现两遍。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.same_phrase(a or "", b or ""))
     return bool(a) and bool(b) and _skeleton(a) == _skeleton(b)
 
 
@@ -383,6 +480,11 @@ def _shared_prefix(head: str, text: str) -> int:
 
     对不上返回 0。返回 `len(text)` 说明 text 就是 head 本身（没有新内容）。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return int(core.shared_prefix(head or "", text or ""))
     h = _skeleton(head)
     if not h:
         return 0
@@ -412,6 +514,11 @@ def strip_head(head: str, text: str) -> str:
     只在**确知重复**（前缀相同、或尾部有 ≥6 字重叠）时剥离；
     用户真的重复说同一句时不满足条件，不会被误删。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.strip_head(head or "", text or "")
     if not head or not text:
         return text
     if text.startswith(head):
@@ -433,6 +540,11 @@ def extends(prev: str, text: str) -> bool:
     段号是本地 VAD 切出来的，云端根本不认；它只会在同一个 utterance 里
     不停地给全文，段号每周转一次就被当成新句，才会疯狂分行。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.extends(prev or "", text or ""))
     a, b = _skeleton(prev), _skeleton(text)
     return bool(a) and len(b) > len(a) and b.startswith(a)
 
@@ -448,6 +560,11 @@ def _prefix_skeleton(text: str) -> str:
     显示用的 `_skeleton` 为了"云端补标点"把 `'` 也去掉了，于是
     `well` 和 `we'll` 会被判成同一句——那是语义变化，不是标点变化。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.prefix_skeleton(text or "")
     return "".join(
         ch.lower()
         for ch in (text or "")
@@ -457,6 +574,11 @@ def _prefix_skeleton(text: str) -> str:
 
 def _prefix_index(translated: str, current: str) -> int:
     """`translated` 的骨架在 `current` 里结束于第几个字符（0 = 对不上）。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return int(core.prefix_index(translated or "", current or ""))
     old = _prefix_skeleton(translated)
     if not old:
         return 0
@@ -491,6 +613,11 @@ def is_prefix_version(translated: str, current: str) -> bool:
     另外要卡**词边界**：旧文本停在词中间时（"record" 对 "recorded"）不算
     前缀版本——那不是"还没说完"，是另一个词。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.is_prefix_version(translated or "", current or ""))
     old, cur = _prefix_skeleton(translated), _prefix_skeleton(current)
     if not old or not cur or not cur.startswith(old):
         return False
@@ -581,6 +708,11 @@ def tail_word(text: str) -> str:
     `…"done."` → `done`。用 `\\W*$` 让正则自己吃掉尾部符号是不行的——
     `re.search` 会从最左边起匹配，`…that's an.` 会返回 `that's`。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.tail_word(text or "")
     t = (text or "").rstrip().rstrip(_TAIL).rstrip()
     t = t.rstrip(".。！？!?…,，、").rstrip().rstrip(_TAIL).rstrip()
     if not t:
@@ -594,6 +726,11 @@ def tail_word(text: str) -> str:
 
 def open_tail(text: str) -> bool:
     """这句话是不是**还没说完**（结尾那个标点不算数）。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.open_tail(text or ""))
     t = (text or "").strip()
     if not t or not ends_with_sentence(t):
         return True
@@ -607,6 +744,11 @@ def open_tail(text: str) -> bool:
 
 def sentence_state(text: str) -> str:
     """STRONG / SOFT / NONE —— 只有 STRONG 才允许换行、才允许封口。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.sentence_state(text or "")
     t = (text or "").strip()
     if not t or not ends_with_sentence(t):
         return NONE
@@ -622,6 +764,11 @@ def starts_new_sentence(text: str) -> bool:
 
     中文没有大小写，一律当句首（中文句子的续接靠 `open_tail` 的尾字判）。
     """
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return bool(core.starts_new_sentence(text or ""))
     for ch in (text or ""):
         if ch in _LEAD_SKIP:
             continue
@@ -633,6 +780,11 @@ def starts_new_sentence(text: str) -> bool:
 
 def trim_fake_end(text: str) -> str:
     """去掉尾部那个「云端在停顿处补的」标点（只在确知是假句末时调用）。"""
+    from ._rust_core import get_core
+
+    core = get_core()
+    if core is not None:
+        return core.trim_fake_end(text or "")
     t = (text or "").rstrip()
     if not t:
         return t
@@ -1908,3 +2060,732 @@ class RowAssembler:
     @property
     def current(self) -> Row | None:
         return self._row
+
+
+# ---------------------------------------------------------------- Rust 核心可选委托
+def _line_snapshot_from_dict(d: dict) -> LineSnapshot:
+    cap = d.get("active_caption_revision")
+    return LineSnapshot(
+        seg_id=int(d["seg_id"]),
+        source=d["source"],
+        confirmed_source=d["confirmed_source"],
+        translation=d["translation"],
+        rev=int(d["rev"]),
+        mt_rev=int(d["mt_rev"]),
+        seq=int(d["seq"]),
+        revision_gen=int(d["revision_gen"]),
+        sealed=bool(d["sealed"]),
+        draft=bool(d["draft"]),
+        placeholder=bool(d["placeholder"]),
+        committed_len=int(d["committed_len"]),
+        src_seg=int(d["src_seg"]),
+        active_caption_revision=dict(cap) if cap is not None else None,
+        source_confirmed=bool(d["source_confirmed"]),
+        origin=d["origin"],
+        truncated=bool(d["truncated"]),
+        incomplete_reason=d["incomplete_reason"],
+    )
+
+
+class _RustRowProxy(Row):
+    """动态读取 Rust `CoreRowAssembler` 中指定 `row_id` 最新状态的代理对象。"""
+
+    def __new__(cls, *args, **kwargs):
+        return object.__new__(cls)
+
+    def __init__(self, core_asm, row_id: int, initial: dict) -> None:
+        self._core_asm = core_asm
+        self._row_id = int(row_id)
+        self._last = dict(initial)
+
+    def _snap(self) -> dict:
+        fresh = self._core_asm.find_row(self._row_id)
+        if fresh is not None:
+            self._last = fresh
+        return self._last
+
+    @property
+    def id(self) -> int:
+        return int(self._snap()["id"])
+
+    @property
+    def seg_id(self) -> int:
+        return int(self._snap()["seg_id"])
+
+    @property
+    def link(self) -> int:
+        return int(self._snap()["link"])
+
+    @property
+    def base(self) -> str:
+        return self._snap()["base"]
+
+    @property
+    def full(self) -> str:
+        return self._snap()["full"]
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._snap()["closed"])
+
+    @property
+    def hard(self) -> bool:
+        return bool(self._snap()["hard"])
+
+    @property
+    def t0(self) -> float:
+        return float(self._snap()["t0"])
+
+    @property
+    def rev(self) -> int:
+        return int(self._snap()["rev"])
+
+    @property
+    def tail_from(self) -> int:
+        return int(self._snap()["tail_from"])
+
+    @property
+    def prev(self):
+        return None
+
+    @property
+    def prev_cut(self) -> str:
+        return self._snap()["prev_cut"]
+
+    @property
+    def owners(self) -> set[int]:
+        return set(self._snap()["owners"])
+
+    @property
+    def parts(self) -> list[tuple[int, str]]:
+        return [(int(s), str(t)) for s, t in self._snap()["parts"]]
+
+    @property
+    def confirmed_full(self) -> str:
+        return self._snap()["confirmed_full"]
+
+    @property
+    def confirmed_parts(self) -> list[tuple[int, str]]:
+        return [(int(s), str(t)) for s, t in self._snap()["confirmed_parts"]]
+
+    @property
+    def confirmed_tail_from(self) -> int:
+        return int(self._snap()["confirmed_tail_from"])
+
+    def __repr__(self) -> str:
+        d = self._snap()
+        return (
+            f"Row(id={d['id']}, seg_id={d['seg_id']}, link={d['link']}, "
+            f"full={d['full']!r}, closed={d['closed']}, hard={d['hard']}, "
+            f"rev={d['rev']}, tail_from={d['tail_from']}, parts={d['parts']!r})"
+        )
+
+
+def _row_from_dict(core_asm, d: dict | None) -> Row | None:
+    if d is None:
+        return None
+    proxy = object.__new__(_RustRowProxy)
+    proxy.__init__(core_asm, int(d["id"]), d)
+    return proxy
+
+
+class _RustLine(Line):
+    """由 Rust `echobridge_core.CoreLine` 驱动的 `Line` 子类（`ECHOBRIDGE_USE_RUST=1`）。"""
+
+    def __new__(cls, *args, **kwargs):
+        return object.__new__(cls)
+
+    def __init__(
+        self,
+        seg_id: int,
+        source: str = "",
+        confirmed_source: str = "",
+        translation: str = "",
+        rev: int = 0,
+        mt_rev: int = -1,
+        sealed: bool = False,
+        draft: bool = False,
+        committed_len: int = 0,
+        placeholder: bool = False,
+        src_seg: int = -1,
+        seq: int = 0,
+        history=None,
+        revision_history=None,
+        revision_gen: int = 0,
+        active_caption_revision=None,
+        source_confirmed: bool = True,
+        origin: str = "",
+        truncated: bool = False,
+        incomplete_reason: str = "",
+        _core_handle=None,
+    ) -> None:
+        from ._rust_core import get_core
+
+        self._lock = threading.RLock()
+        if _core_handle is not None:
+            self._core = _core_handle
+        else:
+            core = get_core()
+            assert core is not None
+            self._core = core.CoreLine(int(seg_id))
+            if source:
+                self._core.source = source
+            if confirmed_source:
+                self._core.confirmed_source = confirmed_source
+            if translation:
+                self._core.translation = translation
+            if rev:
+                self._core.rev = int(rev)
+            if mt_rev != -1:
+                self._core.mt_rev = int(mt_rev)
+            if sealed:
+                self._core.sealed = bool(sealed)
+            if draft:
+                self._core.draft = bool(draft)
+            if committed_len:
+                self._core.committed_len = int(committed_len)
+            if placeholder:
+                self._core.placeholder = bool(placeholder)
+            if src_seg != -1:
+                self._core.src_seg = int(src_seg)
+            if seq:
+                self._core.seq = int(seq)
+            if revision_gen:
+                self._core.revision_gen = int(revision_gen)
+            if active_caption_revision is not None:
+                self._core.active_caption_revision = active_caption_revision
+            if not source_confirmed:
+                self._core.source_confirmed = False
+            if origin:
+                self._core.origin = origin
+            if truncated:
+                self._core.truncated = bool(truncated)
+            if incomplete_reason:
+                self._core.incomplete_reason = incomplete_reason
+        self._revision_history: list[dict] = (
+            list(revision_history) if revision_history is not None else []
+        )
+
+    @property
+    def seg_id(self) -> int:
+        return int(self._core.seg_id)
+
+    @property
+    def source(self) -> str:
+        return self._core.source
+
+    @source.setter
+    def source(self, v: str) -> None:
+        self._core.source = v
+
+    @property
+    def confirmed_source(self) -> str:
+        return self._core.confirmed_source
+
+    @confirmed_source.setter
+    def confirmed_source(self, v: str) -> None:
+        self._core.confirmed_source = v
+
+    @property
+    def translation(self) -> str:
+        return self._core.translation
+
+    @translation.setter
+    def translation(self, v: str) -> None:
+        self._core.translation = v
+
+    @property
+    def rev(self) -> int:
+        return int(self._core.rev)
+
+    @rev.setter
+    def rev(self, v: int) -> None:
+        self._core.rev = int(v)
+
+    @property
+    def mt_rev(self) -> int:
+        return int(self._core.mt_rev)
+
+    @mt_rev.setter
+    def mt_rev(self, v: int) -> None:
+        self._core.mt_rev = int(v)
+
+    @property
+    def sealed(self) -> bool:
+        return bool(self._core.sealed)
+
+    @sealed.setter
+    def sealed(self, v: bool) -> None:
+        self._core.sealed = bool(v)
+
+    @property
+    def draft(self) -> bool:
+        return bool(self._core.draft)
+
+    @draft.setter
+    def draft(self, v: bool) -> None:
+        self._core.draft = bool(v)
+
+    @property
+    def committed_len(self) -> int:
+        return int(self._core.committed_len)
+
+    @committed_len.setter
+    def committed_len(self, v: int) -> None:
+        self._core.committed_len = int(v)
+
+    @property
+    def placeholder(self) -> bool:
+        return bool(self._core.placeholder)
+
+    @placeholder.setter
+    def placeholder(self, v: bool) -> None:
+        self._core.placeholder = bool(v)
+
+    @property
+    def src_seg(self) -> int:
+        return int(self._core.src_seg)
+
+    @src_seg.setter
+    def src_seg(self, v: int) -> None:
+        self._core.src_seg = int(v)
+
+    @property
+    def seq(self) -> int:
+        return int(self._core.seq)
+
+    @seq.setter
+    def seq(self, v: int) -> None:
+        self._core.seq = int(v)
+
+    @property
+    def revision_gen(self) -> int:
+        return int(self._core.revision_gen)
+
+    @revision_gen.setter
+    def revision_gen(self, v: int) -> None:
+        self._core.revision_gen = int(v)
+
+    @property
+    def source_confirmed(self) -> bool:
+        return bool(self._core.source_confirmed)
+
+    @source_confirmed.setter
+    def source_confirmed(self, v: bool) -> None:
+        self._core.source_confirmed = bool(v)
+
+    @property
+    def origin(self) -> str:
+        return self._core.origin
+
+    @origin.setter
+    def origin(self, v: str) -> None:
+        self._core.origin = v
+
+    @property
+    def truncated(self) -> bool:
+        return bool(self._core.truncated)
+
+    @truncated.setter
+    def truncated(self, v: bool) -> None:
+        self._core.truncated = bool(v)
+
+    @property
+    def incomplete_reason(self) -> str:
+        return self._core.incomplete_reason
+
+    @incomplete_reason.setter
+    def incomplete_reason(self, v: str) -> None:
+        self._core.incomplete_reason = v
+
+    @property
+    def history(self) -> list[tuple[int, str]]:
+        return list(self._core.history)
+
+    @property
+    def revision_history(self) -> list[dict]:
+        return self._revision_history
+
+    @property
+    def active_caption_revision(self) -> dict | None:
+        return self._core.active_caption_revision
+
+    @active_caption_revision.setter
+    def active_caption_revision(self, v: dict | None) -> None:
+        self._core.active_caption_revision = v
+
+    @property
+    def terminal(self) -> bool:
+        return bool(self._core.terminal)
+
+    def snapshot(self) -> LineSnapshot:
+        with self._lock:
+            return _line_snapshot_from_dict(self._core.snapshot())
+
+    def apply_source_snapshot(
+        self,
+        text: str,
+        *,
+        placeholder: bool = False,
+        origin: int | None = None,
+        note_same_segment: bool = False,
+        source_confirmed: bool = True,
+        delivery_origin: str = "",
+        truncated: bool = False,
+        incomplete_reason: str = "",
+    ) -> tuple[int | None, str, LineSnapshot]:
+        with self._lock:
+            rev, reason, snap = self._core.apply_source_snapshot(
+                text or "",
+                placeholder=bool(placeholder),
+                origin=None if origin is None else int(origin),
+                note_same_segment=bool(note_same_segment),
+                source_confirmed=bool(source_confirmed),
+                delivery_origin=str(delivery_origin or ""),
+                truncated=bool(truncated),
+                incomplete_reason=str(incomplete_reason or ""),
+            )
+            return rev, reason, _line_snapshot_from_dict(snap)
+
+    def note_segment(self, seg_id: int) -> None:
+        with self._lock:
+            self._core.note_segment(int(seg_id))
+
+    def apply_revision_source(
+        self,
+        text: str,
+        *,
+        run: int,
+        parent_delivery_id: int | None,
+        reason: str,
+        keep_target_len: int = 0,
+        origin: int | None = None,
+        rev_rec: dict | None = None,
+    ) -> tuple[int, int, int, dict] | None:
+        import json
+
+        rev_json = json.dumps(rev_rec, ensure_ascii=False) if rev_rec is not None else None
+        with self._lock:
+            res = self._core.apply_revision_source(
+                text or "",
+                int(run),
+                parent_delivery_id=None if parent_delivery_id is None else int(parent_delivery_id),
+                reason=str(reason),
+                keep_target_len=max(0, int(keep_target_len)),
+                origin=None if origin is None else int(origin),
+                rev_rec_json=rev_json,
+            )
+            if res is None:
+                return None
+            if rev_rec is not None:
+                hist = self._core.revision_history_json
+                if hist:
+                    self._revision_history.append(json.loads(hist[-1]))
+            to_rev, seq, gen, cap_rev = res
+            return int(to_rev), int(seq), int(gen), dict(cap_rev)
+
+    def try_accept_translation_snapshot(
+        self,
+        text: str,
+        src_rev: int | None = None,
+        *,
+        draft: bool,
+        source_text: str | None = None,
+        accept_prefix: bool = False,
+        preview_request: str | None = None,
+        require_exact_source: bool = False,
+        spoken_committed_len: int | None = None,
+        numeric_update: tuple | None = None,
+        check_locked_prefix: bool = False,
+        allow_revision_override: bool = False,
+        caption_revision: dict | None = None,
+        generation: int | None = None,
+        replace_draft: bool = False,
+    ) -> tuple[bool, str, int, int, int, dict | None, int, LineSnapshot, bool]:
+        clen: int | None = None
+        if spoken_committed_len is not None:
+            try:
+                clen = max(0, int(spoken_committed_len))
+            except (TypeError, ValueError):
+                clen = 0
+        with self._lock:
+            ok, reason, rev, seq, attach, matched_cap, row_gen, snap, draft_replaced = (
+                self._core.try_accept_translation_snapshot(
+                    text or "",
+                    src_rev=None if src_rev is None else int(src_rev),
+                    draft=bool(draft),
+                    source_text=source_text,
+                    accept_prefix=bool(accept_prefix),
+                    preview_request=preview_request,
+                    require_exact_source=bool(require_exact_source),
+                    spoken_committed_len=clen,
+                    check_locked_prefix=bool(check_locked_prefix),
+                    allow_revision_override=bool(allow_revision_override),
+                    caption_revision=caption_revision,
+                    generation=None if generation is None else int(generation),
+                    replace_draft=bool(replace_draft),
+                )
+            )
+            return (
+                bool(ok),
+                reason,
+                int(rev),
+                int(seq),
+                int(attach),
+                dict(matched_cap) if matched_cap is not None else None,
+                int(row_gen),
+                _line_snapshot_from_dict(snap),
+                bool(draft_replaced),
+            )
+
+    def seal_snapshot(self) -> tuple[bool, LineSnapshot]:
+        with self._lock:
+            ok, snap = self._core.seal_snapshot()
+            return bool(ok), _line_snapshot_from_dict(snap)
+
+
+class _RustLineBook(LineBook):
+    """由 Rust `echobridge_core.CoreLineBook` 驱动的 `LineBook` 子类（`ECHOBRIDGE_USE_RUST=1`）。"""
+
+    def __new__(cls, *args, **kwargs):
+        return object.__new__(cls)
+
+    def __init__(self, capacity: int = 240) -> None:
+        from ._rust_core import get_core
+
+        core = get_core()
+        assert core is not None
+        self._core = core.CoreLineBook(int(capacity))
+        self.capacity = int(self._core.capacity)
+        self._lines: dict[int, _RustLine] = {}
+        self._lock = threading.RLock()
+
+    def get(self, seg_id: int) -> Line:
+        sid = int(seg_id)
+        with self._lock:
+            line = self._lines.get(sid)
+            if line is None:
+                line = object.__new__(_RustLine)
+                line.__init__(sid, _core_handle=self._core.get(sid))
+                self._lines[sid] = line
+            return line
+
+    def find(self, seg_id: int) -> Line | None:
+        sid = int(seg_id)
+        with self._lock:
+            return self._lines.get(sid)
+
+    def remove(self, seg_id: int) -> Line | None:
+        sid = int(seg_id)
+        with self._lock:
+            self._core.remove(sid)
+            return self._lines.pop(sid, None)
+
+    def snapshot_lines(self) -> list[dict]:
+        with self._lock:
+            items = list(self._lines.items())
+        out: list[dict] = []
+        for row_id, line in items:
+            with line._lock:
+                s = line._core.snapshot()
+                out.append(
+                    {
+                        "row_id": int(row_id),
+                        "source": s["source"],
+                        "confirmed_source": s["confirmed_source"],
+                        "translation": s["translation"],
+                        "rev": int(s["rev"]),
+                        "mt_rev": int(s["mt_rev"]),
+                        "sealed": bool(s["sealed"]),
+                        "draft": bool(s["draft"]),
+                        "placeholder": bool(s["placeholder"]),
+                        "source_confirmed": bool(s["source_confirmed"]),
+                        "origin": s["origin"],
+                        "truncated": bool(s["truncated"]),
+                        "revision_gen": int(s["revision_gen"]),
+                        "active_caption_revision": (
+                            dict(s["active_caption_revision"])
+                            if s["active_caption_revision"] is not None
+                            else None
+                        ),
+                    }
+                )
+        return out
+
+    def context_entries(self) -> list[tuple[int, str, str, int, int, bool]]:
+        with self._lock:
+            items = list(self._lines.items())
+        out: list[tuple[int, str, str, int, int, bool]] = []
+        for row_id, line in items:
+            with line._lock:
+                s = line._core.snapshot()
+                out.append(
+                    (
+                        int(row_id),
+                        s["source"],
+                        s["translation"],
+                        int(s["mt_rev"]),
+                        int(s["rev"]),
+                        bool(s["draft"] or not s["source_confirmed"]),
+                    )
+                )
+        return out
+
+    def prune(self, alive_ids: set[int]) -> list[int]:
+        with self._lock:
+            dropped = list(self._core.prune({int(x) for x in alive_ids}))
+            for k in dropped:
+                self._lines.pop(k, None)
+            return dropped
+
+    def __len__(self) -> int:
+        return int(len(self._core))
+
+
+class _RustRowAssembler(RowAssembler):
+    """由 Rust `echobridge_core.CoreRowAssembler` 驱动的 `RowAssembler` 子类（`ECHOBRIDGE_USE_RUST=1`）。"""
+
+    def __new__(cls, *args, **kwargs):
+        return object.__new__(cls)
+
+    def __init__(
+        self,
+        max_chars: int = 800,
+        max_s: float = 120.0,
+        clock=time.monotonic,
+        cased: bool = True,
+        cjk: bool = False,
+        link: int = 0,
+    ) -> None:
+        from ._rust_core import get_core
+
+        core = get_core()
+        assert core is not None
+        self._core = core.CoreRowAssembler(
+            int(max_chars), float(max_s), bool(cased), bool(cjk), int(link)
+        )
+        self._clock = clock
+
+    @property
+    def max_chars(self) -> int:
+        return int(self._core.max_chars)
+
+    @max_chars.setter
+    def max_chars(self, v: int) -> None:
+        self._core.max_chars = int(v)
+
+    @property
+    def max_s(self) -> float:
+        return float(self._core.max_s)
+
+    @max_s.setter
+    def max_s(self, v: float) -> None:
+        self._core.max_s = float(v)
+
+    @property
+    def cased(self) -> bool:
+        return bool(self._core.cased)
+
+    @cased.setter
+    def cased(self, v: bool) -> None:
+        self._core.cased = bool(v)
+
+    @property
+    def cjk(self) -> bool:
+        return bool(self._core.cjk)
+
+    @cjk.setter
+    def cjk(self, v: bool) -> None:
+        self._core.cjk = bool(v)
+
+    @property
+    def _cut(self) -> str:
+        return self._core.cut_watermark
+
+    def set_link(self, link: int) -> None:
+        self._core.set_link(int(link))
+
+    def preview(self, seg_id: int, text: str, *, link: int | None = None) -> tuple[int, str]:
+        rid, full = self._core.preview(
+            int(seg_id), text or "", float(self._clock()), None if link is None else int(link)
+        )
+        return int(rid), full
+
+    def restore(self, seg_id: int, text: str) -> tuple[int, str, bool] | None:
+        res = self._core.restore(int(seg_id), text or "", float(self._clock()))
+        if res is None:
+            return None
+        rid, full, closed = res
+        return int(rid), full, bool(closed)
+
+    def retract(self, seg_id: int) -> int | None:
+        res = self._core.retract(int(seg_id))
+        return None if res is None else int(res)
+
+    def only_segment(self, row_id: int, seg_id: int) -> bool:
+        return bool(self._core.only_segment(int(row_id), int(seg_id)))
+
+    def _find_row(self, row_id: int) -> Row | None:
+        return _row_from_dict(self._core, self._core.find_row(int(row_id)))
+
+    def commit(
+        self,
+        seg_id: int,
+        text: str,
+        *,
+        cut: bool = False,
+        link: int | None = None,
+        confirmed: bool = False,
+    ) -> tuple[int, str, bool]:
+        rid, full, closed = self._core.commit(
+            int(seg_id),
+            text or "",
+            float(self._clock()),
+            bool(cut),
+            None if link is None else int(link),
+            bool(confirmed),
+        )
+        return int(rid), full, bool(closed)
+
+    def close(self) -> None:
+        self._core.close()
+
+    def row_of(self, seg_id: int) -> int | None:
+        res = self._core.row_of(int(seg_id))
+        return None if res is None else int(res)
+
+    @property
+    def current(self) -> Row | None:
+        return _row_from_dict(self._core, self._core.current())
+
+
+def _line_new(cls, *args, **kwargs):
+    if cls is Line:
+        from ._rust_core import is_active
+
+        if is_active():
+            return object.__new__(_RustLine)
+    return object.__new__(cls)
+
+
+def _linebook_new(cls, *args, **kwargs):
+    if cls is LineBook:
+        from ._rust_core import is_active
+
+        if is_active():
+            return object.__new__(_RustLineBook)
+    return object.__new__(cls)
+
+
+def _row_assembler_new(cls, *args, **kwargs):
+    if cls is RowAssembler:
+        from ._rust_core import is_active
+
+        if is_active():
+            return object.__new__(_RustRowAssembler)
+    return object.__new__(cls)
+
+
+Line.__new__ = staticmethod(_line_new)
+LineBook.__new__ = staticmethod(_linebook_new)
+RowAssembler.__new__ = staticmethod(_row_assembler_new)

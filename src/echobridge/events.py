@@ -57,6 +57,20 @@ class SegmentTiming:
     last_status: str = ""
 
     def snapshot(self) -> dict[str, float]:
+        from ._rust_core import get_core
+
+        core = get_core()
+        if core is not None:
+            return core.segment_timing_snapshot(
+                t_onset=float(self.t_onset or 0.0),
+                t_speech_end=float(self.t_speech_end or 0.0),
+                t_first_partial=float(self.t_first_partial or 0.0),
+                t_first_draft_mt=float(self.t_first_draft_mt or 0.0),
+                t_final=float(self.t_final or 0.0),
+                t_final_exact=float(self.t_final_exact or 0.0),
+                t_translation=float(self.t_translation or 0.0),
+                onset_known=bool(self.onset_known),
+            )
         out: dict[str, float] = {}
         if self.t_first_partial and self.onset_known and self.t_onset:
             out["首字_ms"] = (self.t_first_partial - self.t_onset) * 1000
