@@ -27,6 +27,12 @@ _spec.loader.exec_module(U)
 
 @pytest.fixture(scope="module")
 def ctx(tmp_path_factory):
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    # processEvents() 不保证处理先前用例的 deleteLater()。在计时前释放那些窗口，
+    # 否则首次进入嵌套事件循环可能把整段 600 ms 回放都花在销毁旧控件上。
+    if QCoreApplication.instance() is not None:
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     path = tmp_path_factory.mktemp("ui-replay") / "config.json"
     cfg = config.AppConfig()
     cfg.mode = "interp"
@@ -40,7 +46,11 @@ def ctx(tmp_path_factory):
     c.panel.show()
     c.overlay.show()
     c.app.processEvents()
-    return c
+    yield c
+    for widget in (c.panel, c.overlay):
+        widget.hide()
+        widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def _partial(t: float, seg: int, text: str) -> dict:
