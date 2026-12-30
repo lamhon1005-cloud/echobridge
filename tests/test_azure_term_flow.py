@@ -155,12 +155,41 @@ def test_azure_local_glossary_allocates_per_sentence_only_for_finals(tmp_path):
     w = TermWatcher(c, collect)
     src = "GPU, CPU, NPU, FPGA, ASIC. DRAM, SRAM, HBM, SSD, HDD."
     w.submit_partial(1, src)
-    w.submit_final(1, src, 1)
+    w.submit_final(1, src, 1, paired_target="")
     # 单句使用空会话，避免上一行已确认的词条由缓存复提。
     fresh = TermWatcher(c, collect)
-    fresh.submit_final(2, src.replace("ASIC.", "ASIC,"), 1)
+    fresh.submit_final(2, src.replace("ASIC.", "ASIC,"), 1, paired_target="")
     assert got == [8, 10, 8]
     assert not w._q and not fresh._q
+    # Azure 连接降级后的本机原文没有配对标记，仍按通用词表上限处理。
+    TermWatcher(c, collect).submit_final(3, src, 1)
+    assert got[-1] == 8
+
+
+def test_azure_fallback_uses_actual_source_for_prompt_and_still_accepts_old_callback():
+    class Local:
+        name = "rumble2_flash"
+        provides_translation = False
+
+    e = Engine(_cfg(), lambda _: None)
+    e._asr = Local()
+    w = e._term_watch
+    prompts = []
+
+    def collect(provider, messages):
+        prompts.append("逐句扫描原文" in messages[0]["content"])
+        return '{"terms":[]}'
+
+    w._call_ai = collect
+    w.submit_partial(1, "We discussed GPU pricing.")
+    w._process_job(w._q.popleft())
+    for row, recognizer in ((1, e._asr), (2, _Azure(None))):
+        now = time.perf_counter()
+        seg = _Segment(id=row, t_onset=now-1, t_last_audio=now)
+        e._publish_final_one(seg, "We discussed GPU pricing." if row == 1 else "We reviewed CPU supply.",
+                             now, now, False, False, row, independent=True, source_asr=recognizer)
+        w._process_job(w._q.popleft())
+    assert prompts == [False, False, True]
 
 
 def test_azure_only_uses_accepted_matching_target_if_it_arrived_first():

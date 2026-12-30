@@ -1173,7 +1173,10 @@ class TermWatcher:
         mode = self.cfg.mode
         if mode == "asr" and not self.cfg.terms.enable_in_asr_mode:
             return
-        items, l1_keys, l1_aliases = self._match_l1(text, multi=self._uses_azure_terms())
+        # 识别降级后配置仍可指向 Azure。引擎仅对实际来自 Azure 的段传入配对标记，
+        # 空串代表译文未到，None 代表这段没有 Azure 配对能力。
+        azure_pair = paired_target is not None and self._uses_azure_terms()
+        items, l1_keys, l1_aliases = self._match_l1(text, multi=azure_pair)
         with self._lock:
             if rev < self._latest_rev.get(row_id, -1):
                 return
@@ -1222,7 +1225,6 @@ class TermWatcher:
         self._drop_provisional_jobs(row_id)
         # L2 入队
         if self.cfg.terms.source_mode in ("ai", "hybrid"):
-            azure_pair = self._uses_azure_terms() and paired_target is not None
             normal = self._should_ai(text)
             if not normal and not (azure_pair and _azure_short_final(text)):
                 return
@@ -1460,7 +1462,7 @@ class TermWatcher:
 
     def _messages(
         self, text: str, dst_text: str, known: list[str], session_known: list[str] | None = None,
-        *, max_terms: int | None = None,
+        *, max_terms: int | None = None, azure_pair: bool = False,
     ) -> list[dict]:
         terms = self.cfg.terms
         dst_lang = self.cfg.mt.target_lang or "zh"
@@ -1477,7 +1479,7 @@ class TermWatcher:
         system += f"\n\n当前开关：专有名词={proper}，专业术语/缩略词={domain}。"
         system += f"\n目标语言：{_lang_name(dst_lang)}。"
         system += f"\n需要简释：{'true' if terms.panel_show_explain else 'false'}。"
-        if self._uses_azure_terms():
+        if azure_pair:
             system += "\n" + _AZURE_TRANSLATION_PROMPT
             if max_terms > per_sentence:
                 system += f"每句最多 {per_sentence} 条，整段最多 {max_terms} 条。"
@@ -1711,11 +1713,13 @@ class TermWatcher:
                     continue
                 if item.key not in session:
                     session.append(item.key)
+        azure_pair = "paired_target" in job and self._uses_azure_terms()
         budget = _SentenceBudget(text, int(self.cfg.terms.ai_max_terms_per_sentence),
-                                 not provisional and "paired_target" in job and self._uses_azure_terms())
+                                 not provisional and azure_pair)
         if budget.total > budget.limit:
             provider = dict(provider, max_terms=budget.total)
-        messages = self._messages(text, dst_text, known, session, max_terms=budget.total)
+        messages = self._messages(text, dst_text, known, session, max_terms=budget.total,
+                                  azure_pair=azure_pair)
         with self._lock:
             if stale():
                 return
