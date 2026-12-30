@@ -418,6 +418,12 @@ class TermOverlay(QWidget):
                     continue  # 已展示更长复合词，抑制紧邻行 ASR 残片短词
             mapping[key] = item
             accepted.append((key, item))
+        if not merge:
+            # 整行改口撤走的词不能继续压住下一行的真实命中。
+            for key in self._items.get(seg_id, {}).keys() - mapping.keys():
+                prev = self._recent_shown.get(key)
+                if prev is not None and prev[0] == seg_id:
+                    self._recent_shown.pop(key)
         if mapping:
             self._items[seg_id] = mapping
             self._seg_time[seg_id] = now_t

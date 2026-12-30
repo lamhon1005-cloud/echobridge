@@ -549,6 +549,7 @@ class TermItem:
     src_surfaces: list[str] = field(default_factory=list)
     dst_surfaces: list[str] = field(default_factory=list)
     repeated: bool = False
+    provisional: bool = False  # 仅内部使用，允许同一行定稿更正临时译名。
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -646,6 +647,8 @@ class TermWatcher:
         self._run = 0
         self._active = False
         self._running = False
+        self._draining = False
+        self._busy_finals = 0
         self._glossary: _glossary.Glossary | None = None
         self._glossary_sig: tuple[str, str] | None = None
         self._glossary_error = ""
@@ -719,6 +722,7 @@ class TermWatcher:
         with self._lock:
             self._run = run
             self._running = True
+            self._draining = False
             self._session_cache.clear()
             self._row_seen.clear()
             self._row_text.clear()
@@ -883,8 +887,9 @@ class TermWatcher:
                 old.set()
             self._threads = [t for t in self._threads if t.is_alive()]
             with self._cv:
+                self._busy_finals = 0
+                self._stop_evt = threading.Event()
                 self._cv.notify_all()
-            self._stop_evt = threading.Event()
             evt = self._stop_evt
             new_threads: list[threading.Thread] = []
             for idx in range(max(1, _AI_WORKERS)):
@@ -897,24 +902,41 @@ class TermWatcher:
             for t in new_threads:
                 t.start()
 
-    def stop(self) -> None:
+    def begin_drain(self) -> None:
+        """跟随引擎排空，在识别器关闸前只接收定稿。"""
+        with self._cv:
+            self._draining = True
+            for i in range(len(self._q) - 1, -1, -1):
+                if self._q[i].get("provisional"):
+                    del self._q[i]
+
+    def stop(self, *, deadline: float | None = None) -> None:
+        # 复用原有 50 ms 线程退出预算，不为慢请求另加等待。
+        end = time.monotonic() + 0.05
+        if deadline is not None:
+            end = min(end, deadline)
+        if self._draining and self._running:
+            with self._cv:
+                self._cv.wait_for(lambda: not self._q and not self._busy_finals,
+                                  timeout=max(0.0, end - time.monotonic()))
+                pending = len(self._q) + self._busy_finals
+            if pending:
+                self._audit("term_drain_timeout", unfinished_finals=pending)
         with self._lock:
             self._active = False
             self._running = False
             self._stop_evt.set()
             threads = list(self._threads)
+            self._translations.clear()
+            self._azure_pending.clear()
         with self._cv:
             self._q.clear()
             self._cv.notify_all()
-        with self._lock:
-            self._translations.clear()
-            self._azure_pending.clear()
-        deadline = time.monotonic() + 0.05
         for t in threads:
-            remaining = deadline - time.monotonic()
+            remaining = end - time.monotonic()
             if remaining <= 0:
                 break
-            if t.is_alive():
+            if t.is_alive() and t is not threading.current_thread():
                 t.join(timeout=remaining)
         self._threads = [t for t in threads if t.is_alive()]
         self._thread = self._threads[0] if self._threads else None
@@ -1081,6 +1103,8 @@ class TermWatcher:
         """入队：草稿任务按行覆盖、队列满时给同句定稿让路；定稿永远优先于草稿。"""
         provisional = bool(job.get("provisional"))
         with self._cv:
+            if self._stop_evt.is_set() or (provisional and self._draining):
+                return
             if provisional:
                 for i in range(len(self._q) - 1, -1, -1):
                     old = self._q[i]
@@ -1093,8 +1117,16 @@ class TermWatcher:
             else:
                 for i in range(len(self._q) - 1, -1, -1):
                     old = self._q[i]
-                    if old.get("provisional") and old.get("row_id") == job["row_id"]:
+                    if old.get("row_id") == job["row_id"] and (
+                        old.get("provisional") or old.get("rev", 0) < job.get("rev", 0)
+                    ):
                         del self._q[i]
+                if len(self._q) == self._q.maxlen:
+                    # 优先丢其它行的草稿。全是定稿时保持原有有界策略。
+                    for i, old in enumerate(self._q):
+                        if old.get("provisional"):
+                            del self._q[i]
+                            break
             self._q.append(job)
             self._cv.notify()
 
@@ -1104,6 +1136,25 @@ class TermWatcher:
                 old = self._q[i]
                 if old.get("provisional") and old.get("row_id") == row_id:
                     del self._q[i]
+
+    def _reconcile_final_locked(self, row_id: int, text: str, l1_keys: set[str]) -> bool:
+        """词表和别名按定稿重新匹配。AI 草稿只保留在定稿中仍有原文依据的词。"""
+        seen = self._row_seen.get(row_id)
+        if not seen:
+            return False
+        for key, item in list(seen.items()):
+            if item.origin == "ai" and key not in l1_keys and _glossary._contains(text, item.source):
+                spans = _find_surface_spans(text, item.source)
+                if spans:
+                    a, b = spans[0]
+                    item.source = text[a:b]
+                    item.src_surfaces = [item.source]
+                    continue
+            seen.pop(key)
+            # 仅撤销本行写入的缓存，不删除其它行后来已确认的同名词。
+            if self._session_cache.get(item.key) is item:
+                self._session_cache.pop(item.key)
+        return True
 
     def submit_final(self, row_id: int, text: str, rev: int, *, paired_target: str | None = None) -> None:
         if not self._active or not (text or "").strip():
@@ -1133,6 +1184,7 @@ class TermWatcher:
                     self._final_seq.pop(k, None)
             self._partial_state.pop(row_id, None)
             self._partial_seq.pop(row_id, None)
+            had_items = self._reconcile_final_locked(row_id, _collapse(text), l1_keys)
             seen_before = self._row_seen.get(row_id, {})
             cache_hits = self._cache_hits_locked(text, l1_keys, set(seen_before))
             all_items = items + cache_hits
@@ -1154,7 +1206,7 @@ class TermWatcher:
                         self._row_seen.pop(k, None)
             # 定稿收口：统一整行全量快照（长词吞并短词后，旧短词在两端自动消失）
             snapshot, evicted = self._row_snapshot_locked(row_id)
-        if snapshot:
+        if snapshot or had_items:
             self._emit(row_id, rev, False, snapshot, evicted=evicted)
         # 定稿到达后，同句还没开跑的草稿任务直接作废，由定稿任务接管。
         self._drop_provisional_jobs(row_id)
@@ -1184,7 +1236,7 @@ class TermWatcher:
 
     def submit_partial(self, row_id: int, text: str, *, paired_target: str | None = None) -> None:
         """句中说出的稳定前缀：L1/缓存同步出词，L2 节流提前抽取，不等整句定稿。"""
-        if not self._active or not (text or "").strip():
+        if not self._active or self._draining or not (text or "").strip():
             return
         if self.cfg.mode == "asr" and not self.cfg.terms.enable_in_asr_mode:
             return
@@ -1526,6 +1578,8 @@ class TermWatcher:
                 val = seen[k]
                 if getattr(val, "key", k) in ev:
                     seen.pop(k, None)
+                    if self._session_cache.get(val.key) is val:
+                        self._session_cache.pop(val.key)
         return kept, evicted
 
     def _emit(
@@ -1536,8 +1590,10 @@ class TermWatcher:
         items: list[TermItem],
         *,
         evicted: list[str] | None = None,
+        run: int | None = None,
     ) -> None:
-        if not self._active:
+        run = self._run if run is None else run
+        if not self._active or run != self._run:
             return
         self._audit(
             "term_emit",
@@ -1551,7 +1607,7 @@ class TermWatcher:
             evicted=list(evicted or []),
         )
         meta = {
-            "run": self._run,
+            "run": run,
             "rev": int(rev or 0),
             "merge": bool(merge),
             "items": [it.to_dict() for it in items],
@@ -1576,12 +1632,19 @@ class TermWatcher:
                 if stop_evt.is_set():
                     return
                 job = self._q.popleft()
-            if job.get("run") != self._run or not self._active:
-                continue
+                final = not job.get("provisional")
+                if final:
+                    self._busy_finals += 1
             try:
                 self._process_job(job, stop_evt)
             except Exception:
                 pass
+            finally:
+                if final:
+                    with self._cv:
+                        if stop_evt is self._stop_evt:
+                            self._busy_finals -= 1
+                            self._cv.notify_all()
 
     def _process_job(self, job: dict, stop_evt: threading.Event | None = None) -> None:
         if job.get("run") != self._run or not self._active:
@@ -1600,12 +1663,14 @@ class TermWatcher:
 
         def stale() -> bool:
             with self._lock:
+                if stop_evt.is_set() or job.get("run") != self._run or not self._active:
+                    return True
                 if provisional:
                     # 同一句的草稿结果按「之后是否已有新定稿接管」或「已定稿文本已覆盖当前长度」判过期：
                     # 较新的草稿任务入队不作废已在路上的旧草稿；且同一 row_id 首段 final 后继续续写更长内容时，
                     # 新的续写草稿不会被首段 final 永久屏蔽。
                     return (
-                        self._final_seq.get(row_id, 0) > job_final_seq
+                        self._draining or self._final_seq.get(row_id, 0) > job_final_seq
                         or job_len <= self._final_len.get(row_id, 0)
                     )
                 return rev < self._latest_rev.get(row_id, rev)
@@ -1631,6 +1696,9 @@ class TermWatcher:
                     session.append(k)
             # 本行已出现（含草稿）的词条也告知模型只作同义/去重提示，不写入全局会话缓存
             for item in self._row_seen.get(row_id, {}).values():
+                if not provisional and item.provisional and item.category == "acronym":
+                    # 缩略词的含义可能依赖定稿才出现的上下文。
+                    continue
                 if item.key not in session:
                     session.append(item.key)
         budget = _SentenceBudget(text, int(self.cfg.terms.ai_max_terms_per_sentence),
@@ -1639,28 +1707,28 @@ class TermWatcher:
             provider = dict(provider, max_terms=budget.total)
         messages = self._messages(text, dst_text, known, session, max_terms=budget.total)
         with self._lock:
+            if stale():
+                return
             self._inflight_ai += 1
         started = time.perf_counter()
         try:
             raw = self._call_ai(provider, messages)
         except Exception as exc:
-            self._record_ai_error(
-                exc,
-                row_id=row_id,
-                rev=rev,
-                provisional=provisional,
-                from_job=True,
-            )
+            with self._lock:
+                if not stop_evt.is_set() and job["run"] == self._run:
+                    self._record_ai_error(
+                        exc, row_id=row_id, rev=rev, provisional=provisional, from_job=True,
+                    )
             return
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
         with self._lock:
+            if stop_evt.is_set() or job["run"] != self._run:
+                return
             self._inflight_ai = max(0, self._inflight_ai - 1)
             if self._inflight_ai <= 0:
                 self._coalesce_wave = False
             self._failures = 0
             self._last_fail_at = -1e9
-        if stop_evt.is_set() or job.get("run") != self._run or not self._active:
-            return
         if stale():
             return
         parsed = _parse_json_terms(raw)
@@ -1672,19 +1740,14 @@ class TermWatcher:
                 '"terms"' in raw_text and re.search(r"\[\s*\]", raw_text)
             ):
                 reasons["parse_rejected"] = 1
-            self._audit(
-                "term_call_ok",
-                row_id=row_id,
-                rev=0 if provisional else rev,
-                provisional=provisional,
-                elapsed_ms=elapsed_ms,
-                in_chars=len(text),
-                raw_count=0,
-                kept_count=0,
-                deferred_tail=0,
-                rejected_reasons=reasons,
-            )
-            return
+            # 合法空列表代表没有新增词。已在最终原文中核对过的草稿仍需进入会话缓存。
+            if provisional or reasons or not raw_text:
+                self._audit(
+                    "term_call_ok", row_id=row_id, rev=0 if provisional else rev,
+                    provisional=provisional, elapsed_ms=elapsed_ms, in_chars=len(text),
+                    raw_count=0, kept_count=0, deferred_tail=0, rejected_reasons=reasons,
+                )
+                return
         terms_cfg = self.cfg.terms
         dst_lang = str(getattr(self.cfg.mt, "target_lang", "") or "").strip()
         out: list[TermItem] = []
@@ -1693,13 +1756,7 @@ class TermWatcher:
         evicted: list[str] = []
         changed = False
         with self._lock:
-            if provisional:
-                if (
-                    self._final_seq.get(row_id, 0) > job_final_seq
-                    or job_len <= self._final_len.get(row_id, 0)
-                ):
-                    return
-            elif rev < self._latest_rev.get(row_id, rev):
+            if stale():
                 return
             self._note_row_text_locked(row_id, text, replace=not provisional)
             seen_row = self._row_seen.setdefault(row_id, {})
@@ -1730,8 +1787,8 @@ class TermWatcher:
                         l1_item.explain = explain
                         changed = True
                     continue
-                if l1_item is not None:
-                    # 已在会话缓存/本行出现过的词，不再重复发射。
+                if l1_item is not None and (provisional or not l1_item.provisional):
+                    # 已由定稿或会话缓存确认，保留原译法。
                     continue
                 if not terms_cfg.ai_extract_proper_nouns and category == "proper_noun":
                     reasons["flag_off"] = reasons.get("flag_off", 0) + 1
@@ -1745,9 +1802,6 @@ class TermWatcher:
                     continue
                 if provisional and _near_open_tail(text, src):
                     deferred_tail += 1
-                    continue
-                if not budget.take((src,)):
-                    reasons["sentence_limit"] = reasons.get("sentence_limit", 0) + 1
                     continue
                 raw_alt = raw_item.get("alt_dst")
                 alt_dst: list[str] = []
@@ -1779,7 +1833,13 @@ class TermWatcher:
                     src_surfaces=[src],
                     dst_surfaces=dst_surfaces,
                     repeated=False,
+                    provisional=provisional,
                 )
+                if l1_item is not None and l1_item.to_dict() == item.to_dict():
+                    continue
+                if not budget.take((src,)):
+                    reasons["sentence_limit"] = reasons.get("sentence_limit", 0) + 1
+                    continue
                 if key not in out_keys:
                     out.append(item)
                     out_keys.add(key)
@@ -1792,7 +1852,9 @@ class TermWatcher:
             if not provisional:
                 evicted_set = set(evicted)
                 for item in snapshot:
-                    if item.origin == "ai" and item.key not in evicted_set:
+                    if (item.origin == "ai" and not item.repeated and item.key not in evicted_set
+                            and _glossary._contains(text, item.source)):
+                        item.provisional = False
                         self._session_cache[item.key] = item
         self._audit(
             "term_call_ok",
@@ -1813,7 +1875,7 @@ class TermWatcher:
             and job.get("run") == self._run
             and self._active
         ):
-            self._emit(row_id, 0 if provisional else rev, False, snapshot, evicted=evicted)
+            self._emit(row_id, 0 if provisional else rev, False, snapshot, evicted=evicted, run=job["run"])
 
 
 def probe_ai(cfg, text: str = "We discussed the Transformer KV Cache latency.") -> list[dict]:

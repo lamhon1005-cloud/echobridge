@@ -252,6 +252,25 @@ def test_term_overlay_rejects_late_zero_rev_draft_after_final(qapp):
         to.close()
 
 
+def test_compact_stream_revoked_terms_release_only_their_own_cooldown(qapp):
+    to = _make(qapp)
+    to.cfg.terms.panel_scroll_policy = "compact_stream"
+    gpu = _item("GPU", "图形处理器")
+    cpu = _item("CPU", "中央处理器")
+    try:
+        to.apply_event(_terms(1, [gpu, cpu], rev=0))
+        to.apply_event(_terms(1, [cpu], rev=1))
+        to.apply_event(_terms(2, [gpu, cpu], rev=0))
+        assert list(to._items[2]) == ["gpu"]
+        to.apply_event(_terms(2, [], rev=1))
+        to.apply_event(_terms(3, [gpu, cpu]))
+        assert list(to._items[3]) == ["gpu"]
+        assert list(to._items[1]) == ["cpu"]
+        assert 2 not in to._items
+    finally:
+        to.close()
+
+
 def test_compact_stream_cross_row_dedup_and_fragment_cleanup(qapp):
     from echobridge.config import AppConfig
 

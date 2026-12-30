@@ -1870,7 +1870,8 @@ class Engine:
             self._drain_deadline = time.perf_counter() + 3.0
             self._stop.set()
         if self._term_watch is not None:
-            self._term_watch.stop()
+            # 采集尾帧与识别器 close() 仍可交付本场定稿。先停止草稿，不抢先关术语。
+            self._term_watch.begin_drain()
         # 锁外做所有可能阻塞的事：停设备、join、close、通知。
         # 顺序很重要：先停生产者，再让消费者把队列里剩下的音频处理完。
         # 原来的顺序是 `_stop.set()` → 立刻退循环，采集线程最后补的那 0.5 秒静音
@@ -2212,6 +2213,8 @@ class Engine:
         feeder = ctx.feeder_t
         if feeder is not None and feeder.is_alive():
             feeder.join(timeout=0.5)
+        if self._term_watch is not None:
+            self._term_watch.stop(deadline=ctx.host_deadline)
         if self._invalidate_pending:
             # 排空期间调用过 invalidate：现在线程已退，才能安全丢掉旧 MT。
             if self._mt is ctx.mt:
@@ -2326,7 +2329,7 @@ class Engine:
         return self._term_watch.glossary_status()
 
     def _on_terms_event(self, row_id: int, meta: dict, mode: str) -> None:
-        if meta.get("run") != self._run_no:
+        if meta.get("run") != self._run_no or row_id in self._retired_rows:
             return
         if not self.running and not self.draining:
             return
