@@ -74,6 +74,11 @@ _ERROR_WORDS_RE = re.compile(
     re.I,
 )
 _ZH_ERROR_WORDS = ("报错", "错误", "失败", "无法", "异常")
+_SERVICE_ERROR_RE = re.compile(
+    r"\b(?:api|http|internal|server|client|gateway|network|connection|request|response|service"
+    r"|authentication|authorization|permission|system|unknown|unexpected|fatal|runtime|translation)\b",
+    re.I,
+)
 _SECRET_RE = re.compile(
     r"(?i)(sk-[A-Za-z0-9_\-]{4,}|bearer\s+[A-Za-z0-9_\-\.]+|api[_-]?key[\"'\s:=]+[A-Za-z0-9_\-]+)"
 )
@@ -472,7 +477,12 @@ def _validate_term_item(
         return "too_long"
     if any(ch in dst for ch in "{}[]") or '":' in dst:
         return "bad_format"
-    if any(word in dst for word in _ZH_ERROR_WORDS) or _ERROR_WORDS_RE.search(dst):
+    # “误差”类指标的英文名可用 error 收尾。只豁免这个末词，报错信息仍须拦截。
+    error_check = dst
+    if (src.endswith("误差") and re.fullmatch(r"(?:[A-Za-z-]+ ){1,6}error", dst, re.I)
+            and not _SERVICE_ERROR_RE.search(dst)):
+        error_check = dst.rsplit(" ", 1)[0]
+    if any(word in dst for word in _ZH_ERROR_WORDS) or _ERROR_WORDS_RE.search(error_check):
         return "error_text"
     lang = (target_lang or "").strip().lower()
     if lang == "en" and cjk_src:

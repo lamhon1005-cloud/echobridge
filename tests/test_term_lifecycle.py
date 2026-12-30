@@ -8,7 +8,7 @@ import pytest
 from echobridge.config import AppConfig
 from echobridge.engine import Engine, _Segment
 from echobridge.mt.base import PassthroughTranslator
-from echobridge.term_watch import TermWatcher
+from echobridge.term_watch import TermWatcher, _validate_term_item
 
 
 def _cfg(provider="azure_translate", mode="ai"):
@@ -206,3 +206,20 @@ def test_full_mixed_queue_evicts_draft_before_final():
     w.submit_final(9, "We discussed CPU production.", 1)
     assert len(w._q) == 8
     assert [j["row_id"] for j in w._q if not j["provisional"]] == [1, 9]
+
+
+@pytest.mark.parametrize("src,dst", [
+    ("跟踪误差", "tracking error"), ("标准误差", "standard error"),
+    ("均方误差", "mean squared error"), ("绝对误差", "absolute error"),
+])
+def test_valid_error_metrics_have_a_source_and_a_noun_phrase(src, dst):
+    assert _validate_term_item(src, dst, "en", text=f"计算{src}。") is None
+
+
+@pytest.mark.parametrize("dst", [
+    "error", "Internal Server Error", "request error", "API error", "unknown error",
+    "Authentication error", "timeout error", "error 503", "HTTP 403", "sorry",
+    "standard error: failed to fetch", "tracking error\nretry",
+])
+def test_error_responses_still_filtered_for_measurements(dst):
+    assert _validate_term_item("跟踪误差", dst, "en") in ("error_text", "bad_format", "too_long")
