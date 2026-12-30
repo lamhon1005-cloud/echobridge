@@ -4767,7 +4767,12 @@ class Engine:
         if not ok:
             return False, reason
         if not draft and self._term_watch is not None:
-            self._term_watch.submit_translation(row_id, text)
+            if (by == "asr" and self.cfg.asr.provider == "azure_translate"
+                    and source_text and source_text.strip() == snap.source.strip() and rev == snap.rev):
+                # 同段同文的迟到译文没有第二个 final，沿用受理时核对过的原文与版本。
+                self._term_watch.submit_translation(row_id, text, azure_ref=(rev, source_text.strip()))
+            else:
+                self._term_watch.submit_translation(row_id, text)
         if preview_request is None:
             # 正式译文（写进 Line 的那条）到了：**它就是屏上这一版的基线**。
             # 下一条流式请求的头几个切片比它短就压住，等流过它再换。

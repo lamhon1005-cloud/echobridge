@@ -27,7 +27,7 @@ import httpx
 
 from .mt import glossary as _glossary
 from .mt.llm import LANG_NAMES
-from .subtitle import ends_with_sentence, stable_prefix
+from .subtitle import _live_sentences, ends_with_sentence, stable_prefix
 
 _AI_WORKERS = 4
 _DEEPSEEK_BASE = "https://api.deepseek.com/v1"
@@ -148,7 +148,9 @@ def _azure_short_final(text: str) -> bool:
         return False
     if _CJK_RE.search(text):
         spoken = "".join(ch for ch in text if ch.isalnum())
-        return len(spoken) >= 2 and not set(spoken) <= set("嗯啊哦呃唔欸额是对好哈呀嗨哎的")
+        return len(spoken) >= 2 and not re.fullmatch(
+            r"(?:[嗯啊哦呃唔欸额是对好哈呀嗨哎的]|那么|这个|那个|然后|就是)+", spoken
+        )
     words = _LATIN_WORD_RE.findall(text)
     if not words:
         return False
@@ -156,6 +158,25 @@ def _azure_short_final(text: str) -> bool:
     return sum(ch.isalpha() for ch in phrase) >= 4 and phrase not in {
         "okay", "yeah", "right", "well", "sure", "hello", "thank you", "that's right",
     }
+
+
+class _SentenceBudget:
+    """Azure 的一条 SDK 定稿可能含多句。只分配术语名额，整段仍只送一次。"""
+
+    def __init__(self, text: str, limit: int, multi: bool):
+        self.limit = limit
+        self.sentences = list(_live_sentences(text)) if multi else []
+        self.total = min(12, limit * max(1, len(self.sentences))) if multi else limit
+        self.counts = [0] * len(self.sentences)
+
+    def take(self, surfaces) -> bool:
+        if self.total <= self.limit:
+            return True
+        for i, sentence in enumerate(self.sentences):
+            if self.counts[i] < self.limit and any(_glossary._contains(sentence, s) for s in surfaces):
+                self.counts[i] += 1
+                return True
+        return False
 
 
 def watch_enabled(cfg: Any) -> bool:
@@ -636,8 +657,9 @@ class TermWatcher:
         self._final_seq: dict[int, int] = {}
         self._partial_seq: dict[int, int] = {}
         self._partial_state: dict[int, dict] = {}
-        self._translations: dict[int, tuple[str, float]] = {}
-        self._trans_lock = threading.Lock()
+        self._translations: dict[int, tuple[str, float, tuple[int, str] | None]] = {}
+        # 迟到的同版 Azure 译文只能唤醒未入队的短句，或补全尚未开始的长句。
+        self._azure_pending: dict[int, dict] = {}
         self._failures = 0
         self._backoff_until = 0.0
         self._last_fail_at = -1e9
@@ -707,8 +729,8 @@ class TermWatcher:
             self._partial_state.clear()
             with self._cv:
                 self._q.clear()
-            with self._trans_lock:
-                self._translations.clear()
+            self._translations.clear()
+            self._azure_pending.clear()
             self._failures = 0
             self._backoff_until = 0.0
             self._last_fail_at = -1e9
@@ -884,8 +906,9 @@ class TermWatcher:
         with self._cv:
             self._q.clear()
             self._cv.notify_all()
-        with self._trans_lock:
+        with self._lock:
             self._translations.clear()
+            self._azure_pending.clear()
         deadline = time.monotonic() + 0.05
         for t in threads:
             remaining = deadline - time.monotonic()
@@ -922,7 +945,7 @@ class TermWatcher:
             self._cv.notify_all()
 
     # ------------------------------------------------------------------ inputs
-    def _match_l1(self, text: str) -> tuple[list[TermItem], set[str], dict[str, list[str]]]:
+    def _match_l1(self, text: str, *, multi: bool = False) -> tuple[list[TermItem], set[str], dict[str, list[str]]]:
         """L1 本地术语表匹配：返回条目、命中键（含别名）与别名表。"""
         items: list[TermItem] = []
         l1_keys: set[str] = set()
@@ -943,9 +966,12 @@ class TermWatcher:
                     matched = []
             else:
                 matched = []
-        for term in matched[:8]:
+        budget = _SentenceBudget(text, 8, multi and len(matched) > 8)
+        for term in matched:
+            if len(items) >= budget.total:
+                break
             key = _term_key(term.source)
-            if key in l1_keys:
+            if key in l1_keys or not budget.take(term.surfaces):
                 continue
             l1_keys.add(key)
             aliases: list[str] = []
@@ -1086,13 +1112,17 @@ class TermWatcher:
         mode = self.cfg.mode
         if mode == "asr" and not self.cfg.terms.enable_in_asr_mode:
             return
-        items, l1_keys, l1_aliases = self._match_l1(text)
+        items, l1_keys, l1_aliases = self._match_l1(text, multi=self._uses_azure_terms())
         with self._lock:
+            if rev < self._latest_rev.get(row_id, -1):
+                return
+            self._azure_pending.pop(row_id, None)
             if rev > self._latest_rev.get(row_id, -1):
                 self._latest_rev[row_id] = rev
             if len(self._latest_rev) > 400:
                 for k in list(self._latest_rev)[:200]:
                     self._latest_rev.pop(k, None)
+                    self._azure_pending.pop(k, None)
             collapsed_len = len(_collapse(text))
             self._final_len[row_id] = max(self._final_len.get(row_id, 0), collapsed_len)
             self._final_seq[row_id] = self._final_seq.get(row_id, 0) + 1
@@ -1131,18 +1161,26 @@ class TermWatcher:
         # L2 入队
         if self.cfg.terms.source_mode in ("ai", "hybrid"):
             azure_pair = self._uses_azure_terms() and paired_target is not None
-            if not self._should_ai(text) and not (azure_pair and paired_target and _azure_short_final(text)):
+            normal = self._should_ai(text)
+            if not normal and not (azure_pair and _azure_short_final(text)):
                 return
             with self._lock:
-                if self._clock() < self._backoff_until:
+                if not self._active or self._clock() < self._backoff_until:
                     return
                 if rev < self._latest_rev.get(row_id, rev):
                     return
-            job = self._build_job(row_id, text, rev, l1_keys, cache_hits)
-            if azure_pair:
-                # 绑定这一版原文和 SDK 同次回包的译文，避免后台线程抢先读取空译文或上一版。
-                job["paired_target"] = paired_target.strip()
-            self._enqueue_job(job)
+                job = self._build_job(row_id, text, rev, l1_keys, cache_hits)
+                if azure_pair:
+                    job["paired_target"] = paired_target.strip()
+                    cached = self._translations.get(row_id)
+                    if not job["paired_target"] and cached and cached[2] == (rev, text):
+                        job["paired_target"] = cached[0]
+                    if not job["paired_target"]:
+                        self._azure_pending[row_id] = job
+                        if not normal:
+                            job["wait_for_pair"] = True
+                            return
+                self._enqueue_job(job)
 
     def submit_partial(self, row_id: int, text: str, *, paired_target: str | None = None) -> None:
         """句中说出的稳定前缀：L1/缓存同步出词，L2 节流提前抽取，不等整句定稿。"""
@@ -1278,15 +1316,26 @@ class TermWatcher:
                 job["paired_target"] = paired_target.strip()
         self._enqueue_job(job)
 
-    def submit_translation(self, row_id: int, text: str) -> None:
+    def submit_translation(
+        self, row_id: int, text: str, *, azure_ref: tuple[int, str] | None = None
+    ) -> None:
         if not self._active or not (text or "").strip():
             return
-        with self._trans_lock:
-            self._translations[row_id] = (text.strip(), self._clock())
+        with self._lock:
+            self._translations[row_id] = (text.strip(), self._clock(), azure_ref)
             if len(self._translations) > 200:
                 oldest = sorted(self._translations, key=lambda k: self._translations[k][1])[:100]
                 for k in oldest:
                     self._translations.pop(k, None)
+            job = self._azure_pending.get(row_id)
+            if (not job or azure_ref != (job["rev"], job["text"])
+                    or self._latest_rev.get(row_id) != job["rev"] or not self._uses_azure_terms()):
+                return
+            self._azure_pending.pop(row_id)
+            job["paired_target"] = text.strip()
+            if (job.get("wait_for_pair") and self.cfg.terms.source_mode in ("ai", "hybrid")
+                    and self._clock() >= self._backoff_until):
+                self._enqueue_job(job)
 
     # ------------------------------------------------------------------ helpers
     def _uses_azure_terms(self) -> bool:
@@ -1348,12 +1397,14 @@ class TermWatcher:
         return None
 
     def _messages(
-        self, text: str, dst_text: str, known: list[str], session_known: list[str] | None = None
+        self, text: str, dst_text: str, known: list[str], session_known: list[str] | None = None,
+        *, max_terms: int | None = None,
     ) -> list[dict]:
         terms = self.cfg.terms
         dst_lang = self.cfg.mt.target_lang or "zh"
         explain_lang = dst_lang if _lang_name(dst_lang) else "中文"
-        max_terms = int(terms.ai_max_terms_per_sentence)
+        per_sentence = int(terms.ai_max_terms_per_sentence)
+        max_terms = max_terms or per_sentence
         proper = "启用" if terms.ai_extract_proper_nouns else "禁用"
         domain = "启用" if terms.ai_extract_domain_terms else "禁用"
         system = _SYSTEM_PROMPT.format(
@@ -1366,6 +1417,8 @@ class TermWatcher:
         system += f"\n需要简释：{'true' if terms.panel_show_explain else 'false'}。"
         if self._uses_azure_terms():
             system += "\n" + _AZURE_TRANSLATION_PROMPT
+            if max_terms > per_sentence:
+                system += f"每句最多 {per_sentence} 条，整段最多 {max_terms} 条。"
         payload = {
             "source": text,
             "target": dst_text or "",
@@ -1411,7 +1464,7 @@ class TermWatcher:
             "Content-Type": "application/json",
         }
         try:
-            max_terms = int(self.cfg.terms.ai_max_terms_per_sentence)
+            max_terms = int(provider.get("max_terms", self.cfg.terms.ai_max_terms_per_sentence))
         except (TypeError, ValueError):
             max_terms = 8
         body = {
@@ -1510,7 +1563,7 @@ class TermWatcher:
 
     def _current_translation(self, row_id: int) -> str:
         """只取已经到达的主译文；不等它，AI 与翻译并行跑。"""
-        with self._trans_lock:
+        with self._lock:
             item = self._translations.get(row_id)
         return item[0] if item else ""
 
@@ -1559,7 +1612,10 @@ class TermWatcher:
 
         if stale():
             return
-        dst_text = job["paired_target"] if "paired_target" in job else self._current_translation(row_id)
+        with self._lock:
+            if self._azure_pending.get(row_id) is job:
+                self._azure_pending.pop(row_id)
+            dst_text = job["paired_target"] if "paired_target" in job else self._current_translation(row_id)
         provider = self._provider()
         if provider is None:
             return
@@ -1577,7 +1633,11 @@ class TermWatcher:
             for item in self._row_seen.get(row_id, {}).values():
                 if item.key not in session:
                     session.append(item.key)
-        messages = self._messages(text, dst_text, known, session)
+        budget = _SentenceBudget(text, int(self.cfg.terms.ai_max_terms_per_sentence),
+                                 not provisional and "paired_target" in job and self._uses_azure_terms())
+        if budget.total > budget.limit:
+            provider = dict(provider, max_terms=budget.total)
+        messages = self._messages(text, dst_text, known, session, max_terms=budget.total)
         with self._lock:
             self._inflight_ai += 1
         started = time.perf_counter()
@@ -1626,7 +1686,6 @@ class TermWatcher:
             )
             return
         terms_cfg = self.cfg.terms
-        max_terms = int(terms_cfg.ai_max_terms_per_sentence)
         dst_lang = str(getattr(self.cfg.mt, "target_lang", "") or "").strip()
         out: list[TermItem] = []
         out_keys: set[str] = set()
@@ -1645,7 +1704,7 @@ class TermWatcher:
             self._note_row_text_locked(row_id, text, replace=not provisional)
             seen_row = self._row_seen.setdefault(row_id, {})
             for raw_item in parsed:
-                if len(out) >= max_terms:
+                if len(out) >= budget.total:
                     break
                 src = str(raw_item.get("src") or raw_item.get("source") or "").strip()
                 if not src:
@@ -1686,6 +1745,9 @@ class TermWatcher:
                     continue
                 if provisional and _near_open_tail(text, src):
                     deferred_tail += 1
+                    continue
+                if not budget.take((src,)):
+                    reasons["sentence_limit"] = reasons.get("sentence_limit", 0) + 1
                     continue
                 raw_alt = raw_item.get("alt_dst")
                 alt_dst: list[str] = []
