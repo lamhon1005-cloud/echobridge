@@ -499,6 +499,8 @@ class TermsConfig:
     # ---- L1 本地术语表 ----
     glossary_path: str = ""
     glossary_domain: str = ""
+    # 仅 Azure 实时语音翻译同传。只使用这里明确选择的文件，不沿用其它引擎的词表。
+    azure_translate_hotwords: bool = False
 
     # ---- L2 AI 实时抽取（无领域先验，覆盖专有名词 + 专业术语） ----
     ai_provider: str = "auto"
@@ -568,6 +570,7 @@ def _int_or(value: Any, default: int, low: int, high: int) -> int:
 
 def _clean_terms(terms: "TermsConfig", defaults: "TermsConfig") -> "TermsConfig":
     """读档时的枚举与数值范围清洗；非法值一律回退默认。"""
+    terms.azure_translate_hotwords = terms.azure_translate_hotwords is True
     if terms.display_mode not in _TERMS_DISPLAY_MODES:
         terms.display_mode = defaults.display_mode
     if terms.source_mode not in _TERMS_SOURCE_MODES:

@@ -500,6 +500,9 @@ class Engine:
             phrases = ip.recognition_terms(self._glossary, self._source_lang(), self.cfg.mt.target_lang,
                                            self._term_domain, section.phrases)
             asr_cfg = replace(self.cfg, **{field: replace(section, phrases=phrases)})
+        elif (self.cfg.asr.provider == "azure_translate" and self.cfg.mode == "interp"
+              and self.cfg.terms.azure_translate_hotwords is True):
+            asr_cfg = self._azure_translation_config()
         self._asr = build_asr(asr_cfg, on_error=self._on_asr_error)
         if hasattr(self._asr, "warmup"):
             self._asr.warmup()
@@ -544,6 +547,26 @@ class Engine:
         if not meeting:
             self._build_glossary()
         self._build_context()
+
+    def _azure_translation_config(self) -> AppConfig:
+        """仅将本次选定的术语原文与别名加入 SDK 配置副本，保留手工热词。"""
+        cfg = self.cfg
+        path = str(cfg.terms.glossary_path or "").strip()
+        if not path:
+            return cfg
+        try:
+            glossary = Glossary.load(path)
+            if glossary.validate():
+                raise GlossaryError("术语表校验失败")
+            phrases = ip.recognition_terms(
+                glossary, self._source_lang(), cfg.mt.target_lang,
+                cfg.terms.glossary_domain, cfg.azure.phrases,
+            )
+        except Exception:
+            self._emit(Event("error", text="Azure 同传仅使用手工热词，请在专业术语页校验词表。",
+                             meta={"scope": "terms"}))
+            return cfg
+        return replace(cfg, azure=replace(cfg.azure, phrases=phrases))
 
     def _bind_asr_final(self, run: int | None = None) -> None:
         asr = self._asr

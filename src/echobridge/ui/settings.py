@@ -1696,6 +1696,13 @@ class SettingsDialog(QDialog):
         self.ed_tr_domain = QLineEdit()
         self.ed_tr_domain.setPlaceholderText("领域（可空；如 legal / medical / it）")
         form.addRow("领域", self.ed_tr_domain)
+        self.chk_tr_azure_hotwords = QCheckBox("Azure 同传时发送本表原词和别名辅助识别")
+        self.chk_tr_azure_hotwords.setToolTip(
+            "请先选择本页的术语表文件。下次启动 Azure 实时语音翻译时，按当前语言方向和领域发送热词。"
+            "保留手工热词，不发送译名和备注，也不沿用其他翻译词表。"
+        )
+        self.ed_tr_glossary.textChanged.connect(self._sync_azure_hotwords)
+        form.addRow("Azure 热词", self.chk_tr_azure_hotwords)
 
         self.cmb_tr_ai_provider = QComboBox()
         for label, value in (
@@ -2016,6 +2023,11 @@ class SettingsDialog(QDialog):
         if hasattr(self, "term_preview"):
             self.term_preview.refresh(draft, dst_bold=dst_bold)
 
+    def _sync_azure_hotwords(self, path: str) -> None:
+        self.chk_tr_azure_hotwords.setEnabled(bool(path.strip()))
+        if not path.strip():
+            self.chk_tr_azure_hotwords.setChecked(False)
+
     def _load_terms(self, terms) -> None:
         def select(cmb: QComboBox, value: str) -> None:
             idx = cmb.findData(value)
@@ -2027,6 +2039,8 @@ class SettingsDialog(QDialog):
         self.chk_tr_asr.setChecked(bool(terms.enable_in_asr_mode))
         self.ed_tr_glossary.setText(terms.glossary_path)
         self.ed_tr_domain.setText(terms.glossary_domain)
+        self.chk_tr_azure_hotwords.setChecked(terms.azure_translate_hotwords)
+        self._sync_azure_hotwords(self.ed_tr_glossary.text())
         select(self.cmb_tr_ai_provider, terms.ai_provider)
         self._terms_update_ai_rows()
         self.ed_tr_ai_base.setText(terms.ai_base_url)
@@ -2068,6 +2082,7 @@ class SettingsDialog(QDialog):
         terms.enable_in_asr_mode = self.chk_tr_asr.isChecked()
         terms.glossary_path = self.ed_tr_glossary.text().strip()
         terms.glossary_domain = self.ed_tr_domain.text().strip()
+        terms.azure_translate_hotwords = self.chk_tr_azure_hotwords.isChecked()
         terms.ai_provider = self.cmb_tr_ai_provider.currentData() or "auto"
         terms.ai_base_url = self.ed_tr_ai_base.text().strip()
         terms.ai_api_key = self.ed_tr_ai_key.text().strip()
