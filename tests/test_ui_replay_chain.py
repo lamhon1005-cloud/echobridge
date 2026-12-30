@@ -1,6 +1,6 @@
 """经过**完整投递链**的两个反例：不再直接调 `note_event` / `settle_after`。
 
-A 的实证：10ms、20ms 各投一次相同 partial，文字正常绘制，
+A 的实证：在一次刷新前投递两次相同 partial，文字正常绘制，
 但主面板延迟样本从 1 条掉到 0 条——第二次"模型未变"把第一次仍等待刷新的登记删掉了。
 字幕条在首次刷新前也会被"当前尚未显示"提前取消来源。
 """
@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from echobridge import config
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("_ui_baseline_replay", ROOT / "tools" / "ui_baseline.py")
@@ -25,8 +26,17 @@ _spec.loader.exec_module(U)
 
 
 @pytest.fixture(scope="module")
-def ctx():
-    c = U.make_app()
+def ctx(tmp_path_factory):
+    path = tmp_path_factory.mktemp("ui-replay") / "config.json"
+    cfg = config.AppConfig()
+    cfg.mode = "interp"
+    cfg.asr.provider = "baidu"
+    cfg.mt.provider = "baidu"
+    cfg.save(path)
+    # 此用例验证批处理。Gemini 直通首条原文立即重排，重复事件可以在首绘后到达。
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config, "CONFIG_PATH", path)
+        c = U.make_app()
     c.panel.show()
     c.overlay.show()
     c.app.processEvents()
@@ -41,7 +51,7 @@ def _partial(t: float, seg: int, text: str) -> dict:
 def test_repeated_partial_keeps_the_event_source_through_full_replay(ctx):
     """相同 partial 在 50ms 刷新前到达两次，最早的事件来源必须留着。"""
     U.reset(ctx)
-    script = [_partial(0.01, 1, "第一句讲安全检查"), _partial(0.02, 1, "第一句讲安全检查")]
+    script = [_partial(0.01, 1, "第一句讲安全检查"), _partial(0.01, 1, "第一句讲安全检查")]
     rt = U.replay_realtime(ctx, script, at=0.0, dur=0.6, frames=None)
     assert rt["negative"] == []
     assert rt["row_first"]["panel"]["src"]["n"] >= 1, rt["counts"]

@@ -639,7 +639,7 @@ class SessionEventFilter:
             return True
 
         row_scoped = (
-            kind in ("partial", "final", "translation", "draft_translation", "sealed", "retract")
+            kind in ("partial", "final", "translation", "draft_translation", "sealed", "retract", "terms")
             or (kind == "error" and meta.get("scope") == "mt")
         )
         if not row_scoped:
@@ -655,6 +655,9 @@ class SessionEventFilter:
             return False
         if kind == "retract" and row_id > 0:
             self._retracted.add(row_id)
+            return True
+        if kind == "terms":
+            # 同一版本可分多次合并术语，保留这些批次交给各视图。
             return True
 
         # 轻量流式预览与无 seq 事件不做跨事件去重；带明确 seq 的完整状态去重避免重复确认/渲染。

@@ -66,6 +66,7 @@ class Application:
 
         self.panel = ControlPanel(cfg)
         self.overlay = Overlay(cfg)
+        self._caption_mode = cfg.mode
         self.term_overlay = TermOverlay(cfg)
         self.term_overlay.attach_overlay(self.overlay)
         self.bridge = Bridge()
@@ -445,9 +446,6 @@ class Application:
     def _toggle_mode(self) -> None:
         """字幕条上的「同传 / 识别」：改模式后立即重画（识别模式没有译文）。"""
         self.panel.toggle_mode()
-        self.overlay.refresh_mode()
-        self.overlay.sync_controls()
-        self._sync_term_overlay()
 
     def _set_mode(self, mode: str) -> None:
         """字幕条右键菜单里直接指定工作模式（识别 / 同传 / 术语）。"""
@@ -456,7 +454,16 @@ class Application:
             self.overlay.sync_controls()
             return
         self.panel._on_mode(mode)
-        self.overlay.refresh_mode()
+
+    def _sync_caption_mode(self) -> None:
+        mode = self.cfg.mode
+        if mode != self._caption_mode:
+            if "terms" in (self._caption_mode, mode):
+                # 主面板切换术语流时会清屏，悬浮字幕和伴随窗同步换页。
+                self.overlay.clear()
+                self.term_overlay.clear()
+            self._caption_mode = mode
+            self.overlay.refresh_mode()
         self.overlay.sync_controls()
         self._sync_term_overlay()
 
@@ -714,12 +721,11 @@ class Application:
 
     def _on_settings_saved(self) -> None:
         self.panel.refresh_engine_hint()
+        self._sync_caption_mode()
         self.panel.apply_terms_style()
         # `apply_ui_settings()` 内部会把按钮文案（同传/识别、中→英）一起对齐
         self.overlay.apply_ui_settings()
         self.overlay.apply_terms_settings()
-        self.term_overlay.apply_settings()
-        self._sync_term_overlay()
         if self._engine is not None:
             self._engine.reload_terms_config()
         # 术语 / 界面设置只热更新：不重启引擎，音频流与 ASR 连接不中断。
@@ -857,8 +863,7 @@ class Application:
         except Exception:
             pass
         # 字幕条上的模式/语向按钮要跟着面板走（两边都能改）
-        self.overlay.sync_controls()
-        self._sync_term_overlay()
+        self._sync_caption_mode()
         # 语言/方向是识别器建连时定死的，不重启等于界面变了、实际还在听旧语言
         self._restart_if_running()
 

@@ -38,14 +38,25 @@ class TermRowWidget(QWidget):
         layout.setContentsMargins(PAD, 6, PAD, 6)
         layout.setSpacing(2)
         self._labels: list[QLabel] = []
+        self._fit: tuple[int, int] | None = None
+        self._build()
+
+    def update_items(self, items: list[dict]) -> None:
+        if self.items != items:
+            self.items = items
+            self._build()
+
+    def apply_style(self) -> None:
         self._build()
 
     def _build(self) -> None:
+        self._fit = None
         layout = self.layout()
         while layout.count():
             item = layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
         self._labels = []
         terms = self._cfg.terms
@@ -60,6 +71,7 @@ class TermRowWidget(QWidget):
             dst = str(item.get("target") or "").strip()
             line = f"{src}  →  {dst}" if dst else src
             label = QLabel(line, self)
+            label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             f = QFont(label.font())
@@ -72,6 +84,7 @@ class TermRowWidget(QWidget):
             explain = str(item.get("explain") or "").strip() if show_explain else ""
             if explain:
                 el = QLabel(explain, self)
+                el.setTextFormat(Qt.TextFormat.PlainText)
                 el.setWordWrap(True)
                 el.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
                 ef = QFont(el.font())
@@ -89,6 +102,8 @@ class TermRowWidget(QWidget):
     def fit_width(self, width: int) -> int:
         """设定文本宽度并返回需要的总高度（不依赖 sizeHint 低估）。"""
         width = max(60, int(width))
+        if self._fit is not None and width == self._fit[0]:
+            return self._fit[1]
         self.setFixedWidth(width)
         inner = max(40, width - 2 * PAD)
         total = 12
@@ -102,10 +117,8 @@ class TermRowWidget(QWidget):
             total += int(h)
             if i:
                 total += spacing
-        if self._labels:
-            # layout spacing counts between labels
-            total += (len(self._labels) - 1) * 0
         self.setFixedHeight(total)
+        self._fit = (width, total)
         return total
 
     def mousePressEvent(self, e) -> None:
@@ -254,8 +267,11 @@ class TermOverlay(QWidget):
         return super().eventFilter(obj, event)
 
     def clear(self) -> None:
+        self._hide_timer.stop()
+        self._anim_timer.stop()
         self._items.clear()
         self._term_rev.clear()
+        self._slots.clear()
         self._slot_history.clear()
         self._recent_shown.clear()
         self._seg_time.clear()
@@ -303,7 +319,8 @@ class TermOverlay(QWidget):
         self._width = width
         self.setFixedWidth(width)
         self._apply_style()
-        self._restyle_rows()
+        for row in self._rows.values():
+            row.apply_style()
         # 显隐统一交给 sync_visibility() / _show_if_allowed()：
         # 只有伴随字幕条可见时才允许显示，主界面启动时不能单独冒出术语窗。
         self.dock_to_overlay()
@@ -313,7 +330,6 @@ class TermOverlay(QWidget):
 
     def _apply_style(self) -> None:
         alpha = max(0.72, min(1.0, self.cfg.ui.overlay_opacity))
-        color = self.cfg.terms.panel_color or self.cfg.terms.highlight_color
         self.frame.setStyleSheet(
             f"#termFrame{{background:rgba(14,18,26,{alpha:.2f});border:1px solid rgba(255,255,255,0.10);border-radius:14px;}}"
             # 与左侧字幕框右上 ovBtn 完全同款：12px、#eaf1ff、灰色半透明胶囊、hover 加亮
@@ -322,17 +338,6 @@ class TermOverlay(QWidget):
             f"#termView{{background:transparent;border:none;}}"
             "#termBadge{color:#0e121a;background:#e8eef7;border:none;border-radius:9px;padding:3px 10px;}"
         )
-
-    def _restyle_rows(self) -> None:
-        items = self._items
-        old = self._rows
-        self._rows = {}
-        for seg_id, mapping in items.items():
-            self._rows[seg_id] = TermRowWidget(seg_id, list(mapping.values()), self.cfg, self.view)
-            self._rows[seg_id].clicked.connect(self._copy_seg)
-        for row in old.values():
-            row.setParent(None)
-            row.deleteLater()
 
     def _copy_seg(self, seg_id: int) -> None:
         items = list(self._items.get(seg_id, {}).values())
@@ -422,7 +427,7 @@ class TermOverlay(QWidget):
                         seg_id, now_t, str(item.get("source") or "").strip()
                     )
                 self._drop_previous_fragment(seg_id, accepted, now_t)
-            self._rebuild_seg(seg_id)
+            self._update_row(seg_id)
         else:
             self._drop_seg(seg_id)
         try:
@@ -463,16 +468,16 @@ class TermOverlay(QWidget):
                 }
                 break
 
-    def _rebuild_seg(self, seg_id: int) -> None:
-        old = self._rows.pop(seg_id, None)
-        if old is not None:
-            old.setParent(None)
-            old.deleteLater()
-        row = TermRowWidget(seg_id, list(self._items.get(seg_id, {}).values()), self.cfg, self.view)
+    def _update_row(self, seg_id: int) -> None:
+        items = list(self._items[seg_id].values())
+        row = self._rows.get(seg_id)
+        if row is not None:
+            row.update_items(items)
+            return
+        row = TermRowWidget(seg_id, items, self.cfg, self.view)
         row.clicked.connect(self._copy_seg)
         self._rows[seg_id] = row
         self._fresh_rows.add(seg_id)
-        row.show()
 
     def _drop_seg(self, seg_id: int) -> None:
         self._items.pop(seg_id, None)
@@ -652,11 +657,15 @@ class TermOverlay(QWidget):
                 row.setGeometry(0, geo.y(), width, heights[seg])
                 self._anim_rows[seg] = (geo.y(), target_y)
             else:
+                self._anim_rows.pop(seg, None)
                 row.setGeometry(0, target_y, width, heights[seg])
             row.show()
         self._fresh_rows.clear()
-        if self._anim_rows and not self._anim_timer.isActive():
-            self._anim_timer.start()
+        if self._anim_rows:
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        else:
+            self._anim_timer.stop()
 
     def _step_anim(self) -> None:
         done = True

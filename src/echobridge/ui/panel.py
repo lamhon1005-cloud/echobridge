@@ -485,6 +485,7 @@ class TermStreamItem(QWidget):
             item = self._lay.takeAt(1)
             w = item.widget()
             if w is not None:
+                w.hide()
                 w.deleteLater()
         self._labels = []
         terms = self.cfg.terms
@@ -501,6 +502,7 @@ class TermStreamItem(QWidget):
             dst = str(it.get("target") or "").strip()
             text = f"{src}  →  {dst}" if dst else src
             label = QLabel(text, self)
+            label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             f = QFont(label.font())
@@ -513,6 +515,7 @@ class TermStreamItem(QWidget):
             explain = str(it.get("explain") or "").strip() if show_explain else ""
             if explain:
                 el = QLabel(explain, self)
+                el.setTextFormat(Qt.TextFormat.PlainText)
                 el.setWordWrap(True)
                 ef = QFont(el.font())
                 ef.setPixelSize(max(9, font_px - 4))
@@ -522,7 +525,8 @@ class TermStreamItem(QWidget):
                 self._labels.append(el)
 
     def update_items(self, items: list[dict]) -> None:
-        self._render(items)
+        if self._items != items:
+            self._render(items)
 
     def apply_style(self) -> None:
         self._render(self._items)
@@ -2512,9 +2516,13 @@ class ControlPanel(QWidget):
             if ev.kind == "terms":
                 self._apply_terms_event(ev)
                 return
+            if ev.kind == "retract":
+                self._term_rev.pop(ev.seg_id, None)
+                self._drop_term_row(ev.seg_id)
+                return
             if ev.meta.get("caption_only"):
                 return
-            if ev.kind in ("partial", "final", "draft_translation", "translation", "sealed", "retract"):
+            if ev.kind in ("partial", "final", "draft_translation", "translation", "sealed"):
                 return
         if ev.meta.get("caption_only") and ev.meta.get("caption_previous"):
             if (not self._order.stale_translation(ev.seg_id, ev.meta)
@@ -3051,10 +3059,12 @@ class ControlPanel(QWidget):
         self._order.reset()
         self.stream.setContentsMargins(0, 0, 4, 0)
         for w in self._flat:
+            w.hide()
             self.stream.removeWidget(w)
             w.deleteLater()
         self._flat.clear()
         for w in list(self._term_widgets.values()):
+            w.hide()
             self.stream.removeWidget(w)
             w.deleteLater()
         self._term_widgets.clear()
@@ -3112,17 +3122,7 @@ class ControlPanel(QWidget):
             if key:
                 mapping[key] = it
         if not mapping:
-            self._term_items.pop(seg, None)
-            w = self._term_widgets.pop(seg, None)
-            if w is not None:
-                self.stream.removeWidget(w)
-                w.deleteLater()
-            self._term_ts.pop(seg, None)
-            if seg in self._term_order:
-                self._term_order.remove(seg)
-            if not self._term_order and self.cfg.mode == "terms":
-                self.empty.setText(self._placeholder_text())
-                self.empty.show()
+            self._drop_term_row(seg)
             return
         self._term_items[seg] = mapping
         ts = float(ev.t or 0.0) or time.time()
@@ -3139,11 +3139,19 @@ class ControlPanel(QWidget):
             self.stream.insertWidget(max(0, self.stream.count() - 1), widget)
         self.empty.hide()
         while len(self._term_order) > 200:
-            old = self._term_order.pop(0)
-            w = self._term_widgets.pop(old, None)
-            if w is not None:
-                self.stream.removeWidget(w)
-                w.deleteLater()
-            self._term_items.pop(old, None)
-            self._term_ts.pop(old, None)
+            old = self._term_order[0]
+            self._drop_term_row(old)
             self._term_rev.pop(old, None)
+
+    def _drop_term_row(self, seg: int) -> None:
+        self._term_items.pop(seg, None)
+        self._term_ts.pop(seg, None)
+        widget = self._term_widgets.pop(seg, None)
+        if widget is not None:
+            widget.hide()
+            self.stream.removeWidget(widget)
+            widget.deleteLater()
+            self._term_order.remove(seg)
+        if not self._term_order:
+            self.empty.setText(self._placeholder_text())
+            self.empty.show()

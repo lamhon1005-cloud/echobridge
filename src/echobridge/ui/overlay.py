@@ -1562,6 +1562,10 @@ class Overlay(QWidget):
         if self.cfg.mode == "terms":
             if ev.kind == "terms":
                 self._apply_terms_event(ev)
+            elif ev.kind == "retract":
+                self._row_terms.pop(ev.seg_id, None)
+                self._term_rev.pop(ev.seg_id, None)
+                self._render_terms_seg(ev.seg_id)
             return
         if ev.kind == "terms":
             self._apply_terms_event(ev)
